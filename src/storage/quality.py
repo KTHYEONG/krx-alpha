@@ -312,7 +312,7 @@ def _summarize_tick_fields(
         vol_delta=pl.col("volume") - pl.col("volume_prev"),
         checnt_delta=pl.col("total_checnt") - pl.col("checnt_prev"),
     )
-    # 실측(scratch/data1_check, ADR_20260909_stream_integrity_v2 정정): 단순 volume-cvolume 비교는
+    # 실측: 단순 volume-cvolume 비교는
     # 벤더가 짧은 시간 내 여러 체결을 한 메시지로 배치 전송할 때(checnt_delta>1) 대량 오탐(7.1%)을 낸다.
     # mdchecnt+mschecnt(누적 체결건수) 델타로 "실제로 새 체결이 1건 이하였는지"를 게이트해야
     # 진짜 이상만 남는다(재검증 후 0.0006%).
