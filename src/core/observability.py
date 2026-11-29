@@ -137,6 +137,9 @@ def configure_logging(
         queue_handler = QueueHandler(q)
         queue_handler.addFilter(is_alert_record)
         setattr(queue_handler, _MANAGED_ATTR, True)
+        from src.core.alerts import krx_discord_router
+
+        router = krx_discord_router(alerts) if alert_sender is None and alerts.discord_enabled else None
         if alert_ledger_path is not None:
             email_handler = EmailAlertHandler(
                 component=component,
@@ -144,12 +147,14 @@ def configure_logging(
                 sender=alert_sender or gmail_sender(alerts),
                 ledger=FileAlertLedger(alert_ledger_path),
                 clock=time.time,
+                card_sender=router,
             )
         else:
             email_handler = EmailAlertHandler(
                 component=component,
                 run_id=run_id,
                 sender=alert_sender or gmail_sender(alerts),
+                card_sender=router,
             )
         listener = QueueListener(q, email_handler, respect_handler_level=False)
         listener.start()

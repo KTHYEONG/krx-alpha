@@ -955,10 +955,22 @@ class AlertSettings(BaseSettings):
     alert_gmail_user: str = ""
     alert_gmail_app_password: str = ""
     alert_gmail_to: str = ""
+    alert_discord_webhook_critical: str = ""
+    alert_discord_webhook_ops: str = ""
+    alert_discord_webhook_api: str = ""
+
+    @property
+    def discord_enabled(self) -> bool:
+        return bool(
+            self.alert_discord_webhook_critical
+            or self.alert_discord_webhook_ops
+            or self.alert_discord_webhook_api
+        )
 
     @property
     def enabled(self) -> bool:
-        return bool(self.alert_gmail_user and self.alert_gmail_app_password and self.alert_gmail_to)
+        gmail_ok = bool(self.alert_gmail_user and self.alert_gmail_app_password and self.alert_gmail_to)
+        return gmail_ok or self.discord_enabled
 
 
 class LivenessSettings(BaseSettings):

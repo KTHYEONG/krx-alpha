@@ -633,6 +633,7 @@ class EmailAlertHandler(logging.Handler):
         retry_backoff_s: tuple[float, ...] = ALERT_RETRY_BACKOFF_S,
         sleep: Callable[[float], None] = time.sleep,
         ledger: AlertLedger | None = None,
+        card_sender: Callable[[PageKind, logging.LogRecord, bool, bool], None] | None = None,
     ) -> None:
         if per_key_daily_cap < 1:
             raise ValueError("per_key_daily_cap must be >= 1")
@@ -658,6 +659,7 @@ class EmailAlertHandler(logging.Handler):
             first_occurrence_reserve=first_occurrence_reserve,
         )
         self._ledger: AlertLedger = ledger if ledger is not None else InMemoryAlertLedger()
+        self._card_sender = card_sender
         self._current_day: dt.date | None = None
         self._suppressed_logged: set[str] = set()
         self._open_pages: set[PageKind] = set()
@@ -683,6 +685,9 @@ class EmailAlertHandler(logging.Handler):
                 alert_dedup_key(record.getMessage()),
                 format_page_subject(kind),
                 format_page_body(kind, record),
+                kind=kind,
+                record=record,
+                resolved=False,
             ):
                 self._open_pages.add(kind)
                 logging.getLogger(__name__).info(
@@ -696,9 +701,25 @@ class EmailAlertHandler(logging.Handler):
         self._open_pages.discard(cleared)
         identifier = page_identifier(record.getMessage())
         key = f"resolved:{cleared.value}:{identifier}" if identifier else f"resolved:{cleared.value}"
-        self._deliver(key, format_resolved_subject(cleared), format_resolved_body(cleared, record))
+        self._deliver(
+            key,
+            format_resolved_subject(cleared),
+            format_resolved_body(cleared, record),
+            kind=cleared,
+            record=record,
+            resolved=True,
+        )
 
-    def _deliver(self, key: str, subject: str, body: str) -> bool:
+    def _deliver(
+        self,
+        key: str,
+        subject: str,
+        body: str,
+        *,
+        kind: PageKind | None = None,
+        record: logging.LogRecord | None = None,
+        resolved: bool = False,
+    ) -> bool:
         day = self._today()
         if self._current_day is None or day != self._current_day:
             self._current_day = day
@@ -712,7 +733,10 @@ class EmailAlertHandler(logging.Handler):
             attempts = max(1, self._send_attempts)
             for attempt in range(attempts):
                 try:
-                    self._sender(subject, body)
+                    if self._card_sender is not None and kind is not None and record is not None:
+                        self._card_sender(kind, record, resolved, attempt + 1 >= attempts)
+                    else:
+                        self._sender(subject, body)
                     break
                 except (smtplib.SMTPException, OSError):
                     if attempt + 1 >= attempts:
@@ -735,6 +759,64 @@ class EmailAlertHandler(logging.Handler):
         logging.getLogger(__name__).warning(
             "[SYS] stage=alert status=SUPPRESSED reason=%s key=%r", reason, key
         )
+
+
+_OPS_ONLY_PAGE_KINDS: frozenset[PageKind] = frozenset(
+    {
+        PageKind.BACKUP_STALE,
+        PageKind.OFFLOAD_AUTH_EXPIRED,
+        PageKind.OFFLOAD_SETTINGS_MISSING,
+        PageKind.REPAIR_EXHAUSTED,
+        PageKind.REPAIR_HOLD_EXPIRING,
+        PageKind.FEED_QUALITY_FLOOR,
+    }
+)
+
+
+def krx_discord_router(settings: AlertSettings) -> Callable[[PageKind, logging.LogRecord, bool, bool], None]:
+    """Build a Discord-primary + Gmail P0-only router using ``host_alert_contract``."""
+    from src.core.host_alert_contract import (
+        AlertCard,
+        DiscordConfig,
+        GmailConfig,
+        classify_tier,
+        dispatch_alert,
+    )
+
+    critical_url = settings.alert_discord_webhook_critical
+    ops_url = settings.alert_discord_webhook_ops or critical_url
+    api_url = settings.alert_discord_webhook_api or ops_url
+    discord_cfg = DiscordConfig(critical_url=critical_url, ops_url=ops_url, api_url=api_url)
+    gmail_cfg = GmailConfig(
+        user=settings.alert_gmail_user,
+        app_password=settings.alert_gmail_app_password,
+        to_addr=settings.alert_gmail_to,
+    )
+
+    def send_card(kind: PageKind, record: logging.LogRecord, resolved: bool, fallback_due: bool) -> None:
+        text = PAGE_TEXTS[kind]
+        deadline = getattr(record, PAGE_DEADLINE_ATTR, None)
+        action = text.operator_action
+        if isinstance(deadline, dt.date):
+            action = f"{action} (기한: {deadline.isoformat()})"
+        identifier = page_identifier(record.getMessage())
+        summary = f"{text.summary} [{identifier}]" if identifier else text.summary
+        tier = classify_tier("krx", kind.value, resolved=resolved, ops_only=(kind in _OPS_ONLY_PAGE_KINDS))
+        card = AlertCard(
+            project="krx",
+            summary=summary,
+            tier=tier,
+            situation=summary,
+            auto_action=text.auto_action,
+            operator_action=action,
+            occurred_at=dt.datetime.fromtimestamp(record.created, tz=_KST),
+            resolved=resolved,
+        )
+        res = dispatch_alert(card, discord=discord_cfg, gmail=gmail_cfg, discord_fallback_due=fallback_due)
+        if not res.any_delivered:
+            raise OSError(f"krx alert delivery failed discord={res.discord.error_code} gmail={res.gmail.error_code}")
+
+    return send_card
 
 
 def gmail_sender(settings: AlertSettings) -> Callable[..., None]:
