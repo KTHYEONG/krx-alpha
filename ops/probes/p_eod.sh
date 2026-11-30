@@ -173,9 +173,17 @@ for l1dir in sorted(glob.glob("l1/*/*/*/H0*")):
     miss += [f"{l1dir[3:]}@{d}" for d in exp if d not in have and not os.path.isdir(f"{l0dir}/dt={d}")]
 print(f"Q2 {'PASS' if not miss else 'FAIL'} rule=L1_exists_for_every_planned_day_lt_D-3 missing={miss[:6] or '-'} (held L0 days are exempt until merged)")
 # B4 offload parity of l1/ and manifest/ trees; B5 remote L0 vs local L0/L1
+def stale_before_eod(src, names):
+    out = []
+    for n in names:
+        if n.endswith(".tmp"): continue
+        try:
+            if os.path.getmtime(f"{src}/{n}") < eodt.timestamp(): out.append(n)
+        except FileNotFoundError: continue
+    return out
 def check(src, dst, extra=()):
     p = subprocess.run(["nice", "-n", "19", R, "check", src, dst, "--one-way", "--size-only", "--combined", "-", *extra], capture_output=True, text=True)
-    c = collections.Counter(l[:1] for l in p.stdout.splitlines()); st = [l[2:] for l in p.stdout.splitlines() if l[:1] in "+*" and os.path.getmtime(f"{src}/{l[2:]}") < eodt.timestamp()]
+    c = collections.Counter(l[:1] for l in p.stdout.splitlines()); st = stale_before_eod(src, [l[2:] for l in p.stdout.splitlines() if l[:1] in "+*"])
     return c, st, p.returncode
 for src, dst, ex in (("l1", f"{RR}/l1", ("--exclude", "/history/minute/kis/**")), ("manifest", f"{RR}/manifests", ("--include", "*.json", "--include", "*.jsonl"))):
     c, st, rc = check(src, dst, ex)

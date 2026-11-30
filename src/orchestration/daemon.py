@@ -761,6 +761,7 @@ def _run_eod_housekeeping(
                     work_root=paths.work_root,
                     verified_remote_l1=None,
                     progress=progress,
+                    reuse_fresh_l1=True,
                     data_paths=paths,
                     **_kw,  # type: ignore[arg-type]
                 )
@@ -2619,7 +2620,10 @@ class DaemonRunner:
         elif state == SessionState.POST_MARKET_EOD:
             sleep_sec = self._step_post_market_eod(now, day, anchors)
         else:  # NIGHT_SLEEP
-            sleep_sec = min(calc_sleep_seconds(now, self._sched.streamer_start), 1800.0)
+            if self._maybe_catch_up_eod(now, state, anchors):
+                sleep_sec = 60.0
+            else:
+                sleep_sec = min(calc_sleep_seconds(now, self._sched.streamer_start), 1800.0)
         if self._premarket_cfg.enabled:
             self._supervise_premarket(now, anchors)
             self._maybe_refresh_premarket_pool(now, anchors)
@@ -4974,6 +4978,24 @@ class DaemonRunner:
             else:
                 self._run_business_eod(now, ref_day, day, anchors)
         return 60.0
+
+    def _maybe_catch_up_eod(self, now: dt.datetime, state: SessionState, anchors: SessionAnchors) -> bool:
+        """Run the same-evening business-day EOD once when a restart skipped it; True if EOD ran."""
+        if state is not SessionState.NIGHT_SLEEP:
+            return False
+        today = now.astimezone(_KST).date()
+        if today.weekday() >= 5 or self._eod_done_for(today):
+            return False
+        day, anchors = self._resolve_active_day(now, SessionState.POST_MARKET_EOD, anchors)
+        if day is None or day.status is not TradingDayStatus.BUSINESS:
+            return False
+        logger.warning(
+            "[DAEMON] stage=eod_catchup status=STARTED date=%s reason=no_digest_after_restart",
+            today.isoformat(),
+            extra=EVENT,
+        )
+        self._step_post_market_eod(now, day, anchors)
+        return True
 
     def _run_holiday_eod(self, now: dt.datetime, ref_day: dt.date) -> None:
         cfg = self._cfg

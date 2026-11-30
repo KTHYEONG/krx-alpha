@@ -1495,7 +1495,7 @@ def test_eod_housekeeping_failed_partitions_degrade_maintenance(tmp_path, monkey
     assert result.maintenance_ok is False
 
 
-def test_housekeeping_second_pass_reuses_l1_first_does_not(tmp_path, monkeypatch) -> None:
+def test_housekeeping_both_passes_reuse_fresh_l1(tmp_path, monkeypatch) -> None:
     import datetime as dt
 
     import src.orchestration.daemon as daemon_mod
@@ -1521,7 +1521,7 @@ def test_housekeeping_second_pass_reuses_l1_first_does_not(tmp_path, monkeypatch
 
     assert len(calls) == 2
     assert calls[0]["verified_remote_l1"] is None
-    assert "reuse_fresh_l1" not in calls[0]
+    assert calls[0]["reuse_fresh_l1"] is True
     assert calls[1]["verified_remote_l1"] == verified
     assert calls[1]["reuse_fresh_l1"] is True
 
@@ -1552,7 +1552,8 @@ def test_housekeeping_failed_offload_skips_second_pass(tmp_path, monkeypatch) ->
     daemon_mod._run_eod_housekeeping(settings, settings.paths, dt.date(2026, 9, 14), progress=lambda: None)
 
     assert len(calls) == 1
-    assert not any(c.get("reuse_fresh_l1") is True for c in calls)
+    assert calls[0]["verified_remote_l1"] is None
+    assert calls[0]["reuse_fresh_l1"] is True
 
 
 def test_housekeeping_low_disk_second_pass_keeps_contract(tmp_path, monkeypatch) -> None:
@@ -2712,3 +2713,39 @@ def test_eod_step_start_logged_before_body_and_fail_keeps_start(monkeypatch, cap
         "[DAEMON] stage=eod_step_timing step=probe status=FAIL elapsed_s=3.0",
     ]
     assert all(getattr(r, "krx_event", False) is True for r in timing)
+
+
+def test_eod_pass1_reuses_fresh_l1(tmp_path, monkeypatch) -> None:
+    # Given: EOD 시각에 진입, 유지보수 호출 인자를 기록
+    import datetime as dt
+    from unittest.mock import MagicMock
+    from zoneinfo import ZoneInfo
+
+    import src.orchestration.daemon as daemon_mod
+    from src.core.config import CollectorSettings
+    from src.orchestration.daemon import run_collector_daemon
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(daemon_mod, "resolve_trading_day", lambda ref_date: None)
+    calls: list[dict[str, object]] = []
+
+    def _fake_maintenance(journal_root, **kwargs):
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(daemon_mod, "run_eod_maintenance", _fake_maintenance)
+    monkeypatch.setattr(
+        daemon_mod, "run_eod_offload", lambda *a, **kw: {"uploaded": 0, "skipped": 0, "failed": 0, "purged": 0}
+    )
+    eod_time = dt.datetime(2026, 9, 14, 15, 45, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+
+    # When
+    run_collector_daemon(
+        settings=CollectorSettings(), sleep_fn=MagicMock(), max_cycles=1, now_fn=lambda: eod_time
+    )
+
+    # Then: 첫 번째(정규화) 패스만 신선한 L1 재사용, 검증 패스는 기존 의미 유지
+    assert len(calls) >= 2
+    assert calls[0]["reuse_fresh_l1"] is True
+    assert calls[0]["verified_remote_l1"] is None
+    assert calls[1]["reuse_fresh_l1"] is True

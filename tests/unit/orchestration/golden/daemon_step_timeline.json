@@ -2438,6 +2438,7 @@
     "[DAEMON] stage=child_ownership status=REPLACE_LIVE slot=%s stop_result=%s",
     "[DAEMON] stage=db_crosscheck status=FAIL reason=circuit_open",
     "[DAEMON] stage=db_crosscheck status=RESTARTED exit_code=%s",
+    "[DAEMON] stage=eod_catchup status=STARTED date=%s reason=no_digest_after_restart",
     "[DAEMON] stage=eod_maintenance deleted_partitions=%d uploaded=%d purged=%d status=%s",
     "[DAEMON] stage=eod_maintenance status=DEGRADED reason=aftermarket_not_ready date=%s",
     "[DAEMON] stage=eod_maintenance status=DEGRADED reason=aftermarket_venue_unplanned venue=%s date=%s",

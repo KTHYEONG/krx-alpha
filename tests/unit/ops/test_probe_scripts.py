@@ -431,3 +431,10 @@ def test_p_live_c4_counts_regular_shard_lines_only() -> None:
 
     assert 'f(l, "comp") == "cli-collect-stream"' in text
     assert "C24 " in text
+
+
+def test_p_eod_b4_tolerates_vanishing_tmp() -> None:
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert 'if n.endswith(".tmp"): continue' in body
+    assert "except FileNotFoundError: continue" in body
+    assert "stale_before_eod(src, [l[2:]" in body
