@@ -1237,7 +1237,14 @@ def test_prune_old_journals_calls_progress_per_partition_regardless_of_outcome(t
     from src.storage.retention import L1WorkerCrashError, prune_old_journals
 
     root = tmp_path / "l0"
-    for name in ("dt=2026-09-20", "dt=2026-09-21", "dt=2026-09-22"):
+    for name in (
+        "dt=2026-09-20",
+        "dt=2026-09-21",
+        "dt=2026-09-22",
+        "dt=2026-09-23",
+        "dt=2026-09-24",
+        "dt=2026-09-25",
+    ):
         (root / "ls" / "H0STCNT0" / name).mkdir(parents=True, exist_ok=True)
 
     def _normalizer(part: pathlib.Path, out: pathlib.Path) -> int:
@@ -1942,3 +1949,94 @@ def test_larger_retain_days_wins_for_minute(tmp_path) -> None:
 
     assert purged == 0
     assert pq_file.exists()
+
+
+def _l0_session_dirs(root, dates) -> None:
+    for day in dates:
+        part = root / 'kis' / 'H0STCNT0' / f'dt={day}'
+        part.mkdir(parents=True, exist_ok=True)
+        (part / '09.jsonl.zst').write_bytes(b'x')
+
+
+def _normalized_partitions(root, ref, retain_days: int) -> list[str]:
+    from src.storage.retention import prune_old_journals
+
+    seen: list[str] = []
+
+    def normalizer(part, out) -> int:
+        seen.append(part.name)
+        return 1
+
+    prune_old_journals(
+        root,
+        archive_root=root.parent / 'l1',
+        retain_days=retain_days,
+        reference_date=ref,
+        normalizer=normalizer,
+        verified_remote_l1=None,
+    )
+    return sorted(seen)
+
+
+def test_monday_normalizes_one_session(tmp_path) -> None:
+    import datetime as dt
+
+    root = tmp_path / 'l0'
+    _l0_session_dirs(root, ['2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27'])
+
+    assert _normalized_partitions(root, dt.date(2026, 11, 30), 3) == ['dt=2026-11-24']
+
+
+def test_weekday_matches_calendar_rule_without_gaps(tmp_path) -> None:
+    import datetime as dt
+
+    root = tmp_path / 'l0'
+    _l0_session_dirs(root, ['2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26'])
+
+    assert _normalized_partitions(root, dt.date(2026, 11, 27), 3) == ['dt=2026-11-23']
+
+
+def test_missing_session_keeps_more_l0(tmp_path) -> None:
+    import datetime as dt
+
+    root = tmp_path / 'l0'
+    _l0_session_dirs(root, ['2026-11-16', '2026-11-17', '2026-11-19', '2026-11-20'])
+
+    assert _normalized_partitions(root, dt.date(2026, 11, 23), 3) == ['dt=2026-11-16']
+
+
+def test_fewer_dates_than_retain_falls_back_to_calendar_rule(tmp_path) -> None:
+    import datetime as dt
+    from src.storage.retention import _session_cutoff
+
+    root = tmp_path / 'l0'
+    _l0_session_dirs(root, ['2026-11-23', '2026-11-24'])
+
+    ref = dt.date(2026, 11, 27)
+    assert _session_cutoff(root, ref, 3) == ref - dt.timedelta(days=3)
+    assert _normalized_partitions(root, ref, 3) == ['dt=2026-11-23']
+
+
+def test_ref_day_partition_never_counted(tmp_path) -> None:
+    import datetime as dt
+    from src.storage.retention import _session_cutoff
+
+    root = tmp_path / 'l0'
+    _l0_session_dirs(root, ['2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27'])
+
+    assert _session_cutoff(root, dt.date(2026, 11, 27), 3) == dt.date(2026, 11, 24)
+    assert _normalized_partitions(root, dt.date(2026, 11, 27), 3) == ['dt=2026-11-23']
+
+
+def test_session_cutoff_zero_retain_and_ignores_non_partition_entries(tmp_path) -> None:
+    import datetime as dt
+    from src.storage.retention import _session_cutoff
+
+    root = tmp_path / 'l0'
+    _l0_session_dirs(root, ['2026-11-23'])
+    (root / 'kis' / 'H0STCNT0' / 'dt=2026-11-25').write_bytes(b'not-a-dir')
+    (root / 'kis' / 'H0STCNT0' / 'notes').mkdir()
+
+    ref = dt.date(2026, 11, 27)
+    assert _session_cutoff(root, ref, 0) == ref
+    assert _session_cutoff(root, ref, 1) == dt.date(2026, 11, 23)

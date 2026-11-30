@@ -91,6 +91,14 @@ def test_p_eod_has_11_23_fixes() -> None:
     assert 'if vendor == "db": print(f"Q1 SKIP(db_format)' in body
 
 
+def test_p_eod_cut_uses_l0_sessions() -> None:
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    cut_lines = [line for line in body.splitlines() if line.startswith("cut = ")]
+    assert len(cut_lines) == 1
+    assert cut_lines[0].startswith("cut = _l0d[2] if len(_l0d) >= 3 else ")
+    assert 'glob.glob("l0/*/*/*/*/dt=*")' in body
+
+
 def _eod_fixture(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     home = tmp_path / "home"
     data = home / "krx-alpha" / "data"

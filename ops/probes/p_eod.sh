@@ -148,7 +148,8 @@ late_exp = [l for l in ex if ts(l).strftime("%H%M") > "0830"]; s = sm[-1] if sm 
 v = "UNKNOWN" if not cover else "FAIL" if miss or not sm or f(s, "failed_jobs") != "0" or late_exp else ("WARN" if int(f(s, "expired") if f(s, "expired") != "-" else 0) > 45 else "PASS")
 print(f"C5 {v} kinds={len(kinds) - len(miss)}/{len(kinds)} missing={miss or '-'} executed={f(s, 'executed')} expired={f(s, 'expired')} failed_jobs={f(s, 'failed_jobs')} expired_after_0830={len(late_exp)} no_success={sum('status=NO_SUCCESS' in l for l in L)} store_fail={sum('STORE_FAIL' in l for l in L)} dq_fail={sum('snapshot_dq' in l and 'status=FAIL' in l for l in L)}")
 # B6 retention + Q2 L1 lag rule
-cut = (Dd - dt.timedelta(days=3)).isoformat(); dg = {}
+_l0d = sorted({x.split("dt=")[1] for x in glob.glob("l0/*/*/*/*/dt=*") if x.split("dt=")[1] < D}, reverse=True)
+cut = _l0d[2] if len(_l0d) >= 3 else (Dd - dt.timedelta(days=3)).isoformat(); dg = {}
 try: dg = dict(x.split("=", 1) for x in open(f"logs/eod_digests/{D}.txt").read().split("\n")[2:] if "=" in x)
 except OSError: pass
 held = {x.split(":")[0] for x in dg.get("repair_days", "none").split(",") if ":" in x}
@@ -171,7 +172,7 @@ for l1dir in sorted(glob.glob("l1/*/*/*/H0*")):
     l0dir = "l0/" + l1dir[3:]; g = "/".join(l1dir.split("/")[1:4])
     exp = [d for d in cal if have[0] <= d < cut and d < D and planned(g, d)]
     miss += [f"{l1dir[3:]}@{d}" for d in exp if d not in have and not os.path.isdir(f"{l0dir}/dt={d}")]
-print(f"Q2 {'PASS' if not miss else 'FAIL'} rule=L1_exists_for_every_planned_day_lt_D-3 missing={miss[:6] or '-'} (held L0 days are exempt until merged)")
+print(f"Q2 {'PASS' if not miss else 'FAIL'} rule=L1_exists_for_every_planned_day_lt_cut missing={miss[:6] or '-'} (held L0 days are exempt until merged)")
 # B4 offload parity of l1/ and manifest/ trees; B5 remote L0 vs local L0/L1
 def stale_before_eod(src, names):
     out = []

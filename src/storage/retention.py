@@ -201,6 +201,24 @@ def _reusable_secondary_rows(part: pathlib.Path, ctx: _SecondaryContext) -> int 
     return rows
 
 
+def _session_cutoff(journal_base: pathlib.Path, ref: dt.date, retain_sessions: int) -> dt.date:
+    """Return the oldest L0 session date that must still be retained before ``ref``."""
+    if retain_sessions <= 0:
+        return ref
+    dates: set[dt.date] = set()
+    for part in journal_base.rglob("dt=*"):
+        m = _DT_RE.fullmatch(part.name)
+        if m is None or not part.is_dir():
+            continue
+        part_date = dt.date.fromisoformat(m.group(0)[3:])
+        if part_date < ref:
+            dates.add(part_date)
+    if len(dates) < retain_sessions:
+        return ref - dt.timedelta(days=retain_sessions)
+    ordered = sorted(dates, reverse=True)
+    return ordered[retain_sessions - 1]
+
+
 def prune_old_journals(
     journal_root: pathlib.Path,
     *,
@@ -222,7 +240,7 @@ def prune_old_journals(
     Args:
         journal_root: Local L0 root.
         archive_root: Local L1 root.
-        retain_days: Minimum age before processing.
+        retain_days: Number of most recent L0 session dates kept before processing.
         reference_date: KST retention reference date.
         quarantine_root: Optional non-destructive corruption destination.
         normalizer: Optional normalization boundary for isolated workers.
@@ -248,7 +266,6 @@ def prune_old_journals(
     if archive_root is None or journal_root is None:
         return PruneStats(0, 0)
     ref = reference_date or dt.datetime.now(_KST).date()
-    cutoff = ref - dt.timedelta(days=retain_days)
     deleted = 0
     normalized = 0
     failed = 0
@@ -256,6 +273,7 @@ def prune_old_journals(
     invalidated_remote_l1: set[str] = set()
     held: set[str] = set()
     journal_base = pathlib.Path(str(journal_root))
+    cutoff = _session_cutoff(journal_base, ref, retain_days)
     archive_base = pathlib.Path(str(archive_root)) if not isinstance(archive_root, pathlib.Path) else archive_root
     for part in [p for p in journal_base.rglob("dt=*") if p.is_dir()]:
         m = _DT_RE.fullmatch(part.name)
