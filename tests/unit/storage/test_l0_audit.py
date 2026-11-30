@@ -2122,3 +2122,88 @@ def test_sample_accounting_resets_between_streams(tmp_path, monkeypatch, caplog)
     timing, = [r.getMessage() for r in caplog.records if "session_audit_timing" in r.getMessage()]
     assert "file_passes=2" in timing
     assert "sample_bytes_peak=88" in timing
+
+
+def _reference_iter_line_batches(path, batch_bytes, truncated):
+    from src.storage.l0_audit import _BATCH_BYTES, _iter_zstd_blocks
+
+    try:
+        out = b""
+        with open(path, "rb") as handle:
+            for chunk in _iter_zstd_blocks(handle, truncated):
+                out += chunk
+                while len(out) >= batch_bytes:
+                    cut = out.rfind(b"\n", 0, batch_bytes)
+                    if cut < 0:
+                        cut = out.find(b"\n")
+                        if cut < 0:
+                            if len(out) > _BATCH_BYTES:
+                                raise ValueError("oversized journal line")
+                            break
+                    yield out[: cut + 1]
+                    out = out[cut + 1 :]
+        if out.strip():
+            yield out
+    except (OSError, ValueError, zstd.ZstdError):
+        truncated[0] = True
+
+
+def test_iter_line_batches_matches_reference(tmp_path):
+    from src.storage.l0_audit import _iter_line_batches
+
+    lines = [("x" * (i % 4096 + 1)).encode() + b"\n" for i in range(3000)]
+    lines.append(b"tail-without-newline")
+    payload = b"".join(lines)
+    cctx = zstd.ZstdCompressor(level=3)
+    path = tmp_path / "multi.jsonl.zst"
+    path.write_bytes(cctx.compress(payload[: len(payload) // 2]) + cctx.compress(payload[len(payload) // 2 :]))
+    for batch_bytes in (1000, 64 * 1024, 300_000):
+        actual_flag, expected_flag = [False], [False]
+        actual = list(_iter_line_batches(path, batch_bytes, actual_flag))
+        expected = list(_reference_iter_line_batches(path, batch_bytes, expected_flag))
+        assert actual == expected
+        assert b"".join(actual) == payload
+        assert actual_flag == expected_flag == [False]
+
+
+def test_iter_line_batches_truncated_flag_matches_reference(tmp_path):
+    from src.storage.l0_audit import _iter_line_batches
+
+    payload = b"".join(f"{i:08d}-{'y' * 200}\n".encode() for i in range(5000))
+    blob = zstd.ZstdCompressor(level=3).compress(payload)
+    path = tmp_path / "cut.jsonl.zst"
+    path.write_bytes(blob[: len(blob) - 40])
+    actual_flag, expected_flag = [False], [False]
+    actual = list(_iter_line_batches(path, 16 * 1024, actual_flag))
+    expected = list(_reference_iter_line_batches(path, 16 * 1024, expected_flag))
+    assert actual == expected
+    assert actual_flag == expected_flag
+
+
+def _reference_valid_hhmmss(value):
+    if not isinstance(value, str) or len(value) != 6 or not value.isascii() or not value.isdigit():
+        return None
+    hour, minute, second = int(value[0:2]), int(value[2:4]), int(value[4:6])
+    if hour > 23 or minute > 59 or second > 59:
+        return None
+    return dt.time(hour, minute, second)
+
+
+@pytest.mark.parametrize("value", ["235959", "240000", "000000", "12345", "1234567", "12a456", "\u0661\u06623456", "", None, 91500, b"091500"])
+def test_hot_helpers_cache_identical(value):
+    from src.storage.l0_audit import _valid_hhmmss
+
+    assert _valid_hhmmss(value) == _reference_valid_hhmmss(value)
+    assert _valid_hhmmss(value) == _valid_hhmmss(value)
+
+
+def test_latency_key_cache_identical_across_minute_boundary():
+    from src.storage.l0_audit import _latency_key
+
+    base = _ns(9, 0, 59)
+    for offset_s in (-1, 0, 1, 59, 60, 61, 3600):
+        recv_ns = base + offset_s * 1_000_000_000 + 123_456_789
+        minute = dt.datetime.fromtimestamp(recv_ns // 1_000_000_000, tz=KST).strftime("%H:%M")
+        assert _latency_key(recv_ns, "conn-7").startswith(minute + "|")
+        assert _latency_key(recv_ns, "conn-7") == _latency_key(recv_ns, "conn-7")
+    assert _latency_key(base, "c") != _latency_key(base + 60 * 1_000_000_000, "c")

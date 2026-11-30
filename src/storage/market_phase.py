@@ -172,7 +172,10 @@ def market_phase_expr(*, windows: tuple[PhaseWindow, ...] = MARKET_PHASE_WINDOWS
     Produces exactly the value the scalar classifier returns for every row, so
     batch L1 files and ad-hoc readers never disagree.
     """
-    event = _event_time_value().fill_null("")
+    return _market_phase_from(_event_time_value().fill_null(""), windows)
+
+
+def _market_phase_from(event: pl.Expr, windows: tuple[PhaseWindow, ...]) -> pl.Expr:
     valid = (
         event.str.contains(_VALID_HHMMSS_RE)
         & pl.col("stream").is_in(list(STREAM_EVENT_KIND))
@@ -219,4 +222,5 @@ def annotate_market_phase(frame: FrameT, *, windows: tuple[PhaseWindow, ...] = M
         out = out.with_columns(pl.col("tr_id").alias("stream"))
     if "exchange_event_time" not in names:
         out = out.with_columns(pl.lit("").alias("exchange_event_time"))
-    return out.with_columns(event_time_expr(), market_phase_expr(windows=windows))
+    out = out.with_columns(event_time_expr())
+    return out.with_columns(_market_phase_from(pl.col("exchange_event_time").fill_null(""), windows))

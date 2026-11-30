@@ -354,3 +354,38 @@ def test_premarket_quotes_are_not_auction_exempt() -> None:
     summary = decode_and_flag_quotes(chunk)
     assert summary is not None
     assert summary.crossed_book == 1
+
+
+def test_annotate_single_extraction_matches_reference() -> None:
+    from src.storage.market_phase import MARKET_PHASE_WINDOWS
+
+    stamped = [
+        {"venue": "krx", "stream": "H0STCNT0", "raw": _body("H0STCNT0", "090001"), "exchange_event_time": ""},
+        {"venue": "krx", "stream": "H0STASP0", "raw": _body("H0STASP0", "083059"), "exchange_event_time": ""},
+        {"venue": "krx", "stream": "H0STCNT0", "raw": "{}", "exchange_event_time": "153000"},
+        {"venue": "krx", "stream": "H0STCNT0", "raw": _body("H0STCNT0", "090001"), "exchange_event_time": "12345"},
+        {"venue": "krx", "stream": "H0STASP0", "raw": "{}", "exchange_event_time": "240000"},
+        {"venue": "nxt", "stream": "H0NXCNT0", "raw": _body("H0NXCNT0", "160500"), "exchange_event_time": "160500"},
+        {"venue": "nxt", "stream": "H0NXCNT0", "raw": "{}", "exchange_event_time": None},
+        {"venue": "krx", "stream": "unknown", "raw": "{}", "exchange_event_time": "090000"},
+    ]
+    legacy = [{"tr_id": "H0STCNT0", "raw": _body("H0STCNT0", "100000")}, {"tr_id": "H0STASP0", "raw": "{}"}]
+
+    def reference(frame: pl.DataFrame | pl.LazyFrame) -> pl.DataFrame | pl.LazyFrame:
+        names = set(frame.collect_schema().names())
+        out = frame
+        if "venue" not in names:
+            out = out.with_columns(pl.lit(MarketVenue.KRX.value).alias("venue"))
+        if "stream" not in names:
+            out = out.with_columns(pl.col("tr_id").alias("stream"))
+        if "exchange_event_time" not in names:
+            out = out.with_columns(pl.lit("").alias("exchange_event_time"))
+        return out.with_columns(event_time_expr(), market_phase_expr(windows=MARKET_PHASE_WINDOWS))
+
+    for rows in (stamped, legacy):
+        frame = _frame(rows)
+        expected = reference(frame)
+        actual = annotate_market_phase(frame)
+        assert actual.equals(expected)
+        assert annotate_market_phase(frame.lazy()).collect().equals(expected)
+    assert annotate_market_phase(_frame(stamped))["market_phase"].to_list()[4] == MarketPhase.UNCLASSIFIED.value

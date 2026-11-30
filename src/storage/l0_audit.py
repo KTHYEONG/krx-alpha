@@ -6,6 +6,7 @@ import bisect
 import contextlib
 import dataclasses
 import datetime as dt
+import functools
 import itertools
 import json
 import logging
@@ -319,7 +320,14 @@ class _SeenSequences:
 
 
 def _valid_hhmmss(value: object) -> dt.time | None:
-    if not isinstance(value, str) or len(value) != 6 or not value.isascii() or not value.isdigit():
+    if not isinstance(value, str):
+        return None
+    return _parse_hhmmss(value)
+
+
+@functools.lru_cache(maxsize=131072)
+def _parse_hhmmss(value: str) -> dt.time | None:
+    if len(value) != 6 or not value.isascii() or not value.isdigit():
         return None
     hour, minute, second = int(value[0:2]), int(value[2:4]), int(value[4:6])
     if hour > 23 or minute > 59 or second > 59:
@@ -365,7 +373,7 @@ def _event_holes(seconds: set[int], *, start_s: int, end_s: int, min_hole_s: int
 
 def _iter_line_batches(path: pathlib.Path, batch_bytes: int, truncated: list[bool]) -> Iterator[bytes]:
     try:
-        out = b""
+        out = bytearray()
         with open(path, "rb") as handle:
             for chunk in _iter_zstd_blocks(handle, truncated):
                 out += chunk
@@ -377,10 +385,10 @@ def _iter_line_batches(path: pathlib.Path, batch_bytes: int, truncated: list[boo
                             if len(out) > _BATCH_BYTES:
                                 raise ValueError("oversized journal line")
                             break
-                    yield out[: cut + 1]
-                    out = out[cut + 1 :]
+                    yield bytes(out[: cut + 1])
+                    del out[: cut + 1]
         if out.strip():
-            yield out
+            yield bytes(out)
     except (OSError, ValueError, zstd.ZstdError):
         truncated[0] = True
 
@@ -515,8 +523,13 @@ def _finalize_minute(minute: str, samples: Sequence[float]) -> LatencyMinute:
 
 
 def _latency_key(recv_ns: int, conn_id: str) -> str:
-    minute = dt.datetime.fromtimestamp(recv_ns // 1_000_000_000, tz=_KST).strftime("%H:%M")
+    minute = _kst_minute(recv_ns // 1_000_000_000)
     return f"{minute}{_KEY_SEP}{conn_id}"
+
+
+@functools.lru_cache(maxsize=4096)
+def _kst_minute(epoch_s: int) -> str:
+    return dt.datetime.fromtimestamp(epoch_s, tz=_KST).strftime("%H:%M")
 
 
 def _latency_sample(stream: str, vendor: str, day: dt.date, record: _Envelope) -> tuple[str, float] | None:
@@ -616,6 +629,7 @@ class _Derivation:
         self._venue = venue
         self._session = session
         self._day = day
+        self._day_midnight_s = int(dt.datetime(day.year, day.month, day.day, tzinfo=_KST).timestamp())
         self._anchors = anchors
         self._settings = settings
         self._manifest_frame_counts = manifest_frame_counts
@@ -773,10 +787,9 @@ class _Derivation:
         if moment is None:
             acc.missing += 1
         else:
-            event_epoch = dt.datetime(
-                self._day.year, self._day.month, self._day.day, moment.hour, moment.minute, moment.second, tzinfo=_KST
-            ).timestamp()
-            acc.event_seconds.add(moment.hour * 3600 + moment.minute * 60 + moment.second)
+            second_of_day = moment.hour * 3600 + moment.minute * 60 + moment.second
+            event_epoch = self._day_midnight_s + second_of_day
+            acc.event_seconds.add(second_of_day)
             key = _latency_key(record.recv_ns, record.conn_id)
             span = acc.spans.get(key)
             acc.spans[key] = (
@@ -785,7 +798,7 @@ class _Derivation:
                 else (min(span[0], record.recv_ns), max(span[1], record.recv_ns))
             )
             acc.symbols.setdefault(key, set()).add(record.symbol)
-            self.add_sample(acc, key, (record.recv_ns - int(event_epoch) * 1_000_000_000) / 1_000_000_000)
+            self.add_sample(acc, key, (record.recv_ns - event_epoch * 1_000_000_000) / 1_000_000_000)
         if stream == _TICK_STREAM and self._vendor in _LEDGER_VENDORS:
             if body is None or self._vendor != "ls":
                 body = _tick_body(self._vendor, record.raw)
