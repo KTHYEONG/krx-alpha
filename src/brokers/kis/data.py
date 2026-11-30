@@ -7,7 +7,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, cast
+from typing import Any, Final, cast
 from zoneinfo import ZoneInfo
 
 from src.brokers.kis.auth import TokenSource
@@ -34,6 +34,7 @@ TR_MINUTE_CHART: str = "FHKST03010200"
 TR_NEWS_TITLE: str = "FHKST01011800"
 TR_TIME_CONCLUSION: str = "FHPST01060000"
 TR_HISTORICAL_MINUTE_CHART: str = "FHKST03010230"
+TR_STOCK_INFO: str = "CTPF1002R"
 
 _PATH_PRICE = "/uapi/domestic-stock/v1/quotations/inquire-price"
 _PATH_ASKING = "/uapi/domestic-stock/v1/quotations/inquire-asking-price-exp-ccn"
@@ -48,6 +49,8 @@ _PATH_MINUTE_CHART = "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartp
 _PATH_NEWS_TITLE = "/uapi/domestic-stock/v1/quotations/news-title"
 _PATH_TIME_CONCLUSION = "/uapi/domestic-stock/v1/quotations/inquire-time-itemconclusion"
 _PATH_HISTORICAL_MINUTE_CHART = "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice"
+_PATH_STOCK_INFO = "/uapi/domestic-stock/v1/quotations/search-stock-info"
+_LISTING_MARKET_BY_MKET_ID: Final[dict[str, str]] = {"STK": "KOSPI", "KSQ": "KOSDAQ"}
 
 _KST: dt.tzinfo = ZoneInfo("Asia/Seoul")
 
@@ -334,6 +337,18 @@ class KisDataClient:
         }
         body, _ = self._transport.get(_PATH_FLUCTUATION, TR_FLUCTUATION, params)
         return _parse_ranking_rows(list(body.get("output") or []))
+
+    def get_listing_market(self, symbol: str) -> str | None:
+        """Return "KOSPI" or "KOSDAQ" for a listed KRX stock (CTPF1002R), else None.
+
+        Raises:
+            KisApiError: Transport, API, or schema failure (unchanged).
+        """
+        body, _ = self._transport.get(_PATH_STOCK_INFO, TR_STOCK_INFO, {"PRDT_TYPE_CD": "300", "PDNO": symbol})
+        output = body.get("output")
+        if not isinstance(output, Mapping):
+            return None
+        return _LISTING_MARKET_BY_MKET_ID.get(str(output.get("mket_id_cd") or ""))
 
     def get_security_status(self, symbol: str) -> dict[str, object]:
         """Fetch exchange designation flags and price limits for one stock.

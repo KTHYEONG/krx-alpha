@@ -123,7 +123,7 @@ class _TimelineHarness:
         monkeypatch.setattr(daemon_mod, "_check_backup", lambda *a, **k: ([], True, "ok"))
         monkeypatch.setattr(daemon_mod, "record_eod_digest", lambda s, b: self.calls.append(["digest", s]) or True)
 
-        def _refresh(*, session_date, generated_at, client, out_path, capacity, venue, excluded_symbols):
+        def _refresh(*, session_date, generated_at, client, out_path, capacity, venue, excluded_symbols, market_map_path=None):
             from src.realtime.contracts import MarketVenue
             from src.universe.ipc import CandidateSnapshot, write_candidate_snapshot
 

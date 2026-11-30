@@ -2427,3 +2427,43 @@ def test_get_time_conclusions_filters_outside_window_and_rejects_malformed_time(
     with pytest.raises(KisApiError) as excinfo:
         client.get_time_conclusions('005160', start=dt.time(9, 0), end=dt.time(9, 1))
     assert excinfo.value.msg_cd == 'SCHEMA'
+
+
+class _StockInfoTransport:
+    def __init__(self, bodies: list[dict]) -> None:
+        self._bodies = list(bodies)
+        self.calls: list[tuple[str, str, dict[str, str]]] = []
+
+    def get(self, path: str, tr_id: str, params: dict[str, str], tr_cont: str = ""):
+        self.calls.append((path, tr_id, dict(params)))
+        return self._bodies.pop(0), ""
+
+
+def test_get_listing_market_maps_kospi_and_kosdaq() -> None:
+    from src.brokers.kis.data import KisDataClient
+
+    transport = _StockInfoTransport([
+        {"rt_cd": "0", "output": {"mket_id_cd": "STK"}},
+        {"rt_cd": "0", "output": {"mket_id_cd": "KSQ"}},
+    ])
+    client = KisDataClient(transport=transport)  # type: ignore[arg-type]
+
+    assert client.get_listing_market("005930") == "KOSPI"
+    assert client.get_listing_market("0175C0") == "KOSDAQ"
+    assert transport.calls[0] == (
+        "/uapi/domestic-stock/v1/quotations/search-stock-info", "CTPF1002R", {"PRDT_TYPE_CD": "300", "PDNO": "005930"},
+    )
+    assert transport.calls[1][2] == {"PRDT_TYPE_CD": "300", "PDNO": "0175C0"}
+
+
+def test_get_listing_market_unknown_or_empty_is_none() -> None:
+    from src.brokers.kis.data import KisDataClient
+
+    transport = _StockInfoTransport([
+        {"rt_cd": "0", "output": {"mket_id_cd": "KNX"}},
+        {"rt_cd": "0", "output": {}},
+    ])
+    client = KisDataClient(transport=transport)  # type: ignore[arg-type]
+
+    assert client.get_listing_market("000000") is None
+    assert client.get_listing_market("000001") is None

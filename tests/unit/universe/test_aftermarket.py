@@ -422,3 +422,109 @@ def test_unknown_venue_rejected(tmp_path) -> None:
             session_date=generated.date(), generated_at=generated, client=object(),  # type: ignore[arg-type]
             out_path=tmp_path / "aftermarket.json", capacity=40, venue="xyz",  # type: ignore[arg-type]
         )
+
+
+class _ListingClient:
+    def __init__(self, markets: dict[str, str], failing: frozenset[str] = frozenset()) -> None:
+        self._markets = markets
+        self._failing = failing
+        self.requested: list[str] = []
+
+    def get_listing_market(self, symbol: str) -> str | None:
+        self.requested.append(symbol)
+        if symbol in self._failing:
+            from src.execution.contracts import KisApiError
+
+            raise KisApiError('TIMEOUT', 'timeout')
+        return self._markets.get(symbol)
+
+
+def test_extend_market_map_adds_same_day_listing(tmp_path) -> None:
+    import json
+
+    from src.universe.aftermarket import extend_market_map
+
+    path = tmp_path / 'market_map.json'
+    path.write_text(json.dumps({'005930': 'KOSPI'}), encoding='utf-8')
+
+    unresolved = extend_market_map(path, ['0175C0', '005930'], _ListingClient({'0175C0': 'KOSDAQ'}))
+
+    assert unresolved == ()
+    assert json.loads(path.read_text(encoding='utf-8')) == {'005930': 'KOSPI', '0175C0': 'KOSDAQ'}
+
+
+def test_extend_market_map_noop_when_all_known(tmp_path) -> None:
+    from src.universe.aftermarket import extend_market_map
+
+    path = tmp_path / 'market_map.json'
+    path.write_text('{"005930": "KOSPI"}', encoding='utf-8')
+    before = path.read_bytes()
+    client = _ListingClient({})
+
+    assert extend_market_map(path, ['005930'], client) == ()
+    assert client.requested == []
+    assert path.read_bytes() == before
+
+
+def test_extend_market_map_keeps_unresolved_on_api_error(tmp_path) -> None:
+    import json
+
+    from src.universe.aftermarket import extend_market_map
+
+    path = tmp_path / 'market_map.json'
+    path.write_text('{"005930": "KOSPI"}', encoding='utf-8')
+    client = _ListingClient({'0175C0': 'KOSDAQ'}, failing=frozenset({'0001A0'}))
+
+    unresolved = extend_market_map(path, ['0001A0', '0175C0'], client)
+
+    assert unresolved == ('0001A0',)
+    assert json.loads(path.read_text(encoding='utf-8')) == {'005930': 'KOSPI', '0175C0': 'KOSDAQ'}
+
+
+def test_extend_market_map_missing_file_is_skipped(tmp_path) -> None:
+    from src.universe.aftermarket import extend_market_map
+
+    path = tmp_path / 'market_map.json'
+    client = _ListingClient({'0175C0': 'KOSDAQ'})
+
+    assert extend_market_map(path, ['0175C0', '005930'], client) == ('0175C0', '005930')
+    assert not path.exists()
+    assert client.requested == []
+
+
+def test_refresh_aftermarket_candidates_extends_map_before_writing_candidates(tmp_path) -> None:
+    import datetime as dt
+    import json
+    from zoneinfo import ZoneInfo
+
+    from src.execution.kis_client import KisRankingRow
+    from src.realtime.contracts import MarketVenue
+    from src.universe.aftermarket import refresh_aftermarket_candidates
+    from src.universe.ipc import read_candidate_snapshot
+
+    generated = dt.datetime(2026, 11, 30, 15, 31, tzinfo=ZoneInfo('Asia/Seoul'))
+    map_path = tmp_path / 'market_map.json'
+    map_path.write_text('{"005930": "KOSPI"}', encoding='utf-8')
+    out = tmp_path / 'aftermarket.json'
+    rows = (KisRankingRow(symbol='0175C0', rank=1, change_pct=1.0, trade_value_krw=1),)
+
+    class FakeClient(_ListingClient):
+        def get_trade_amount_ranking(self, *, market_div="J"):
+            return rows
+
+        def get_fluctuation_ranking(self, *, market_div="J"):
+            return rows
+
+        def get_listing_market(self, symbol: str) -> str | None:
+            assert not out.exists()
+            return super().get_listing_market(symbol)
+
+    client = FakeClient({'0175C0': 'KOSDAQ'})
+    snapshot = refresh_aftermarket_candidates(
+        session_date=generated.date(), generated_at=generated, client=client, out_path=out, capacity=40,
+        venue=MarketVenue.KRX, market_map_path=map_path,
+    )
+
+    assert client.requested == ['0175C0']
+    assert json.loads(map_path.read_text(encoding='utf-8'))['0175C0'] == 'KOSDAQ'
+    assert read_candidate_snapshot(out, expected_session_date=generated.date(), expected_session='aftermarket', max_candidates=40) == snapshot

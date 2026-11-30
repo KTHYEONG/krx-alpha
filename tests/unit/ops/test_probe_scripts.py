@@ -424,3 +424,10 @@ def test_x3_warns_only_on_non_probe_unit_failure(tmp_path: Path) -> None:
     assert x3.startswith("X3 WARN ")
     assert "user_failed=foo.service," in x3
     assert "quant-ops-probe" not in x3
+
+
+def test_p_live_c4_counts_regular_shard_lines_only() -> None:
+    text = (_PROBES_DIR / "p_live.sh").read_text(encoding="utf-8")
+
+    assert 'f(l, "comp") == "cli-collect-stream"' in text
+    assert "C24 " in text

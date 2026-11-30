@@ -3327,6 +3327,7 @@ class DaemonRunner:
                     capacity=after_cfg.max_symbols,
                     venue=venue,
                     excluded_symbols=excluded_symbols,
+                    market_map_path=paths.market_map,
                 )
             except (MissingCredentialsError, KisApiError, AftermarketUniverseError, CandidateFileError) as exc:
                 if venue is MarketVenue.NXT:

@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
+import logging
 import math
 import pathlib
+from collections.abc import Sequence
 from typing import cast
 
 from src.brokers.kis.data import KisDataClient, KisRankingRow
 from src.core.errors import KrxAlphaError
 from src.core.symbols import is_krx_short_code
+from src.execution.contracts import KisApiError
+from src.marketdata.bar_store import write_market_map
 from src.realtime.contracts import MarketVenue
 from src.universe.ipc import CandidateSnapshot, write_candidate_snapshot
+
+logger = logging.getLogger(__name__)
 
 
 class AftermarketUniverseError(KrxAlphaError):
@@ -114,6 +121,46 @@ def build_aftermarket_snapshot(
     return CandidateSnapshot(schema_version=1, rev=int(session_date.strftime("%Y%m%d")), session_date=session_date, session=session, generated_at=generated_at, source_asof=generated_at, effective_from=resolved_effective, policy_version=policy_version, capacity=capacity, eligible_count=len(union), selected_count=len(selected_rows), candidates=tuple(candidates))
 
 
+def extend_market_map(
+    market_map_path: pathlib.Path, symbols: Sequence[str], client: KisDataClient
+) -> tuple[str, ...]:
+    """Add listing markets for ``symbols`` missing from the map; return the symbols still unresolved."""
+    try:
+        market_map = json.loads(pathlib.Path(market_map_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        market_map = None
+    if not isinstance(market_map, dict):
+        logger.warning("[DATA] stage=market_map_extend status=SKIPPED reason=map_unreadable")
+        return tuple(symbols)
+    missing = tuple(dict.fromkeys(symbol for symbol in symbols if symbol not in market_map))
+    if not missing:
+        return ()
+    added: dict[str, str] = {}
+    unresolved: list[str] = []
+    for symbol in missing:
+        try:
+            market = client.get_listing_market(symbol)
+        except KisApiError:
+            market = None
+        if market is None:
+            unresolved.append(symbol)
+        else:
+            added[symbol] = market
+    if added:
+        write_market_map(pathlib.Path(market_map_path), {**market_map, **added})
+    if unresolved:
+        logger.warning(
+            "[DATA] stage=market_map_extend status=PARTIAL added=%d unresolved=%s",
+            len(added),
+            ",".join(unresolved),
+        )
+    else:
+        logger.info(
+            "[DATA] stage=market_map_extend status=OK added=%d symbols=%s", len(added), ",".join(added)
+        )
+    return tuple(unresolved)
+
+
 def refresh_aftermarket_candidates(
     *,
     session_date: dt.date,
@@ -123,6 +170,7 @@ def refresh_aftermarket_candidates(
     capacity: int,
     venue: MarketVenue,
     excluded_symbols: frozenset[str] = frozenset(),
+    market_map_path: pathlib.Path | None = None,
 ) -> CandidateSnapshot:
     """Select ``venue``'s aftermarket universe from that venue's ranking screens and persist it atomically."""
     try:
@@ -132,5 +180,7 @@ def refresh_aftermarket_candidates(
     trade_amount_rows = client.get_trade_amount_ranking(market_div=market_div)
     fluctuation_rows = client.get_fluctuation_ranking(market_div=market_div)
     snapshot = build_aftermarket_snapshot(session_date=session_date, generated_at=generated_at, trade_amount_rows=trade_amount_rows, fluctuation_rows=fluctuation_rows, capacity=capacity, excluded_symbols=excluded_symbols, policy_version=policy, session=session)
+    if market_map_path is not None:
+        extend_market_map(market_map_path, [cast(str, c["symbol"]) for c in snapshot.candidates], client)
     write_candidate_snapshot(out_path, snapshot)
     return snapshot

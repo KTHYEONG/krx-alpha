@@ -1745,3 +1745,52 @@ def test_nxt_selection_retries_past_full_active_until_success(tmp_path, monkeypa
     assert runner.state.aftermarket_nxt_refresh_day == _ARM_DAY
     assert _installed_venues(commands) == ["nxt"]
     assert runner.state.aftermarket_plan_missing == frozenset()
+
+
+def test_aftermarket_reselection_passes_market_map_path(monkeypatch, tmp_path) -> None:
+    import datetime as dt
+    from unittest.mock import MagicMock
+    from zoneinfo import ZoneInfo
+
+    from src.core.config import CollectorSettings
+    from src.orchestration import daemon
+    from src.realtime.contracts import MarketVenue
+    from src.universe.ipc import CandidateSnapshot, write_candidate_snapshot
+
+    kst = ZoneInfo('Asia/Seoul')
+    settings = CollectorSettings(data_root=tmp_path, after_market_enabled=True, universe_slot_budget=1, ls_capacity_pairs=2)
+    seen: list[dict[str, object]] = []
+
+    def refresh(**kwargs):
+        seen.append(kwargs)
+        stamp = kwargs['generated_at']
+        snapshot = CandidateSnapshot(
+            schema_version=1, rev=20261130, session_date=kwargs['session_date'], session='aftermarket',
+            generated_at=stamp, source_asof=stamp, effective_from=stamp, policy_version='aftermarket_v1',
+            capacity=40, eligible_count=1, selected_count=1,
+            candidates=({'symbol': '005930', 'rank': 1, 'source_ranks': {'trade_amount': 1}, 'metrics': {'trade_value_krw': 1, 'change_pct': 1.0}, 'selection_reasons': ['trade_amount']},),
+        )
+        write_candidate_snapshot(kwargs['out_path'], snapshot)
+        return snapshot
+
+    class Supervisor:
+        def __init__(self, *, cmd, breaker):
+            pass
+        def ensure_running(self):
+            return 'running'
+        def stop(self, *, timeout_s=15.0):
+            return 'stopped'
+
+    monkeypatch.setattr(daemon, 'refresh_aftermarket_candidates', refresh)
+    monkeypatch.setattr(daemon, '_build_kis_client', lambda _: object())
+    monkeypatch.setattr(daemon, 'load_kis_data_credentials', lambda: ())
+    monkeypatch.setattr(daemon, 'run_session_orchestration', lambda **_: True)
+    monkeypatch.setattr(daemon, '_resolve_trading_day_with_cache', lambda *_: None)
+    monkeypatch.setattr(daemon, 'ProcessSupervisor', Supervisor)
+    times = iter([dt.datetime(2026, 11, 30, 15, 31, tzinfo=kst)])
+
+    daemon.run_collector_daemon(settings=settings, now_fn=lambda: next(times), sleep_fn=MagicMock(), max_cycles=1)
+
+    krx = [kwargs for kwargs in seen if kwargs['venue'] is MarketVenue.KRX]
+    assert len(krx) == 1
+    assert krx[0]['market_map_path'] == settings.paths.market_map

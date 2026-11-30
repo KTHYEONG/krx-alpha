@@ -32,7 +32,7 @@ if hm >= "0821":
     v = "PASS" if o and "status=OK" in o[-1] and "ready=True" in o[-1] and str(c["rev"]) == P and 0 < len(cs) == len(set(cs)) <= 200 else ("WARN" if hm < "0850" else "FAIL")
     pf = [l for l in L if "kis_token_preflight" in l and "result=fail" in l]
     print(f"R3 {v} orchestration={f(o[-1], 'status') if o else '-'} cand_rev={c['rev']} expect_rev={P} n={len(cs)} unique={len(set(cs))} preflight_fail={len(pf)}")
-    sub = [l for l in L if "stage=ls_subscriptions" in l]; cov = [l for l in L if "stage=regular_feed_coverage" in l]
+    sub = [l for l in L if "stage=ls_subscriptions" in l and f(l, "comp") == "cli-collect-stream"]; cov = [l for l in L if "stage=regular_feed_coverage" in l]
     lim = [l for l in L if re.search(r"stage=ls_limits.*VIOLATION|reason=(ls_limit|session_cap)", l)]
     nsh = 1 + len(glob.glob(f"manifest/ls/{D}.krx.shard-*.json")); last = sub[-nsh:]
     acks = set()  # unique accepted (symbol, tr_id) over every LS shard manifest: a reconnect re-subscribes and appends duplicate acks, and summing the last N log lines double counted it
@@ -42,6 +42,15 @@ if hm >= "0821":
     sa = len(acks); sp = sa + sum(int(f(l, "rejected_pairs")) for l in last if f(l, "rejected_pairs").isdigit())
     ok = sub and sa == sp == 2 * len(cs) and (hm < "0829" or (cov and f(cov[-1], "uncovered") == "0")) and not lim
     print(f"C4 {'PASS' if ok else 'FAIL'} shards={nsh} pairs={sp} accepted={sa} want={2 * len(cs)} uncovered={f(cov[-1], 'uncovered') if cov else '-'} kis_planned={f(cov[-1], 'kis_planned') if cov else '-'} ls_limit_hits={len(lim)}")
+    ch = {c: [l for l in L if "stage=ls_subscriptions" in l and f(l, "comp") == c] for c in ("cli-collect-stream-ls-after", "cli-collect-stream-ls-nxt-regular")}
+    ch = {c: x[-1] for c, x in ch.items() if x}
+    if not ch: print("C24 SKIP(no_child)")
+    else:
+        rj = sum(int(f(l, "rejected_pairs")) for l in ch.values() if f(l, "rejected_pairs").isdigit())
+        part = {c: [x for x in L if "stage=stream_subscribe" in x and "status=PARTIAL" in x and f(x, "comp") == c] for c in ch}
+        cd = [f"{c}:{f(x[-1], 'codes')}" for c, x in part.items() if x]
+        kids = ",".join(f"{c}:{f(l, 'accepted_pairs')}/{f(l, 'pairs')}" for c, l in ch.items())
+        print(f"C24 {'WARN' if rj else 'PASS'} children={kids} rejected={rj} codes={','.join(cd) or '-'}")
 W = {"ls/krx/regular": [("0905", "1520", 180), ("1605", "2000", 180)], "kis/krx/regular": [("0905", "1520", 120)], "kis/nxt/regular": [("0905", "1520", 120)],
      "kis/krx/krx_after": [("1605", "2000", 120)], "kis/nxt/nxt_after": [("1545", "2000", 120)], "kis/nxt/nxt_pre": [("0802", "0850", 120)]}
 _cal = json.load(open(f"calendar/dt={D}.json")); shifted = _cal.get("regular_open", "09:00:00") != "09:00:00"  # NXT premarket/regular are not collected on KRX-shifted days
@@ -57,4 +66,4 @@ crit = [l for l in since(30) if re.search(r"level=(CRITICAL|ERROR)|Traceback", l
 print(f"A2 {'PASS' if not crit else 'WARN'} crit_err_30m={len(crit)} keys={sorted({f(l, 'stage') + ':' + f(l, 'reason') for l in crit})[:5]}")
 EOF
 )
-nice -n 19 docker logs --since 13h krx-collector 2>&1 | grep -E 'stage=(heartbeat|orchestration|kis_token_preflight|ls_subscriptions|ls_limits|regular_feed_coverage|ingest_watchdog)|circuit_open|NO_FIRST_FRAME|reason=(ls_limit|session_cap)|level=(CRITICAL|ERROR)|Traceback' | python3 -c "$PY"
+nice -n 19 docker logs --since 13h krx-collector 2>&1 | grep -E 'stage=(heartbeat|orchestration|kis_token_preflight|ls_subscriptions|stream_subscribe|ls_limits|regular_feed_coverage|ingest_watchdog)|circuit_open|NO_FIRST_FRAME|reason=(ls_limit|session_cap)|level=(CRITICAL|ERROR)|Traceback' | python3 -c "$PY"
