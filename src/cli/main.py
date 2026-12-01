@@ -30,7 +30,6 @@ def register_subcommands(subparsers: argparse._SubParsersAction[argparse.Argumen
         collect_status,
         collect_stream,
         collect_stream_db,
-        collect_stream_kiwoom,
         collect_stream_ls_after,
         collect_stream_ls_nxt,
         collect_stream_ls_nxt_regular,
@@ -51,7 +50,6 @@ def register_subcommands(subparsers: argparse._SubParsersAction[argparse.Argumen
     collect_init.add_parser(subparsers)
     collect_stream.add_parser(subparsers)
     collect_stream_db.add_parser(subparsers)
-    collect_stream_kiwoom.add_parser(subparsers)
     collect_stream_ls_after.add_parser(subparsers)
     collect_stream_ls_nxt_regular.add_parser(subparsers)
     collect_stream_ls_nxt.add_parser(subparsers)

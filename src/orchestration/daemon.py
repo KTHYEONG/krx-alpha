@@ -162,7 +162,7 @@ from src.storage.feed_quality import feed_health_archive_dir
 from src.storage.l0_audit import AuditStatus, SessionAudit, derive_session_audit, write_session_audit
 from src.storage.l0_recompress import recompress_sealed_day
 from src.storage.l0_repair import RepairState, derive_day_repair, l0_hold_reason
-from src.storage.layout import L0_VENDOR_DB, L0_VENDOR_KIWOOM, L0_VENDOR_TOSS, l0_day_journal_glob
+from src.storage.layout import L0_VENDOR_DB, L0_VENDOR_TOSS, l0_day_journal_glob
 from src.storage.remote import RemoteArchiveError
 from src.storage.retention import check_disk_watermark, prune_local_secondary
 from src.storage.snapshot_store import SnapshotStore
@@ -1147,23 +1147,6 @@ def _intraday_discovery_active(runtime: CollectorRuntime, now: dt.datetime, anch
     return anchors.regular_open <= now.astimezone(_KST).time() < end
 
 
-def _kiwoom_crosscheck_cmd(today: dt.date, paths: DataPaths) -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "src.cli.main",
-        "collect-stream-kiwoom",
-        "--session-date",
-        today.isoformat(),
-        "--journal-root",
-        str(paths.journal_root),
-        "--manifest-path",
-        str(paths.kiwoom_crosscheck_manifest_path(today)),
-        "--candidates-path",
-        str(paths.candidates),
-    ]
-
-
 def _aftermarket_stream_cmd(today: dt.date, paths: DataPaths, *, shard: AftermarketShard) -> list[str]:
     return [
         sys.executable,
@@ -1386,7 +1369,6 @@ class StreamChildKey(StrEnum):
     LS_NXT_SECONDARY = "ls_nxt_secondary"
     LS_AFTER_SECONDARY = "ls_after_secondary"
     LS_NXT_REGULAR = "ls_nxt_regular"
-    KIWOOM_CROSSCHECK = "kiwoom_crosscheck"
     AFTERMARKET = "aftermarket"
     PREMARKET = "premarket"
     REGULAR_KIS = "regular_kis"
@@ -1504,7 +1486,6 @@ class DaemonState:
     last_supervisor_result: str | None = None
     last_snapshot_result: str | None = None
     last_db_crosscheck_result: str | None = None  # shared by both DB sessions (no per-session field)
-    last_kiwoom_crosscheck_result: str | None = None
     aftermarket_plan: tuple[AftermarketShard, ...] = ()
     aftermarket_plan_day: dt.date | None = None
     aftermarket_plan_missing: frozenset[MarketVenue] = frozenset()
@@ -1554,7 +1535,6 @@ class DaemonState:
         StreamChildKey.SNAPSHOT: "last_snapshot_result",
         StreamChildKey.DB_CROSSCHECK: "last_db_crosscheck_result",
         StreamChildKey.DB_CROSSCHECK_B: "last_db_crosscheck_result",
-        StreamChildKey.KIWOOM_CROSSCHECK: "last_kiwoom_crosscheck_result",
     }
 
     def child_result(self, key: StreamChildKey) -> str | None:
@@ -1645,14 +1625,6 @@ class DaemonChildren:
     @toss_secondary_b.setter
     def toss_secondary_b(self, supervisor: ProcessSupervisor | None) -> None:
         self.set(StreamChildKey.TOSS_SECONDARY_B, supervisor)
-
-    @property
-    def kiwoom_crosscheck(self) -> ProcessSupervisor | None:
-        return self.get(StreamChildKey.KIWOOM_CROSSCHECK)
-
-    @kiwoom_crosscheck.setter
-    def kiwoom_crosscheck(self, supervisor: ProcessSupervisor | None) -> None:
-        self.set(StreamChildKey.KIWOOM_CROSSCHECK, supervisor)
 
     @property
     def premarket(self) -> ProcessSupervisor | None:
@@ -2102,22 +2074,6 @@ class DaemonRunner:
             manifest_path=lambda paths, day: paths.ls_nxt_regular_manifest_path(day),
         ),
         StreamChildSpec(
-            key=StreamChildKey.KIWOOM_CROSSCHECK,
-            role=StreamRole.CROSSCHECK,
-            lifecycle=ChildLifecycle.SESSION,
-            enabled=lambda runtime: runtime.collector.kiwoom_crosscheck_enabled,
-            cmd=lambda today, paths, reason: _kiwoom_crosscheck_cmd(today, paths),
-            active=lambda runtime, now, anchors: now.astimezone(_KST).time() < anchors.regular_close,
-            logs=SupervisionLogs(
-                restarted="[DAEMON] stage=kiwoom_crosscheck status=RESTARTED exit_code=%s",
-                circuit_open="[DAEMON] stage=kiwoom_crosscheck status=FAIL reason=circuit_open",
-                circuit_level=logging.WARNING,
-            ),
-            requires_primary=True,
-            journal_vendor=lambda cfg: L0_VENDOR_KIWOOM,
-            manifest_path=lambda paths, day: paths.kiwoom_crosscheck_manifest_path(day),
-        ),
-        StreamChildSpec(
             key=StreamChildKey.INTRADAY_DISCOVERY,
             role=StreamRole.INTRADAY_DISCOVERY,
             lifecycle=ChildLifecycle.SESSION,
@@ -2433,7 +2389,6 @@ class DaemonRunner:
             ch.db_crosscheck_b,
             ch.toss_secondary_a,
             ch.toss_secondary_b,
-            ch.kiwoom_crosscheck,
             ch.premarket,
         ]
         if any(sup is not None and _child_alive(sup) for sup in singles):

@@ -145,8 +145,7 @@ class CollectorSettings(BaseSettings):
     # Vendor limit is 5 declarations per second; the 0.2 s floor keeps the adapter at or below it.
     toss_declare_spacing_s: float = Field(default=0.25, ge=0.2)
     toss_ack_timeout_s: float = Field(default=10.0, gt=0)
-    # Kiwoom REST WebSocket crosscheck (conflated, volume-lossless 0B stream).
-    kiwoom_crosscheck_enabled: bool = False
+    # Kiwoom REST WebSocket adapter (conflated, volume-lossless 0B stream).
     kiwoom_capacity_pairs: int = Field(default=200, ge=1)
     kiwoom_ack_timeout_s: float = Field(default=10.0, gt=0)
     kiwoom_user_agent: str = "krx-alpha"
@@ -198,10 +197,6 @@ class CollectorSettings(BaseSettings):
             - self.ls_dynamic_reserve_symbols
             - market_reserve
         )
-
-    @property
-    def kiwoom_crosscheck_symbol_budget(self) -> int:
-        return self.kiwoom_capacity_pairs // len(self.streams)
 
     @model_validator(mode="after")
     def check_toss_streams(self) -> CollectorSettings:

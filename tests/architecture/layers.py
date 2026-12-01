@@ -124,7 +124,6 @@ LAYER_RANK["src/realtime/adapters/toss.py"] = 3
 LAYER_RANK["src/realtime/adapters/json_ws.py"] = 3
 LAYER_RANK["src/cli/probe_db_stream.py"] = 7
 LAYER_RANK["src/cli/collect_stream_db.py"] = 7
-LAYER_RANK["src/cli/collect_stream_kiwoom.py"] = 7
 LAYER_RANK["src/cli/collect_stream_toss.py"] = 7
 LAYER_RANK["src/cli/collect_stream_ls_nxt.py"] = 7
 LAYER_RANK["src/cli/collect_stream_ls_after.py"] = 7

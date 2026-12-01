@@ -7,13 +7,11 @@ echo "CTX now=$(date '+%F %T %a') rev=$(docker inspect krx-collector --format '{
 # B7 Drive duplicate folders (break rclone check / verification ambiguity)
 dup=$(nice -n 19 $R lsf -R --dirs-only "$RR/l1" 2>/dev/null | sort | uniq -d); n=$(printf '%s' "$dup" | grep -c .)
 echo "B7 $([ "$n" -eq 0 ] && echo PASS || echo FAIL) remote_l1_duplicate_dirs=$n sample=$(printf '%s' "$dup" | head -2 | tr '\n' ',')"
-# C9 Kiwoom dormant; DB artifacts follow secondary_feeds
-env_n=$(docker exec krx-collector sh -c 'env | grep -cE "KRX_ALPHA_KIWOOM_CROSSCHECK_ENABLED=(1|true|True)"' 2>/dev/null)
-art=$(ls -d l0/kiwoom manifest/*.kiwoom.json 2>/dev/null | wc -l)
+# C9 DB artifacts follow secondary_feeds
 dbcfg=$(docker exec krx-collector sh -c 'printf %s "$KRX_ALPHA_FEED_CONTROL_SECONDARY_FEEDS"' 2>/dev/null | grep -c 'db:')
 dbart=$(ls -d l0/db manifest/*.db.json manifest/*.db.1.json 2>/dev/null | wc -l)
 dbok=$([ "$dbcfg" -gt 0 ] && [ "$dbart" -gt 0 ] && echo 1 || { [ "$dbcfg" -eq 0 ] && [ "$dbart" -eq 0 ] && echo 1 || echo 0; })
-echo "C9 $([ "${env_n:-0}" -eq 0 ] && [ "$art" -eq 0 ] && [ "$dbok" = 1 ] && echo PASS || echo FAIL) crosscheck_env_enabled=${env_n:-?} artifacts=$art db_configured=$dbcfg db_artifacts=$dbart"
+echo "C9 $([ "$dbok" = 1 ] && echo PASS || echo FAIL) db_configured=$dbcfg db_artifacts=$dbart"
 # H6 static runtime config
 st=$(docker inspect krx-collector --format '{{.Config.StopTimeout}}|{{.HostConfig.Memory}}|{{.HostConfig.MemorySwap}}')
 IFS='|' read -r sto mem swp <<<"$st"

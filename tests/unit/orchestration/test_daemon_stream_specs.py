@@ -68,7 +68,6 @@ def test_spec_table_order_and_roles() -> None:
         daemon_mod.StreamChildKey.LS_NXT_SECONDARY,
         daemon_mod.StreamChildKey.LS_AFTER_SECONDARY,
         daemon_mod.StreamChildKey.LS_NXT_REGULAR,
-        daemon_mod.StreamChildKey.KIWOOM_CROSSCHECK,
         daemon_mod.StreamChildKey.INTRADAY_DISCOVERY,
         daemon_mod.StreamChildKey.AFTERMARKET,
         daemon_mod.StreamChildKey.PREMARKET,
@@ -91,7 +90,6 @@ def test_spec_table_order_and_roles() -> None:
         daemon_mod.StreamChildKey.LS_NXT_SECONDARY,
         daemon_mod.StreamChildKey.LS_AFTER_SECONDARY,
         daemon_mod.StreamChildKey.LS_NXT_REGULAR,
-        daemon_mod.StreamChildKey.KIWOOM_CROSSCHECK,
         daemon_mod.StreamChildKey.INTRADAY_DISCOVERY,
     ]
 
@@ -527,3 +525,8 @@ def test_ls_nxt_regular_cmd_passes_kis_prefix(tmp_path) -> None:
     assert cmd[cmd.index("--kis-nxt-symbols") + 1] == "60"
     assert cmd[cmd.index("--manifest-path") + 1] == str(paths.ls_nxt_regular_manifest_path(day))
     assert cmd[cmd.index("--candidates-path") + 1] == str(paths.regular_nxt_candidates(day))
+
+
+def test_no_kiwoom_crosscheck_child_spec() -> None:
+    assert not hasattr(daemon_mod.StreamChildKey, "KIWOOM_CROSSCHECK")
+    assert all(spec.key.value != "kiwoom_crosscheck" for spec in daemon_mod.DaemonRunner._STREAM_SPECS)

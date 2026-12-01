@@ -159,17 +159,9 @@ review_by = ""
 couples = ["MarketSweepSettings.kis_data_slot"]
 
 [[flag]]
-name = "CollectorSettings.kiwoom_crosscheck_enabled"
-kind = "experiment"
-default = false
-reason = "Kiwoom cross-check of tape data; added 2026-10-29, never enabled."
-exit_condition = "enable on the VPS with credentials, or delete the feature"
-review_by = "2026-12-11"
-
-[[flag]]
 name = "IntradayAdmissionSettings.enabled"
 kind = "experiment"
 default = false
 reason = "Intraday dynamic admission into the universe; disabled until the live subscription gate."
 exit_condition = "G-LIVESUB passes, or delete"
-review_by = "2026-12-11"
+review_by = "2027-01-31"
