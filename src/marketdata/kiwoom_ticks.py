@@ -22,7 +22,7 @@ _KST = ZoneInfo("Asia/Seoul")
 
 _AUTH_RETURN_CODES: frozenset[int] = frozenset({3})
 _THROTTLE_RETURN_CODE: int = 5
-_TRANSIENT_RETURN_CODES: frozenset[int] = frozenset({7})  # vendor [1631] server-error fault observed 2026-10-30
+_TRANSIENT_RETURN_CODES: frozenset[int] = frozenset({6, 7})  # vendor faults: 7 [1631] server error (2026-10-30), 6 [3003] -995 internal getConnection (2026-12-01)
 
 
 class KiwoomTickTapeError(KrxAlphaError):

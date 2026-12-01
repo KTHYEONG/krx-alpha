@@ -77,6 +77,18 @@ def test_server_error_code_is_transient() -> None:
     assert isinstance(raised.value, KiwoomTickTapeError)
 
 
+def test_internal_connection_code_is_transient() -> None:
+    body = {"return_code": 6, "return_msg": "내부 호출시 오류가 발생하였습니다[3003](-995:fail to getConnection ax_fid)"}
+    session = _PostSession([_Resp(body, headers={"cont-yn": "N"})])
+    with pytest.raises(KiwoomTransientError) as raised:
+        fetch_tick_page("005930", access_token="t", app_key="k", next_key="k1", session=session, timeout_s=5.0)
+    text = str(raised.value)
+    assert "return_code=6" in text
+    assert "[3003]" in text
+    assert "page=continued" in text
+    assert isinstance(raised.value, KiwoomTickTapeError)
+
+
 def test_http_5xx_unparseable_is_transient() -> None:
     session = _PostSession([_Resp(ValueError("no json"), status=503)])
     with pytest.raises(KiwoomTransientError):
