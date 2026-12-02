@@ -91,6 +91,7 @@ async def run_streaming_child(
     replay_pairs: list[tuple[str, str]],
     silence_limit: Callable[[], float | None],
     max_cycles: int | None,
+    page_window_start: Callable[[], int | None] | None = None,
     streamer_factory: Callable[..., RealtimeStreamer],
     stop_deadline_ns: int | None = None,
     close_writer: bool = False,
@@ -133,6 +134,8 @@ async def run_streaming_child(
         for observer in frame_observers:
             sink = LagMonitoringSink(sink, observer)
         extra: dict[str, Any] = {}
+        if page_window_start is not None:
+            extra["page_window_start"] = page_window_start
         if feed_health is not None:
             sink = FeedHealthSink(sink, feed_health.tracker)
             extra["observer"] = feed_health.tracker

@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
+import functools
 import logging
 import pathlib
 import time
+from collections.abc import Callable
 from typing import Any, cast
 
 from src.core.config import DataPaths, FeedControlSettings, IntradayAdmissionSettings, resolve_collector_runtime
 from src.core.errors import KrxAlphaError, MissingCredentialsError, SlotBudgetExceededError
 from src.core.observability import EVENT
-from src.core.session_anchors import resolve_session_anchors
+from src.core.session_anchors import SessionAnchors, resolve_session_anchors
 from src.marketdata.toss_calendar import load_trading_day_cache, trading_day_from_cache
 from src.orchestration.regular_kis import ls_shard_blocks, prior_ls_frame_loads, regular_kis_ls_plan_inputs
 from src.realtime.adapters.kis import KisRealtimeAdapter
@@ -22,12 +24,19 @@ from src.realtime.feed_health import FeedHealthConfig, build_feed_health_tracker
 from src.realtime.kis_lease import KisWebSocketLease
 from src.realtime.kis_sharding import AftermarketShard, load_kis_data_credentials, plan_regular_kis_shards
 from src.realtime.session import DynamicFeed, DynamicPairWatcher, SessionConfig, StreamRoute, bootstrap_session
-from src.realtime.streamer import RealtimeStreamer, regular_kis_silence_limit_s
+from src.realtime.streamer import (
+    RealtimeStreamer,
+    regular_kis_krx_silence_limit_s,
+    regular_kis_silence_limit_s,
+    regular_page_window_start_ns,
+)
 from src.realtime.streaming_child import resolve_clock_overrides, run_streaming_child
 from src.universe.intraday import read_dynamic_admissions
 from src.universe.ipc import CandidateFileError, read_candidate_snapshot, read_candidates
 
 logger = logging.getLogger(__name__)
+
+_KRX_BOOK_STREAM = "H0STASP0"
 
 
 def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -58,6 +67,14 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
     dynamic.add_argument("--max-cycles", type=int, default=None)
     dynamic.add_argument("--venue", choices=["krx", "nxt"], default="krx")
     dynamic.set_defaults(handler=lambda args: asyncio.run(_run_dynamic_stream(args)))
+
+
+def _static_silence_limit(
+    venue: MarketVenue, streams: tuple[str, ...], anchors: SessionAnchors, limit_s: float
+) -> Callable[[dt.datetime], float | None]:
+    if venue is MarketVenue.KRX and _KRX_BOOK_STREAM in streams:
+        return functools.partial(regular_kis_krx_silence_limit_s, anchors=anchors, limit_s=limit_s)
+    return functools.partial(regular_kis_silence_limit_s, anchors=anchors, limit_s=limit_s)
 
 
 def _deadline_ns(expected_close_ns: int, close_grace_s: float) -> int:
@@ -244,13 +261,13 @@ async def _run_stream(args: argparse.Namespace) -> int:
     health_tracker = build_feed_health_tracker(
         feed_id=feed_id, vendor="kis", venue=venue.value, session="regular", session_date=session_date
     )
+    silence_fn = _static_silence_limit(venue, streams, anchors, regular_kis.silence_limit_s)
     await run_streaming_child(
         session=session,
         adapter_factory=_adapter_factory,
         replay_pairs=session.replay_pairs(),
-        silence_limit=lambda: regular_kis_silence_limit_s(
-            dt.datetime.now(dt.UTC), anchors=anchors, limit_s=regular_kis.silence_limit_s
-        ),
+        silence_limit=lambda: silence_fn(dt.datetime.now(dt.UTC)),
+        page_window_start=lambda: regular_page_window_start_ns(dt.datetime.now(dt.UTC), anchors=anchors),
         max_cycles=getattr(args, "max_cycles", None),
         streamer_factory=RealtimeStreamer,
         stop_deadline_ns=deadline,

@@ -18,6 +18,7 @@ from src.core.errors import KrxAlphaError
 from src.core.observability import EVENT, PageKind, page, page_resolved, process_identity_tags
 from src.core.session_anchors import (
     STANDARD_KRX_AFTER_MARKET_OPEN,
+    STANDARD_KRX_PRE_OPEN_CLOSING_PRICE_END,
     STANDARD_NXT_AFTER_MARKET_OPEN,
     STANDARD_NXT_PREMARKET_END,
     STANDARD_NXT_PREMARKET_OPEN,
@@ -102,6 +103,28 @@ def regular_kis_silence_limit_s(
     return None
 
 
+def regular_kis_krx_silence_limit_s(
+    now: dt.datetime, *, anchors: SessionAnchors, limit_s: float = SILENCE_LIMIT_S
+) -> float | None:
+    """Silence limit for a static KIS KRX regular shard that subscribes the order book.
+
+    Arms from the end of pre-open closing-price trading, when the opening-auction book starts streaming.
+    """
+    start = anchors.shift_pre_open(STANDARD_KRX_PRE_OPEN_CLOSING_PRICE_END)
+    if start <= now.astimezone(_KST).time() < anchors.closing_auction_start:
+        return limit_s
+    return None
+
+
+def regular_page_window_start_ns(now: dt.datetime, *, anchors: SessionAnchors) -> int | None:
+    """Wall-clock ns of the regular open on the anchors' date while regular trading is in session, else None."""
+    current = now.astimezone(_KST).time()
+    if not anchors.regular_open <= current < anchors.closing_auction_start:
+        return None
+    opened = dt.datetime.combine(anchors.date, anchors.regular_open, tzinfo=_KST)
+    return int(opened.timestamp()) * 1_000_000_000
+
+
 async def _sleep_unless_stopped(stop: asyncio.Event, delay_s: float) -> None:
     if delay_s <= 0:
         await asyncio.sleep(0)
@@ -180,7 +203,8 @@ class RealtimeStreamer:
     streamer (any connection), or the wall time ``run_forever`` began if no frame
     was ever received, for every non-``"stopped"`` reason. An already-open outage
     keeps its start. The closing gap passed to ``note_gap`` is clamped so
-    ``start <= end``.
+    ``start <= end``. Paging counts only the time since the later of the outage
+    start, the watchdog window opening, and the page window start.
     """
 
     def __init__(
@@ -192,6 +216,7 @@ class RealtimeStreamer:
         flush_every: int = 200,
         flush_interval_s: float = 1.0,
         silence_limit: Callable[[], float | None] | None = None,
+        page_window_start: Callable[[], int | None] | None = None,
         handover: Handover | None = None,
         silence_poll_interval_s: float = SILENCE_POLL_INTERVAL_S,
         handover_state_interval_s: float = HANDOVER_STATE_INTERVAL_S,
@@ -216,6 +241,7 @@ class RealtimeStreamer:
         self._flush_every = flush_every
         self._flush_interval_s = flush_interval_s
         self._silence_limit = silence_limit
+        self._page_window_start = page_window_start
         self._handover = handover
         self._silence_poll_interval_s = silence_poll_interval_s
         self._handover_state_interval_s = handover_state_interval_s
@@ -224,6 +250,7 @@ class RealtimeStreamer:
         self._wall_ns = wall_ns
         self._monotonic = monotonic
         self._outage: tuple[int, str] | None = None
+        self._watch_open_ns: int | None = None
         self._failures: int = 0
         self._outage_alerted: bool = False
         self._outage_page: PageKind | None = None
@@ -361,7 +388,10 @@ class RealtimeStreamer:
                     timeout = self._silence_poll_interval_s
                     if limit is None:
                         armed = False
+                        self._watch_open_ns = None
                     else:
+                        if self._watch_open_ns is None:
+                            self._watch_open_ns = self._wall_ns()
                         if not armed:
                             # Window just opened: an arming baseline later than the last
                             # frame or subscribe keeps a long legitimate quiet period
@@ -520,9 +550,20 @@ class RealtimeStreamer:
                 process_identity_tags(),
             )
             if not self._outage_alerted:
-                outage_s = (self._wall_ns() - self._outage[0]) / 1e9
-                regular = self._silence_limit is not None and self._silence_limit() is not None
-                if reason == "auth_rejected" or (regular and outage_s >= OUTAGE_CRITICAL_S):
+                now_ns = self._wall_ns()
+                start_ns = self._outage[0]
+                outage_s = (now_ns - start_ns) / 1e9
+                if self._page_window_start is not None:
+                    window_ns = self._page_window_start()
+                else:
+                    regular = self._silence_limit is not None and self._silence_limit() is not None
+                    window_ns = start_ns if regular else None
+                page_since: int | None = None
+                if window_ns is not None:
+                    watch_open_ns = self._watch_open_ns if self._watch_open_ns is not None else start_ns
+                    page_since = max(start_ns, watch_open_ns, window_ns)
+                page_outage_s = (now_ns - page_since) / 1e9 if page_since is not None else 0.0
+                if reason == "auth_rejected" or (page_since is not None and page_outage_s >= OUTAGE_CRITICAL_S):
                     self._outage_page = (
                         PageKind.STREAM_AUTH_REJECTED if reason == "auth_rejected" else PageKind.STREAM_OUTAGE
                     )
@@ -530,7 +571,7 @@ class RealtimeStreamer:
                         "[DATA] stage=stream_outage status=CRITICAL reason=%s detail=%s outage_s=%d consecutive_failures=%d%s",
                         reason,
                         self._last_disconnect_detail,
-                        int(outage_s),
+                        int(page_outage_s if page_since is not None else outage_s),
                         self._failures,
                         process_identity_tags(),
                         extra=page(self._outage_page),

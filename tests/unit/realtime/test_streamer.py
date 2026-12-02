@@ -2684,3 +2684,220 @@ def test_injected_sleep_is_awaited_once_per_failed_cycle() -> None:
     asyncio.run(streamer.run_forever(asyncio.Event(), max_cycles=3, backoff_s=1.0, sleep=_sleep))
 
     assert slept == [1.0, 2.0]
+
+
+def _kst_epoch(h, m, s=0):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    return int(dt.datetime(2026, 12, 2, h, m, s, tzinfo=ZoneInfo("Asia/Seoul")).timestamp())
+
+
+def _kis_krx_anchors():
+    import datetime as dt
+
+    from src.core.session_anchors import standard_session_anchors
+
+    return standard_session_anchors(dt.date(2026, 12, 2))
+
+
+def test_regular_kis_krx_silence_arms_at_pre_open_book_window() -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    from src.realtime.streamer import regular_kis_krx_silence_limit_s
+
+    kst = ZoneInfo("Asia/Seoul")
+    anchors = _kis_krx_anchors()
+    times = ((8, 39, 59), (8, 40, 0), (8, 59, 59), (15, 19, 59), (15, 20, 0))
+    got = [regular_kis_krx_silence_limit_s(dt.datetime(2026, 12, 2, *t, tzinfo=kst), anchors=anchors) for t in times]
+    assert got == [None, 30.0, 30.0, 30.0, None]
+
+
+def test_regular_kis_krx_silence_follows_shifted_open() -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    from src.core.session_anchors import AnchorSource, SessionAnchors
+    from src.realtime.streamer import regular_kis_krx_silence_limit_s
+
+    kst = ZoneInfo("Asia/Seoul")
+    anchors = SessionAnchors(
+        date=dt.date(2026, 12, 2),
+        regular_open=dt.time(10, 0),
+        closing_auction_start=dt.time(16, 20),
+        regular_close=dt.time(16, 30),
+        after_market_end=dt.time(20, 0),
+        source=AnchorSource.VENDOR,
+    )
+    assert regular_kis_krx_silence_limit_s(dt.datetime(2026, 12, 2, 9, 39, 59, tzinfo=kst), anchors=anchors) is None
+    assert regular_kis_krx_silence_limit_s(dt.datetime(2026, 12, 2, 9, 40, 0, tzinfo=kst), anchors=anchors) == 30.0
+
+
+def test_regular_page_window_start_ns_only_inside_regular_hours() -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    from src.realtime.streamer import regular_page_window_start_ns
+
+    kst = ZoneInfo("Asia/Seoul")
+    anchors = _kis_krx_anchors()
+    nine = _kst_epoch(9, 0) * 1_000_000_000
+    times = ((8, 59, 59), (9, 0, 0), (15, 19, 59), (15, 20, 0))
+    got = [regular_page_window_start_ns(dt.datetime(2026, 12, 2, *t, tzinfo=kst), anchors=anchors) for t in times]
+    assert got == [None, nine, nine, None]
+
+
+class _TickingSilentAdapter:
+    """Silent until the test clock reaches ``frame_at_s``; each receive turn advances the clock."""
+
+    name = "kis"
+    capacity_pairs = 40
+
+    def __init__(self, stop, clock, *, frame_at_s):
+        self._stop = stop
+        self._clock = clock
+        self._frame_at_s = frame_at_s
+
+    async def connect(self):
+        return None
+
+    async def subscribe(self, pairs):
+        return []
+
+    async def recv(self):
+        import asyncio
+
+        from src.realtime.contracts import L0Frame
+
+        while self._clock["s"] < self._frame_at_s:
+            self._clock["s"] += 1.0
+            await asyncio.sleep(0.001)
+        self._stop.set()
+        return L0Frame("kis", "H0STCNT0", "005930", "x", 1, int(self._clock["s"] * 1e9), 1, "kis-1")
+
+    async def aclose(self):
+        return None
+
+
+class _ClockGapSink:
+    def __init__(self):
+        self.gaps = []
+
+    def record(self, frame):
+        return None
+
+    def note_ack(self, vendor, ack):
+        return None
+
+    def note_gap(self, symbol, start, end, reason):
+        self.gaps.append((symbol, start, end, reason))
+
+    def flush(self):
+        return 0
+
+
+def _run_clocked(*, start_s, frame_at_s, sink, silence_limit=None, page_window_start=None, max_cycles=None):
+    """Drive run_forever on a clock advanced by the silent adapter and by backoff sleeps.
+
+    ``silence_limit`` and ``page_window_start`` take the clock dict, so they read the same time as the streamer.
+    """
+    import asyncio
+
+    from src.realtime.streamer import RealtimeStreamer
+
+    clock = {"s": float(start_s)}
+    stop = asyncio.Event()
+    streamer = RealtimeStreamer(
+        adapter=_TickingSilentAdapter(stop, clock, frame_at_s=frame_at_s),
+        sink=sink,
+        replay_pairs=[("005930", "H0STCNT0")],
+        silence_limit=None if silence_limit is None else (lambda: silence_limit(clock)),
+        page_window_start=None if page_window_start is None else (lambda: page_window_start(clock)),
+        silence_poll_interval_s=0.001,
+        backoff_max_s=1.0,
+        rng=lambda: 1.0,
+        wall_ns=lambda: int(clock["s"] * 1e9),
+        monotonic=lambda: clock["s"],
+    )
+
+    async def _sleep(seconds):
+        clock["s"] += seconds
+
+    asyncio.run(streamer.run_forever(stop, max_cycles=max_cycles, backoff_s=1.0, sleep=_sleep))
+    return clock
+
+
+def _critical_outage_s(caplog) -> list[int]:
+    import logging
+
+    return [
+        int(r.getMessage().split("outage_s=")[1].split()[0])
+        for r in caplog.records
+        if r.levelno == logging.CRITICAL
+    ]
+
+
+def _utc(clock):
+    import datetime as dt
+
+    return dt.datetime.fromtimestamp(clock["s"], dt.UTC)
+
+
+def test_preopen_dead_session_recovering_after_open_does_not_page(caplog) -> None:
+    import logging
+
+    from src.realtime.streamer import regular_kis_krx_silence_limit_s, regular_page_window_start_ns
+
+    anchors = _kis_krx_anchors()
+    sink = _ClockGapSink()
+    start = _kst_epoch(8, 28)
+
+    with caplog.at_level(logging.WARNING):
+        _run_clocked(
+            start_s=start,
+            frame_at_s=_kst_epoch(9, 1, 6),
+            sink=sink,
+            silence_limit=lambda c: regular_kis_krx_silence_limit_s(_utc(c), anchors=anchors),
+            page_window_start=lambda c: regular_page_window_start_ns(_utc(c), anchors=anchors),
+        )
+
+    assert _critical_outage_s(caplog) == []
+    assert "stage=stream_outage" not in caplog.text
+    assert sink.gaps
+    assert all(g[1] == start * 1_000_000_000 and g[2] == _kst_epoch(9, 1, 6) * 1_000_000_000 for g in sink.gaps)
+
+
+def test_outage_paging_counts_only_regular_window_time(caplog) -> None:
+    import logging
+
+    from src.realtime.streamer import regular_kis_krx_silence_limit_s, regular_page_window_start_ns
+
+    anchors = _kis_krx_anchors()
+    with caplog.at_level(logging.WARNING):
+        _run_clocked(
+            start_s=_kst_epoch(8, 28),
+            frame_at_s=_kst_epoch(9, 6),
+            sink=_ClockGapSink(),
+            silence_limit=lambda c: regular_kis_krx_silence_limit_s(_utc(c), anchors=anchors),
+            page_window_start=lambda c: regular_page_window_start_ns(_utc(c), anchors=anchors),
+        )
+
+    criticals = _critical_outage_s(caplog)
+    assert len(criticals) == 1
+    assert 300 <= criticals[0] <= 360
+
+
+def test_paging_clamped_to_watch_open_without_page_window(caplog) -> None:
+    with caplog.at_level("WARNING"):
+        _run_clocked(
+            start_s=0.0,
+            frame_at_s=10**9,
+            sink=_ClockGapSink(),
+            silence_limit=lambda c: 30.0 if c["s"] >= 1800.0 else None,
+            max_cycles=100,
+        )
+
+    criticals = _critical_outage_s(caplog)
+    assert len(criticals) == 1
+    assert 300 <= criticals[0] <= 360

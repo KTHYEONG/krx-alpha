@@ -448,3 +448,54 @@ def test_ls_shard_blocks_empty_for_non_ls_vendor_and_unreadable_candidates(tmp_p
     )
     assert ls_shard_blocks(tmp_path / "pool.json", kis) == ()
     assert ls_shard_blocks(tmp_path / "missing.json", ls) == ()
+
+
+def test_static_krx_shard_uses_pre_open_book_watchdog() -> None:
+    from src.core.session_anchors import standard_session_anchors
+    from src.realtime.contracts import MarketVenue
+
+    anchors = standard_session_anchors(dt.date(2026, 12, 2))
+    at_0845 = dt.datetime(2026, 12, 2, 8, 45, tzinfo=_KST)
+    limit = collect_regular_kis._static_silence_limit(
+        MarketVenue.KRX, ("H0STCNT0", "H0STASP0"), anchors, 30.0
+    )
+    assert limit(at_0845) == 30.0
+
+
+def test_static_nxt_or_trade_only_shard_keeps_regular_window() -> None:
+    from src.core.session_anchors import standard_session_anchors
+    from src.realtime.contracts import MarketVenue
+
+    anchors = standard_session_anchors(dt.date(2026, 12, 2))
+    at_0845 = dt.datetime(2026, 12, 2, 8, 45, tzinfo=_KST)
+    nxt = collect_regular_kis._static_silence_limit(
+        MarketVenue.NXT, ("H0NXCNT0", "H0NXASP0"), anchors, 30.0
+    )
+    trade_only = collect_regular_kis._static_silence_limit(
+        MarketVenue.KRX, ("H0STCNT0",), anchors, 30.0
+    )
+    assert nxt(at_0845) is None
+    assert trade_only(at_0845) is None
+
+
+def test_run_stream_passes_page_window_start(monkeypatch, tmp_path) -> None:
+    import time
+
+    import src.realtime.session as session_mod
+
+    day = dt.date(2026, 9, 16)
+    _write_candidates(tmp_path / "pool.json", day=day, symbols=("005930",))
+    monkeypatch.setattr(collect_regular_kis, "resolve_collector_runtime", lambda **kw: _runtime())
+    monkeypatch.setattr(collect_regular_kis, "load_kis_data_credentials", lambda: _creds())
+    monkeypatch.setattr(session_mod, "measure_ntp_offset_ns", lambda *a, **kw: 0)
+    noon = dt.datetime(2026, 9, 16, 10, 0, tzinfo=_KST)
+    monkeypatch.setattr(time, "time_ns", lambda: int(noon.timestamp() * 1_000_000_000))
+    captured: dict = {}
+
+    async def _fake_child(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(collect_regular_kis, "run_streaming_child", _fake_child)
+    assert asyncio.run(collect_regular_kis._run_stream(_args(tmp_path, day="2026-09-16", symbols="005930"))) == 0
+    assert callable(captured["page_window_start"])
+    assert callable(captured["silence_limit"])

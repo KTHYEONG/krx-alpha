@@ -20,6 +20,8 @@ logger = logging.getLogger(__name__)
 STANDARD_REGULAR_OPEN: dt.time = dt.time(9, 0)
 STANDARD_CLOSING_AUCTION: dt.time = dt.time(15, 20)
 STANDARD_REGULAR_CLOSE: dt.time = dt.time(15, 30)
+# End of KRX pre-open closing-price trading; the opening-auction book streams continuously after it.
+STANDARD_KRX_PRE_OPEN_CLOSING_PRICE_END: dt.time = dt.time(8, 40)
 STANDARD_POST_CLOSING_PRICE_OPEN: dt.time = dt.time(15, 40)
 STANDARD_NXT_AFTER_MARKET_OPEN: dt.time = dt.time(15, 40)
 STANDARD_KRX_AFTER_MARKET_OPEN: dt.time = dt.time(16, 0)
