@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import logging
+import math
 import random
 import sys
 import time
@@ -123,6 +124,16 @@ def regular_page_window_start_ns(now: dt.datetime, *, anchors: SessionAnchors) -
         return None
     opened = dt.datetime.combine(anchors.date, anchors.regular_open, tzinfo=_KST)
     return int(opened.timestamp()) * 1_000_000_000
+
+
+def _backoff_base_s(cap: float, backoff_s: float, failures: int) -> float:
+    """Return backoff_s * 2**(failures-1), or a value that the cap clamps to, without float overflow."""
+    exp = failures - 1
+    if backoff_s > 0 and cap > 0:
+        # Past this exponent the base already exceeds cap, so clamping it cannot change min(cap, base).
+        exp = min(exp, math.ceil(math.log2(cap / backoff_s)) + 1)
+        return math.ldexp(backoff_s, exp)
+    return backoff_s * 2.0 ** min(exp, sys.float_info.max_exp - 1)
 
 
 async def _sleep_unless_stopped(stop: asyncio.Event, delay_s: float) -> None:
@@ -537,7 +548,7 @@ class RealtimeStreamer:
             if self._observer is not None:
                 self._observer.on_disconnected(self._wall_ns() / 1e9, reason)
             cap = AUTH_BACKOFF_MAX_S if reason == "auth_rejected" else self._backoff_max_s
-            delay = min(cap, backoff_s * 2 ** (self._failures - 1)) * (0.5 + self._rng() / 2)
+            delay = min(cap, _backoff_base_s(cap, backoff_s, self._failures)) * (0.5 + self._rng() / 2)
             logger.warning(
                 "[DATA] stage=stream_disconnect reason=%s frames=%d consecutive_failures=%d backoff_s=%.2f "
                 "last_frame_age_s=%s last_pingpong_age_s=%s pingpongs=%s detail=%s%s",

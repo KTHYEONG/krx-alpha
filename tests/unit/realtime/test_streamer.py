@@ -2901,3 +2901,56 @@ def test_paging_clamped_to_watch_open_without_page_window(caplog) -> None:
     criticals = _critical_outage_s(caplog)
     assert len(criticals) == 1
     assert 300 <= criticals[0] <= 360
+
+
+def test_backoff_delay_does_not_overflow_after_many_failures() -> None:
+    import asyncio
+
+    from src.realtime.contracts import VendorDisconnected
+    from src.realtime.streamer import RealtimeStreamer
+
+    class _Adapter:
+        name = "ls"
+        capacity_pairs = 200
+
+        async def connect(self):
+            return None
+
+        async def subscribe(self, pairs):
+            return []
+
+        async def recv(self):
+            raise VendorDisconnected("closed")
+
+        async def aclose(self):
+            return None
+
+    slept: list[float] = []
+
+    async def _sleep(s):
+        slept.append(s)
+
+    streamer = RealtimeStreamer(
+        adapter=_Adapter(),
+        sink=_recording_sink(),
+        replay_pairs=[("005930", "H0STCNT0")],
+        backoff_max_s=60.0,
+        rng=lambda: 1.0,
+        wall_ns=lambda: 0,
+    )
+
+    asyncio.run(streamer.run_forever(asyncio.Event(), max_cycles=1100, backoff_s=1.0, sleep=_sleep))
+
+    # The final cycle exits before sleeping, so 1100 failed cycles produce 1099 sleeps.
+    assert len(slept) == 1099
+    assert slept[-3:] == [60.0, 60.0, 60.0]
+
+
+def test_backoff_base_matches_plain_power_and_survives_nonpositive_base() -> None:
+    from src.realtime.streamer import _backoff_base_s
+
+    assert _backoff_base_s(60.0, 1.0, 5) == 16.0
+    assert _backoff_base_s(60.0, 0.5, 3) == 2.0
+    assert _backoff_base_s(60.0, 1.0, 5000) >= 60.0
+    assert _backoff_base_s(60.0, 0.0, 5000) == 0.0
+    assert _backoff_base_s(60.0, -1.0, 2) == -2.0
