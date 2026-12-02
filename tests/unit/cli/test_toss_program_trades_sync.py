@@ -63,7 +63,7 @@ def _seed_bars(bars_dir, entries: dict[str, list[dt.date]]) -> None:
     upsert_month_partitions(bars_dir, frame, key_columns=("date", "symbol"), sort_columns=("date", "symbol"))
 
 
-def _gap_result(*, status, missing=None, window=(), stale=(), tracked=("000001",), gap_targets=()):
+def _gap_result(*, status, missing=None, window=(), stale=(), tracked=("000001",), gap_targets=(), not_found=()):
     from src.marketdata.program_trade_service import ProgramTradesSyncResult
     from src.marketdata.toss_program_trades import ProgramTradeGapReport
 
@@ -78,6 +78,7 @@ def _gap_result(*, status, missing=None, window=(), stale=(), tracked=("000001",
         tracked=tuple(tracked),
         gap_targets=tuple(gap_targets),
         gap_report=report,
+        vendor_not_found_symbols=tuple(not_found),
     )
 
 
@@ -374,3 +375,76 @@ def test_gap_log_sample_is_sorted_and_limited_to_ten_pairs(tmp_path, monkeypatch
         assert cli.main(["--session-date", "2026-09-25", "--complete-through", "2026-09-24"]) == 2
     message = next(record.getMessage() for record in caplog.records if "status=GAPS" in record.getMessage())
     assert message.split(" sample=", 1)[1].split(",") == [f"000001:{value}" for value in days[:10]]
+
+
+def _run_gap_case(tmp_path, monkeypatch, caplog, *, missing, not_found):
+    import logging
+
+    from src.cli import toss_program_trades_sync as cli
+    from src.marketdata.toss_program_trades import ProgramTradeGapStatus
+
+    _sync_env(monkeypatch, tmp_path)
+    monkeypatch.delenv("KRX_ALPHA_TOSS_PROGRAM_GAP_VENDOR_NOT_FOUND_MAX_SYMBOLS", raising=False)
+    monkeypatch.setattr(
+        cli,
+        "sync_program_trades_forward",
+        lambda **kwargs: _gap_result(
+            status=ProgramTradeGapStatus.GAPS,
+            missing=missing,
+            window=(dt.date(2026, 9, 1), dt.date(2026, 9, 2), dt.date(2026, 9, 3)),
+            gap_targets=tuple(missing),
+            not_found=not_found,
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        rc = cli.main(["--session-date", "2026-09-25", "--complete-through", "2026-09-24"])
+    gap_levels = [r.levelno for r in caplog.records if "stage=program_trades_gap status=GAPS" in r.getMessage()]
+    return rc, gap_levels, caplog.text
+
+
+def test_single_vendor_404_symbol_gap_logs_warning_not_critical(tmp_path, monkeypatch, caplog) -> None:
+    # Given: 잔여 갭이 벤더 404 종목 하나뿐 (12-02 475250 사례)
+    import logging
+
+    # When
+    rc, levels, text = _run_gap_case(
+        tmp_path, monkeypatch, caplog, missing={"475250": (dt.date(2026, 9, 2),)}, not_found=("475250",)
+    )
+
+    # Then: 페이징 없는 WARNING 한 줄, 갭은 여전히 exit 2
+    assert levels == [logging.WARNING]
+    assert "cause=vendor_not_found" in text
+    assert rc == 2
+
+
+def test_two_vendor_404_symbols_gap_still_critical(tmp_path, monkeypatch, caplog) -> None:
+    # Given: 벤더 404 종목 두 개의 잔여 갭 (기본 상한 1 초과)
+    import logging
+
+    # When
+    rc, levels, text = _run_gap_case(
+        tmp_path,
+        monkeypatch,
+        caplog,
+        missing={"000001": (dt.date(2026, 9, 2),), "000002": (dt.date(2026, 9, 2),)},
+        not_found=("000001", "000002"),
+    )
+
+    # Then
+    assert levels == [logging.CRITICAL]
+    assert "cause=unresolved" in text
+    assert rc == 2
+
+
+def test_single_symbol_gap_without_vendor_404_still_critical(tmp_path, monkeypatch, caplog) -> None:
+    # Given: 갭 종목은 하나지만 404 는 다른 종목에서 났다
+    import logging
+
+    # When
+    rc, levels, _ = _run_gap_case(
+        tmp_path, monkeypatch, caplog, missing={"000001": (dt.date(2026, 9, 2),)}, not_found=("000009",)
+    )
+
+    # Then
+    assert levels == [logging.CRITICAL]
+    assert rc == 2

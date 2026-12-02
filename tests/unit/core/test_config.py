@@ -1047,6 +1047,24 @@ def test_toss_program_trades_gap_check_business_days_defaults(monkeypatch) -> No
     assert settings.gap_check_business_days == 20
 
 
+def test_toss_program_trades_gap_vendor_not_found_max_symbols_default_and_bounds(monkeypatch) -> None:
+    # Given: 환경변수 없음
+    import os
+
+    import pytest
+    from pydantic import ValidationError
+
+    from src.core.config import TossProgramTradesSettings
+
+    for name in [n for n in os.environ if n.startswith("KRX_ALPHA_TOSS_PROGRAM_")]:
+        monkeypatch.delenv(name, raising=False)
+
+    # When / Then: 기본 1종목, 음수는 fail-closed
+    assert TossProgramTradesSettings().gap_vendor_not_found_max_symbols == 1
+    with pytest.raises(ValidationError):
+        TossProgramTradesSettings(gap_vendor_not_found_max_symbols=-1)
+
+
 def test_toss_program_trades_gap_check_business_days_rejects_zero() -> None:
     # Given: 0인 갭 점검 창
     import pytest

@@ -7,6 +7,7 @@ import pathlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from http import HTTPStatus
 from typing import Any
 
 import polars as pl
@@ -20,7 +21,12 @@ from src.marketdata.partitioned_store import (
     scan_month_partitions,
     upsert_month_partitions,
 )
-from src.marketdata.toss_auth import TOSS_TRANSIENT_EXCEPTIONS, is_auth_rejection, is_invalid_token_envelope
+from src.marketdata.toss_auth import (
+    TOSS_TRANSIENT_EXCEPTIONS,
+    http_status_code,
+    is_auth_rejection,
+    is_invalid_token_envelope,
+)
 
 TOSS_PROGRAM_TRADES_URL_TEMPLATE: str = "https://openapi.tossinvest.com/api/v1/stocks/{symbol}/program-trades"
 TOSS_PROGRAM_TRADES_PAGE_COUNT: int = 100
@@ -54,6 +60,10 @@ class TossProgramTradesError(KrxAlphaError):
 
 class _TossProgramTradesAuthRejected(TossProgramTradesError):  # noqa: N818 - internal retry signal, surfaced as TossProgramTradesError
     """Vendor auth rejection (HTTP 401 or invalid-token envelope) warranting one rotation."""
+
+
+class TossProgramTradesNotFound(TossProgramTradesError):  # noqa: N818 - surfaced as TossProgramTradesError
+    """Vendor HTTP 404 for one symbol: the vendor does not serve this code at all."""
 
 
 def _parse_int(value: object) -> int:
@@ -102,6 +112,8 @@ def fetch_program_trades_page(
     except requests.HTTPError as exc:
         if is_auth_rejection(exc):
             raise _TossProgramTradesAuthRejected(f"toss program-trades auth rejected for {symbol}") from exc
+        if http_status_code(exc) == HTTPStatus.NOT_FOUND:
+            raise TossProgramTradesNotFound(f"toss program-trades request failed for {symbol}: {exc}") from exc
         raise TossProgramTradesError(f"toss program-trades request failed for {symbol}: {exc}") from exc
     except requests.RequestException as exc:
         raise TossProgramTradesError(f"toss program-trades request failed for {symbol}: {exc}") from exc

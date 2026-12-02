@@ -23,6 +23,7 @@ from src.marketdata.toss_program_trades import (
     ProgramTradeGapReport,
     ProgramTradeGapStatus,
     TossProgramTradesError,
+    TossProgramTradesNotFound,
     _TossProgramTradesAuthRejected,
     append_program_trades,
     backfill_program_trades_history,
@@ -93,12 +94,14 @@ def _fetch_symbol(
     symbol: str,
     tokens: _TokenSession,
     fetch: Callable[..., Sequence[dict[str, object]]],
+    not_found: set[str] | None = None,
 ) -> Sequence[dict[str, object]] | None:
     """Fetch one symbol with a single token rotation on auth rejection.
 
     Returns:
         Fetched rows, or ``None`` when this symbol failed for a symbol-local reason
-        (logged and skipped so the remaining symbols still run).
+        (logged and skipped so the remaining symbols still run); a vendor 404 also
+        adds the symbol to ``not_found`` when given.
 
     Raises:
         TossProgramTradesError: When token issuance fails or the rotated token is
@@ -114,6 +117,8 @@ def _fetch_symbol(
     except (_TossProgramTradesAuthRejected, _TokenIssuanceFailed):
         raise
     except TossProgramTradesError as exc:
+        if not_found is not None and isinstance(exc, TossProgramTradesNotFound):
+            not_found.add(symbol)
         logger.warning("[DATA] stage=toss_program_backfill status=SKIP symbol=%s reason=%s", symbol, str(exc))
         return None
 
@@ -137,6 +142,7 @@ class ProgramTradesSyncResult:
     gap_targets: tuple[str, ...] = ()
     gap_report: ProgramTradeGapReport | None = None
     vendor_empty_pairs: int = 0
+    vendor_not_found_symbols: tuple[str, ...] = ()
 
 
 def _pre_sync_gap_floors(
@@ -305,6 +311,7 @@ def sync_program_trades_forward(
     symbols_ok = 0
     symbols_failed = 0
     refetched_floors: dict[str, dt.date] = {}
+    not_found: set[str] = set()
     fetched: list[dict[str, object]] = []
     fetched_max: dict[str, dt.date] = {}
     for symbol in union:
@@ -318,6 +325,7 @@ def sync_program_trades_forward(
                 session=session,
                 throttle=limiter.acquire,
             ),
+            not_found,
         )
         if rows is None:
             symbols_failed += 1
@@ -375,6 +383,7 @@ def sync_program_trades_forward(
         gap_targets=gap_targets,
         gap_report=gap_report,
         vendor_empty_pairs=vendor_empty_pairs,
+        vendor_not_found_symbols=tuple(sorted(not_found)),
     )
 
 

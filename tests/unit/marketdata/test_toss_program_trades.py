@@ -344,10 +344,22 @@ def test_fetch_program_trades_page_does_not_retry_permanent_http_error() -> None
     # Given: 상장폐지 종목의 404 (동일 요청을 반복해도 결과가 같은 영구 오류)
     session = _AlwaysHttpErrorSession(404)
 
-    # When / Then: 재시도 없이 즉시 실패, 호출 1회뿐
-    with pytest.raises(TossProgramTradesError, match="request failed"):
+    # When / Then: 재시도 없이 즉시 실패, 호출 1회뿐, 404 전용 예외로 구분
+    with pytest.raises(tpt.TossProgramTradesNotFound, match="request failed"):
         tpt.fetch_program_trades_page("094800", access_token="tok", session=session)
     assert session.calls == 1
+
+
+def test_fetch_program_trades_page_other_client_error_is_not_not_found() -> None:
+    # Given: 404가 아닌 영구 4xx (400)
+    session = _AlwaysHttpErrorSession(400)
+
+    # When
+    with pytest.raises(TossProgramTradesError) as info:
+        tpt.fetch_program_trades_page("094800", access_token="tok", session=session)
+
+    # Then: 일반 실패로 남고 404 전용 예외가 아니다
+    assert not isinstance(info.value, tpt.TossProgramTradesNotFound)
 
 
 def test_symbols_needing_backfill_returns_all_when_store_missing(tmp_path) -> None:

@@ -1040,3 +1040,39 @@ def test_forward_sync_failed_refetch_is_never_vendor_empty(tmp_path, monkeypatch
     assert result.gap_report is not None
     assert result.gap_report.status is ProgramTradeGapStatus.GAPS
     assert result.vendor_empty_pairs == 0
+
+
+def test_forward_sync_reports_only_vendor_404_symbols_as_not_found(tmp_path, monkeypatch) -> None:
+    # Given: 005930 은 벤더 404, 000660 은 일반 실패, 035720 은 정상
+    from src.marketdata import program_trade_service as service
+    from src.marketdata.toss_program_trades import TossProgramTradesError, TossProgramTradesNotFound
+
+    store = tmp_path / "program_trades"
+    _seed(store, {"005930": [dt.date(2026, 9, 17)], "000660": [dt.date(2026, 9, 17)], "035720": [dt.date(2026, 9, 17)]})
+    monkeypatch.setattr(service, "issue_access_token", lambda **kwargs: "tok")
+
+    def _fetch(symbol, *, access_token, min_date, **kwargs):
+        if symbol == "005930":
+            raise TossProgramTradesNotFound("404 Not Found")
+        if symbol == "000660":
+            raise TossProgramTradesError("500 Server Error")
+        return _range_rows(symbol, min_date, dt.date(2026, 9, 25))
+
+    monkeypatch.setattr(service, "backfill_program_trades_history", _fetch)
+
+    # When
+    out = service.sync_program_trades_forward(
+        store_root=store,
+        session_date=dt.date(2026, 9, 25),
+        complete_through=dt.date(2026, 9, 24),
+        candidate_symbols=(),
+        lookback_days=120,
+        app_key="k",
+        app_secret="s",
+        rate_per_s=1000.0,
+        cache_dir=tmp_path / "cache",
+    )
+
+    # Then: 404 종목만 vendor_not_found 로 보고되고 두 실패 모두 SKIP 으로 계수된다
+    assert out.vendor_not_found_symbols == ("005930",)
+    assert (out.symbols_ok, out.symbols_failed) == (1, 2)

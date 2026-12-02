@@ -116,8 +116,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if report is not None and report.status is ProgramTradeGapStatus.GAPS:
         gap_entries = [f"{symbol}:{day.isoformat()}" for symbol, days in sorted(report.missing.items()) for day in days]
-        logger.critical(
-            "[DATA] stage=program_trades_gap status=GAPS symbols=%d pairs=%d earliest=%s window=%s..%s complete_through=%s sample=%s",
+        vendor_not_found_only = set(report.missing) <= set(result.vendor_not_found_symbols) and (
+            len(report.missing) <= settings.gap_vendor_not_found_max_symbols
+        )
+        logger.log(
+            logging.WARNING if vendor_not_found_only else logging.CRITICAL,
+            "[DATA] stage=program_trades_gap status=GAPS cause=%s symbols=%d pairs=%d earliest=%s window=%s..%s complete_through=%s sample=%s",
+            "vendor_not_found" if vendor_not_found_only else "unresolved",
             len(report.missing),
             report.missing_pairs,
             report.earliest_missing,
