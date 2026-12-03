@@ -456,10 +456,13 @@ def test_static_krx_shard_uses_pre_open_book_watchdog() -> None:
 
     anchors = standard_session_anchors(dt.date(2026, 12, 2))
     at_0845 = dt.datetime(2026, 12, 2, 8, 45, tzinfo=_KST)
+    at_0855 = dt.datetime(2026, 12, 2, 8, 55, tzinfo=_KST)
     limit = collect_regular_kis._static_silence_limit(
         MarketVenue.KRX, ("H0STCNT0", "H0STASP0"), anchors, 30.0
     )
-    assert limit(at_0845) == 30.0
+    # 08:40-08:50 carries no KRX book on any vendor, so the watchdog stays disarmed until 08:50.
+    assert limit(at_0845) is None
+    assert limit(at_0855) == 30.0
 
 
 def test_static_nxt_or_trade_only_shard_keeps_regular_window() -> None:
@@ -467,15 +470,15 @@ def test_static_nxt_or_trade_only_shard_keeps_regular_window() -> None:
     from src.realtime.contracts import MarketVenue
 
     anchors = standard_session_anchors(dt.date(2026, 12, 2))
-    at_0845 = dt.datetime(2026, 12, 2, 8, 45, tzinfo=_KST)
+    at_0855 = dt.datetime(2026, 12, 2, 8, 55, tzinfo=_KST)
     nxt = collect_regular_kis._static_silence_limit(
         MarketVenue.NXT, ("H0NXCNT0", "H0NXASP0"), anchors, 30.0
     )
     trade_only = collect_regular_kis._static_silence_limit(
         MarketVenue.KRX, ("H0STCNT0",), anchors, 30.0
     )
-    assert nxt(at_0845) is None
-    assert trade_only(at_0845) is None
+    assert nxt(at_0855) is None
+    assert trade_only(at_0855) is None
 
 
 def test_run_stream_passes_page_window_start(monkeypatch, tmp_path) -> None:
