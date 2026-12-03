@@ -882,6 +882,10 @@ def test_run_collector_daemon_retries_orchestration_after_backoff_same_day(tmp_p
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(timeout_s)
             return "graceful"
@@ -937,6 +941,10 @@ def test_run_collector_daemon_starts_degraded_streamer_with_recent_candidates(tm
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(timeout_s)
             return "graceful"
@@ -982,6 +990,10 @@ def test_run_collector_daemon_skips_degraded_streamer_when_candidates_too_old(tm
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(timeout_s)
             return "graceful"
@@ -1023,6 +1035,10 @@ def test_run_collector_daemon_replaces_degraded_streamer_after_successful_retry(
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(timeout_s)
             return "graceful"
@@ -1070,6 +1086,10 @@ def test_run_collector_daemon_uses_calendar_cache_when_toss_unavailable(tmp_path
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(timeout_s)
             return "graceful"
@@ -1122,6 +1142,10 @@ def test_run_collector_daemon_skips_day_when_calendar_cache_marks_holiday(tmp_pa
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(timeout_s)
             return "graceful"
@@ -1776,6 +1800,10 @@ def test_run_collector_daemon_logs_failed_store_migration_and_continues(tmp_path
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 

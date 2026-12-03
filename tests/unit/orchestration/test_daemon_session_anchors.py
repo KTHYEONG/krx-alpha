@@ -77,6 +77,10 @@ def _runner(tmp_path, monkeypatch, daemon_mod, *, business=None, after_market_en
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -252,6 +256,10 @@ def test_standard_day_transitions_and_watchdog_unchanged(tmp_path, monkeypatch, 
             def ensure_running(self):
                 return "started"
 
+            def request_stop(self) -> bool:
+                return True
+            def wait_stopped(self, timeout_s: float = 15.0) -> str:
+                return "graceful"
             def stop(self, *, timeout_s=15.0):
                 return "graceful"
 
@@ -434,6 +442,10 @@ def test_csat_snapshot_child_supervised_until_shifted_run_end(tmp_path, monkeypa
             ensured.append("snapshot")
             return "running"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 

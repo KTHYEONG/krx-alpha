@@ -43,6 +43,10 @@ def _snapshot_fake_supervisor(monkeypatch, daemon_mod):
             self.ensure_calls += 1
             return 'started'
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             self.stop_calls.append(timeout_s)
             return 'graceful'

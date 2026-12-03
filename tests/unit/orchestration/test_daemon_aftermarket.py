@@ -81,6 +81,10 @@ def test_daemon_starts_nxt_then_krx_without_stopping_ls(monkeypatch, tmp_path):
     class Supervisor:
         def __init__(self, cmd, breaker): commands.append(cmd)
         def ensure_running(self): return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, timeout_s): return 'stopped'
     plan = tuple(AftermarketShard(venue, index, ('000001',), streams, str(index), f'id{index}') for venue, streams, index in ((MarketVenue.NXT,('H0NXCNT0','H0NXASP0'),0),(MarketVenue.NXT,('H0NXCNT0','H0NXASP0'),1),(MarketVenue.KRX,('H0STCNT0','H0STASP0'),2),(MarketVenue.KRX,('H0STCNT0','H0STASP0'),3)))
     times = iter([dt.datetime(2026,9,15,15,40,tzinfo=ZoneInfo('Asia/Seoul')), dt.datetime(2026,9,15,16,0,tzinfo=ZoneInfo('Asia/Seoul'))])
@@ -112,6 +116,10 @@ def test_daemon_starts_four_sharded_aftermarket_commands(monkeypatch, tmp_path) 
     class Sup:
         def __init__(self, *, cmd, breaker): commands.append(cmd)
         def ensure_running(self): return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, timeout_s): return 'stopped'
     monkeypatch.setattr(daemon, 'plan_aftermarket_shards', lambda **_: plan)
     monkeypatch.setattr(daemon, 'ProcessSupervisor', Sup)
@@ -163,6 +171,10 @@ def test_daemon_refreshes_isolated_aftermarket_snapshot_before_nxt_start(monkeyp
             calls.append(cmd)
         def ensure_running(self):
             return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return 'stopped'
 
@@ -204,6 +216,10 @@ def test_daemon_blocks_aftermarket_when_reselection_fails(monkeypatch, tmp_path,
             commands.append(cmd)
         def ensure_running(self):
             return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return 'stopped'
 
@@ -244,6 +260,10 @@ def test_daemon_retries_aftermarket_reselection_on_failure(monkeypatch, tmp_path
             commands.append(cmd)
         def ensure_running(self):
             return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return 'stopped'
 
@@ -341,6 +361,10 @@ def test_daemon_reselection_passes_classification_exclusions(monkeypatch, tmp_pa
             pass
         def ensure_running(self):
             return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return 'stopped'
 
@@ -394,6 +418,10 @@ def test_daemon_reselection_degrades_once_without_bar_store(monkeypatch, tmp_pat
             pass
         def ensure_running(self):
             return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return 'stopped'
 
@@ -443,6 +471,10 @@ def test_daemon_reselection_degrades_on_unreadable_bar_store(monkeypatch, tmp_pa
             pass
         def ensure_running(self):
             return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return 'stopped'
 
@@ -485,6 +517,10 @@ def test_daemon_restart_aftermarket_on_holiday_plans_nothing(tmp_path, monkeypat
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -538,6 +574,10 @@ def test_daemon_holiday_active_stops_aftermarket_supervisors(tmp_path, monkeypat
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(self.cmd)
             return "graceful"
@@ -577,6 +617,10 @@ class _ScriptedSupervisor:
             return self._results.pop(0)
         return self._results[0]
 
+    def request_stop(self) -> bool:
+        return True
+    def wait_stopped(self, timeout_s: float = 15.0) -> str:
+        return "graceful"
     def stop(self, *, timeout_s=15.0):
         return "graceful"
 
@@ -644,6 +688,10 @@ def test_daemon_reselection_degrades_on_monthless_bar_store(monkeypatch, tmp_pat
             pass
         def ensure_running(self):
             return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return 'stopped'
 
@@ -775,6 +823,10 @@ def _arm_daemon(
                 ensures.append(self.cmd[self.cmd.index("--venue") + 1])
             return "running"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -970,6 +1022,10 @@ def test_shifted_day_does_not_arm_at_standard_times(tmp_path, monkeypatch) -> No
         def ensure_running(self):
             return "running"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -1778,6 +1834,10 @@ def test_aftermarket_reselection_passes_market_map_path(monkeypatch, tmp_path) -
             pass
         def ensure_running(self):
             return 'running'
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return 'stopped'
 

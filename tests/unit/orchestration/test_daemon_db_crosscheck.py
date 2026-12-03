@@ -67,6 +67,10 @@ def test_db_crosscheck_installed_with_own_manifest_cmd(tmp_path, monkeypatch) ->
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -90,6 +94,10 @@ def test_db_crosscheck_install_replaces_live_predecessor(tmp_path, monkeypatch, 
     stops: list[float] = []
 
     class _Old:
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(timeout_s)
             return "graceful"
@@ -171,6 +179,10 @@ def test_db_crosscheck_stopped_with_snapshot_child(tmp_path, monkeypatch) -> Non
         def __init__(self, name):
             self._name = name
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(self._name)
             return "graceful"
@@ -221,6 +233,10 @@ def test_db_crosscheck_absent_from_degraded_mode(tmp_path, monkeypatch) -> None:
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -336,6 +352,10 @@ def _capture_supervisors(monkeypatch, daemon_mod) -> None:
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 

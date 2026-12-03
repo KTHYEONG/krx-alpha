@@ -55,6 +55,10 @@ class _FakeSupervisor:
     def is_running(self):
         return self._running
 
+    def request_stop(self) -> bool:
+        return True
+    def wait_stopped(self, timeout_s: float = 15.0) -> str:
+        return "graceful"
     def stop(self, *, timeout_s=15.0):
         self.stop_calls.append(timeout_s)
         self._running = False

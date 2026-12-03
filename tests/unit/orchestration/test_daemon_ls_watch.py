@@ -44,6 +44,10 @@ class _FakeSup:
         self.calls.append("stop_for_restart")
         return "graceful"
 
+    def request_stop(self) -> bool:
+        return True
+    def wait_stopped(self, timeout_s: float = 15.0) -> str:
+        return "graceful"
     def stop(self, *, timeout_s: float = 15.0) -> str:
         self.calls.append("stop")
         return "graceful"

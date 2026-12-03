@@ -2560,7 +2560,8 @@ class DaemonRunner:
         st = self._state
         st.cycle += 1
         anchors = self._resolve_anchors(now)
-        state = get_target_state(now, schedule_for(anchors, self._sched))
+        schedule = schedule_for(anchors, self._sched)
+        state = get_target_state(now, schedule)
         day, anchors = self._resolve_active_day(now, state, anchors)
         self._log_cycle(now, state)
         if state in _NIGHTLY_BLOCKED_STATES:
@@ -2572,6 +2573,8 @@ class DaemonRunner:
         elif state in (SessionState.STREAMER_ACTIVE, SessionState.FULL_ACTIVE, SessionState.AFTER_MARKET_ACTIVE):
             assert day is not None
             sleep_sec = self._step_active_session(now, state, day, anchors)
+            if state is SessionState.AFTER_MARKET_ACTIVE:
+                sleep_sec = min(sleep_sec, calc_sleep_seconds(now, schedule.after_market_close))
         elif state == SessionState.POST_MARKET_EOD:
             sleep_sec = self._step_post_market_eod(now, day, anchors)
         else:  # NIGHT_SLEEP
@@ -4917,15 +4920,17 @@ class DaemonRunner:
         """
         st = self._state
         ch = self._children
+        ref_day = now.astimezone(_KST).date()
+        run_eod = st.eod_attempted_for != ref_day
+        if run_eod:
+            st.eod_attempted_for = ref_day
+        waited = self._signal_then_wait(self._post_market_stop_targets(run_eod=run_eod))
         if ch.regular is not None:
-            result = self._stop_stream_child(StreamChildKey.REGULAR)
-            logger.info("[DAEMON] stage=streamer_stop result=%s", result, extra=EVENT)
+            logger.info("[DAEMON] stage=streamer_stop result=%s", waited[id(ch.regular)], extra=EVENT)
         self._stop_session_children()
         self._stop_regular_kis_children(clear_circuit_alerts=False)
         self._stop_stream_child(StreamChildKey.REGULAR_LS_B)
-        ref_day = now.astimezone(_KST).date()
-        if st.eod_attempted_for != ref_day:
-            st.eod_attempted_for = ref_day
+        if run_eod:
             self._stop_aftermarket_children(clear_circuit_alerts=True)
             assert day is not None
             if day.status is TradingDayStatus.HOLIDAY:
@@ -4933,6 +4938,31 @@ class DaemonRunner:
             else:
                 self._run_business_eod(now, ref_day, day, anchors)
         return 60.0
+
+    def _post_market_stop_targets(self, *, run_eod: bool) -> list[ProcessSupervisor]:
+        """Return each live child the P-EOD step stops, de-duplicated by identity."""
+        ch = self._children
+        candidates: list[ProcessSupervisor | None] = [
+            ch.get(spec.key) for spec in self._STREAM_SPECS if spec.lifecycle is ChildLifecycle.SESSION
+        ]
+        candidates.append(ch.get(StreamChildKey.REGULAR_LS_B))
+        candidates.extend(ch.regular_kis.values())
+        candidates.extend(ch.regular_nxt.values())
+        candidates.extend(ch.regular_kis_dynamic.values())
+        if run_eod:
+            candidates.extend(ch.aftermarket.values())
+        unique: dict[int, ProcessSupervisor] = {}
+        for sup in candidates:
+            if sup is not None:
+                unique.setdefault(id(sup), sup)
+        return list(unique.values())
+
+    def _signal_then_wait(self, targets: list[ProcessSupervisor]) -> dict[int, str]:
+        """Signal every target before awaiting any; all waits share one CHILD_STOP_TIMEOUT_S deadline."""
+        for sup in targets:
+            sup.request_stop()
+        deadline = time.monotonic() + CHILD_STOP_TIMEOUT_S
+        return {id(sup): sup.wait_stopped(max(0.0, deadline - time.monotonic())) for sup in targets}
 
     def _maybe_catch_up_eod(self, now: dt.datetime, state: SessionState, anchors: SessionAnchors) -> bool:
         """Run the same-evening business-day EOD once when a restart skipped it; True if EOD ran."""

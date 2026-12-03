@@ -306,6 +306,10 @@ def test_replace_constructs_after_stop(tmp_path, monkeypatch, caplog) -> None:
     calls: list[list] = []
 
     class _Old:
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s: float = 15.0) -> str:
             calls.append(["stop", timeout_s])
             return "graceful"
@@ -329,6 +333,10 @@ def test_degraded_upgrade_silences_snapshot_only(tmp_path, monkeypatch, caplog) 
     runner = _runner(tmp_path, monkeypatch, db_feeds_enabled=True)
 
     class _Fake:
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s: float = 15.0) -> str:
             return "graceful"
 

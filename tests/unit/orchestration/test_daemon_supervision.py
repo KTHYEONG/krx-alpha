@@ -282,6 +282,10 @@ def test_run_collector_daemon_ingest_watchdog_alerts_stale_journal_once_and_reco
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -344,6 +348,10 @@ def test_run_collector_daemon_ingest_watchdog_skips_open_and_close_auction_windo
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -461,6 +469,10 @@ def test_daemon_recreates_snapshot_supervisor_after_degraded_retry(tmp_path, mon
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             self.stop_calls.append(timeout_s)
             return "graceful"
@@ -533,6 +545,10 @@ def test_daemon_logs_snapshot_restart_and_circuit_open(tmp_path, monkeypatch, ca
         def take_circuit_alert(self):
             return True
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -621,6 +637,10 @@ def test_daemon_holiday_resolved_once_across_states(tmp_path, monkeypatch, caplo
         def ensure_running(self):
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -740,6 +760,10 @@ def test_daemon_stops_stale_supervisors_on_holiday(tmp_path, monkeypatch) -> Non
             ensures.append(self.cmd[self.cmd.index("--session-date") + 1])
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(self.cmd[self.cmd.index("--session-date") + 1])
             return "graceful"
@@ -769,6 +793,10 @@ def test_holiday_stops_snapshot_child_and_shutdown_collects_regular_child(tmp_pa
     stops: list[float] = []
 
     class _Child:
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s: float = 15.0) -> str:
             stops.append(timeout_s)
             return "graceful"

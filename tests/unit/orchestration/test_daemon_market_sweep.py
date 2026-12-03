@@ -31,6 +31,10 @@ class _FakeSupervisor:
         self.ensured += 1
         return "started"
 
+    def request_stop(self) -> bool:
+        return True
+    def wait_stopped(self, timeout_s: float = 15.0) -> str:
+        return "graceful"
     def stop(self, timeout_s: float) -> str:
         return "graceful"
 

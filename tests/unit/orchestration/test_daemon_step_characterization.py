@@ -203,6 +203,10 @@ class _TimelineHarness:
                 harness.calls.append(["ensure", self._key, result])
                 return result
 
+            def request_stop(self) -> bool:
+                return True
+            def wait_stopped(self, timeout_s: float = 15.0) -> str:
+                return "graceful"
             def stop(self, *, timeout_s: float = 15.0):
                 harness.calls.append(["stop", self._key, timeout_s])
                 return "graceful"

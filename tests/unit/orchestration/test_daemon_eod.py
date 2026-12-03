@@ -47,6 +47,10 @@ def test_run_collector_daemon_eod_stops_supervised_process(tmp_path, monkeypatch
             self.checked = True
             return "started"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stop_calls.append(timeout_s)
             return "graceful"
@@ -414,6 +418,10 @@ def test_run_collector_daemon_clears_supervisor_after_eod_so_next_day_never_rest
             ensured_dates.append(self.cmd[self.cmd.index("--session-date") + 1])
             return "restarted"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             return "graceful"
 
@@ -466,6 +474,10 @@ def test_run_collector_daemon_stops_stale_day_streamer_when_eod_was_missed(tmp_p
             ensured_dates.append(self.cmd[self.cmd.index("--session-date") + 1])
             return "running"
 
+        def request_stop(self) -> bool:
+            return True
+        def wait_stopped(self, timeout_s: float = 15.0) -> str:
+            return "graceful"
         def stop(self, *, timeout_s=15.0):
             stops.append(self.cmd[self.cmd.index("--session-date") + 1])
             return "graceful"
@@ -2749,3 +2761,189 @@ def test_eod_pass1_reuses_fresh_l1(tmp_path, monkeypatch) -> None:
     assert calls[0]["reuse_fresh_l1"] is True
     assert calls[0]["verified_remote_l1"] is None
     assert calls[1]["reuse_fresh_l1"] is True
+
+
+def _eod_step_harness(tmp_path, monkeypatch):
+    from tests.unit.orchestration.test_daemon_step_characterization import _TimelineHarness
+
+    return _TimelineHarness(monkeypatch, tmp_path, holidays=set(), orch_outcomes=[])
+
+
+def test_after_market_sleep_capped_at_close(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    kst = ZoneInfo("Asia/Seoul")
+    harness = _eod_step_harness(tmp_path, monkeypatch)
+    try:
+        out = harness.step(dt.datetime(2026, 9, 16, 19, 59, 57, tzinfo=kst))
+    finally:
+        harness.close()
+    assert out["sleep"] <= 3.0
+
+
+def test_full_active_sleep_not_capped(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    kst = ZoneInfo("Asia/Seoul")
+    harness = _eod_step_harness(tmp_path, monkeypatch)
+    try:
+        out = harness.step(dt.datetime(2026, 9, 16, 15, 0, tzinfo=kst))
+    finally:
+        harness.close()
+    assert out["sleep"] == 10.0
+
+
+class _StopOrderFake:
+    def __init__(self, name: str, log: list, wait_result: str = "graceful", advance=None) -> None:
+        self.name = name
+        self.log = log
+        self.wait_result = wait_result
+        self.advance = advance
+        self.signalled = False
+        self.sigterms = 0
+
+    def request_stop(self) -> bool:
+        if self.signalled:
+            return False
+        self.signalled = True
+        self.sigterms += 1
+        self.log.append(("signal", self.name))
+        return True
+
+    def wait_stopped(self, timeout_s: float) -> str:
+        self.log.append(("wait", self.name, timeout_s))
+        if self.advance is not None:
+            self.advance(timeout_s)
+        return self.wait_result
+
+    def stop(self, *, timeout_s: float = 15.0) -> str:
+        if not self.request_stop():
+            return "not_running"
+        return self.wait_stopped(timeout_s)
+
+
+def _populate_eod_children(runner, log, *, regular_wait="graceful", advance=None) -> dict[str, _StopOrderFake]:
+    from src.orchestration.daemon import StreamChildKey
+
+    ch = runner.children
+    ch.regular_kis.clear()
+    ch.regular_nxt.clear()
+    ch.regular_kis_dynamic.clear()
+    ch.aftermarket.clear()
+    fakes = {
+        "regular": _StopOrderFake("regular", log, wait_result=regular_wait, advance=advance),
+        "snapshot": _StopOrderFake("snapshot", log),
+        "kis0": _StopOrderFake("kis0", log),
+        "kis1": _StopOrderFake("kis1", log),
+        "nxt0": _StopOrderFake("nxt0", log),
+        "ls_b": _StopOrderFake("ls_b", log),
+        "am0": _StopOrderFake("am0", log),
+        "am1": _StopOrderFake("am1", log),
+    }
+    ch.set(StreamChildKey.REGULAR, fakes["regular"])
+    ch.set(StreamChildKey.SNAPSHOT, fakes["snapshot"])
+    ch.set(StreamChildKey.REGULAR_LS_B, fakes["ls_b"])
+    ch.regular_kis["0"] = fakes["kis0"]
+    ch.regular_kis["1"] = fakes["kis1"]
+    ch.regular_nxt["0"] = fakes["nxt0"]
+    ch.aftermarket["krx:0"] = fakes["am0"]
+    ch.aftermarket["krx:1"] = fakes["am1"]
+    return fakes
+
+
+def _eod_runner_at(harness, now):
+    harness.step(now.replace(hour=19, minute=0))
+    return harness.runner
+
+
+def test_post_market_eod_signals_all_before_waiting(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    kst = ZoneInfo("Asia/Seoul")
+    harness = _eod_step_harness(tmp_path, monkeypatch)
+    try:
+        now = dt.datetime(2026, 9, 16, 20, 5, tzinfo=kst)
+        runner = _eod_runner_at(harness, now)
+        log: list = []
+        fakes = _populate_eod_children(runner, log)
+        runner._step_post_market_eod(now, runner._gate.view(now.date(), now), runner._resolve_anchors(now))
+    finally:
+        harness.close()
+    first_wait = next(i for i, e in enumerate(log) if e[0] == "wait")
+    last_signal = max(i for i, e in enumerate(log) if e[0] == "signal")
+    assert last_signal < first_wait
+    assert all(f.sigterms == 1 for f in fakes.values())
+
+
+def test_post_market_eod_second_cycle_leaves_aftermarket_alone(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    kst = ZoneInfo("Asia/Seoul")
+    harness = _eod_step_harness(tmp_path, monkeypatch)
+    try:
+        now = dt.datetime(2026, 9, 16, 20, 5, tzinfo=kst)
+        runner = _eod_runner_at(harness, now)
+        runner.state.eod_attempted_for = now.date()
+        log: list = []
+        fakes = _populate_eod_children(runner, log)
+        runner._step_post_market_eod(now, runner._gate.view(now.date(), now), runner._resolve_anchors(now))
+    finally:
+        harness.close()
+    assert fakes["am0"].sigterms == 0
+    assert fakes["am1"].sigterms == 0
+    assert not any(e[1].startswith("am") for e in log)
+    assert fakes["regular"].sigterms == 1
+    assert fakes["kis0"].sigterms == 1
+
+
+def test_post_market_eod_logs_regular_result(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+    import logging
+    from zoneinfo import ZoneInfo
+
+    import src.orchestration.daemon as daemon_mod
+
+    kst = ZoneInfo("Asia/Seoul")
+    harness = _eod_step_harness(tmp_path, monkeypatch)
+    try:
+        now = dt.datetime(2026, 9, 16, 20, 5, tzinfo=kst)
+        runner = _eod_runner_at(harness, now)
+        log: list = []
+        _populate_eod_children(runner, log, regular_wait="killed")
+        with caplog.at_level(logging.INFO, logger=daemon_mod.logger.name):
+            runner._step_post_market_eod(now, runner._gate.view(now.date(), now), runner._resolve_anchors(now))
+    finally:
+        harness.close()
+    assert "stage=streamer_stop result=killed" in caplog.text
+
+
+def test_post_market_eod_shared_deadline(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    import src.orchestration.daemon as daemon_mod
+
+    kst = ZoneInfo("Asia/Seoul")
+    harness = _eod_step_harness(tmp_path, monkeypatch)
+    try:
+        now = dt.datetime(2026, 9, 16, 20, 5, tzinfo=kst)
+        runner = _eod_runner_at(harness, now)
+        clock = {"t": 1000.0}
+        monkeypatch.setattr(daemon_mod.time, "monotonic", lambda: clock["t"])
+
+        def _consume_deadline(timeout_s: float) -> None:
+            clock["t"] += timeout_s
+
+        log: list = []
+        fakes = _populate_eod_children(runner, log, advance=_consume_deadline)
+        runner._step_post_market_eod(now, runner._gate.view(now.date(), now), runner._resolve_anchors(now))
+    finally:
+        harness.close()
+    waits = [e for e in log if e[0] == "wait"]
+    first_timeout = waits[0][2]
+    assert first_timeout == daemon_mod.CHILD_STOP_TIMEOUT_S
+    assert all(e[2] == 0.0 for e in waits[1:])
