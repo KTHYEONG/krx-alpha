@@ -2709,9 +2709,9 @@ def test_regular_kis_krx_silence_arms_at_pre_open_book_window() -> None:
 
     kst = ZoneInfo("Asia/Seoul")
     anchors = _kis_krx_anchors()
-    times = ((8, 39, 59), (8, 40, 0), (8, 59, 59), (15, 19, 59), (15, 20, 0))
+    times = ((8, 40, 0), (8, 49, 59), (8, 50, 0), (8, 59, 59), (15, 19, 59), (15, 20, 0))
     got = [regular_kis_krx_silence_limit_s(dt.datetime(2026, 12, 2, *t, tzinfo=kst), anchors=anchors) for t in times]
-    assert got == [None, 30.0, 30.0, 30.0, None]
+    assert got == [None, None, 30.0, 30.0, 30.0, None]
 
 
 def test_regular_kis_krx_silence_follows_shifted_open() -> None:
@@ -2730,8 +2730,8 @@ def test_regular_kis_krx_silence_follows_shifted_open() -> None:
         after_market_end=dt.time(20, 0),
         source=AnchorSource.VENDOR,
     )
-    assert regular_kis_krx_silence_limit_s(dt.datetime(2026, 12, 2, 9, 39, 59, tzinfo=kst), anchors=anchors) is None
-    assert regular_kis_krx_silence_limit_s(dt.datetime(2026, 12, 2, 9, 40, 0, tzinfo=kst), anchors=anchors) == 30.0
+    assert regular_kis_krx_silence_limit_s(dt.datetime(2026, 12, 2, 9, 49, 59, tzinfo=kst), anchors=anchors) is None
+    assert regular_kis_krx_silence_limit_s(dt.datetime(2026, 12, 2, 9, 50, 0, tzinfo=kst), anchors=anchors) == 30.0
 
 
 def test_regular_page_window_start_ns_only_inside_regular_hours() -> None:

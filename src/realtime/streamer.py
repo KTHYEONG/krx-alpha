@@ -19,7 +19,7 @@ from src.core.errors import KrxAlphaError
 from src.core.observability import EVENT, PageKind, page, page_resolved, process_identity_tags
 from src.core.session_anchors import (
     STANDARD_KRX_AFTER_MARKET_OPEN,
-    STANDARD_KRX_PRE_OPEN_CLOSING_PRICE_END,
+    STANDARD_KRX_OPENING_AUCTION_BOOK_START,
     STANDARD_NXT_AFTER_MARKET_OPEN,
     STANDARD_NXT_PREMARKET_END,
     STANDARD_NXT_PREMARKET_OPEN,
@@ -109,9 +109,9 @@ def regular_kis_krx_silence_limit_s(
 ) -> float | None:
     """Silence limit for a static KIS KRX regular shard that subscribes the order book.
 
-    Arms from the end of pre-open closing-price trading, when the opening-auction book starts streaming.
+    Arms when the opening-auction book starts streaming; the feed is legitimately silent before it.
     """
-    start = anchors.shift_pre_open(STANDARD_KRX_PRE_OPEN_CLOSING_PRICE_END)
+    start = anchors.shift_pre_open(STANDARD_KRX_OPENING_AUCTION_BOOK_START)
     if start <= now.astimezone(_KST).time() < anchors.closing_auction_start:
         return limit_s
     return None
