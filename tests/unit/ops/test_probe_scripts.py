@@ -217,6 +217,65 @@ def test_eod_q1_fails_on_partial_decompression(tmp_path: Path) -> None:
     assert "C6 INFO" not in result.stdout
 
 
+def _ls_quote(seq: int, hotime: str, offer: str, bid: str, tot_ask: str, tot_bid: str) -> str:
+    import json
+
+    body = {
+        "hotime": hotime, "offerho1": offer, "bidho1": bid, "offerrem1": "10", "bidrem1": "10",
+        "totofferrem": tot_ask, "totbidrem": tot_bid,
+    }
+    raw = json.dumps({"header": {"tr_key": "005930"}, "body": body})
+    return json.dumps({"raw": raw, "conn_id": "a", "conn_seq": seq, "recv_wall_ns": 1763942400000000000})
+
+
+def _ls_quote_journal(data: Path, hour: str, records: list[str]) -> None:
+    directory = data / "l0/ls/krx/krx_after/H0STASP0/dt=2026-11-24"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{hour}.zst").write_text("\n".join(records) + "\n", encoding="utf-8")
+
+
+def _ls_quote_row(result: subprocess.CompletedProcess[str]) -> str:
+    rows = [line for line in result.stdout.splitlines() if "stream=ls/krx/krx_after/H0STASP0" in line and line.startswith("Q1 ")]
+    assert len(rows) == 1, result.stdout
+    return rows[0]
+
+
+def test_eod_q1_blank_transition_quotes_do_not_warn(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    valid = [_ls_quote(seq, "160000", "100", "99", "100", "100") for seq in range(1, 101)]
+    blank = [_ls_quote(seq, "", "0", "0", "0", "0") for seq in range(101, 141)]
+    _ls_quote_journal(data, "09", valid + blank)
+    result = _run_eod(env)
+    assert result.returncode == 0, result.stderr
+    row = _ls_quote_row(result)
+    assert row.startswith("Q1 PASS ")
+    assert "evt_empty=0 blank=40" in row
+
+
+def test_eod_q1_empty_time_with_book_still_counts(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    records = [_ls_quote(seq, "160000", "100", "99", "100", "100") for seq in range(1, 101)]
+    records.append(_ls_quote(101, "", "100", "99", "0", "0"))
+    _ls_quote_journal(data, "09", records)
+    result = _run_eod(env)
+    assert result.returncode == 0, result.stderr
+    row = _ls_quote_row(result)
+    assert row.startswith("Q1 WARN ")
+    assert "evt_empty=1 blank=0" in row
+
+
+def test_eod_q1_blank_malformed_total_is_parse_fail(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    records = [_ls_quote(seq, "160000", "100", "99", "100", "100") for seq in range(1, 101)]
+    records.append(_ls_quote(101, "", "0", "0", "x", "0"))
+    _ls_quote_journal(data, "09", records)
+    result = _run_eod(env)
+    assert result.returncode == 0, result.stderr
+    row = _ls_quote_row(result)
+    assert "parse_fail=1" in row
+    assert "evt_empty=0 blank=0" in row
+
+
 def test_eod_keeps_q2_fail_when_pq_execution_fails(tmp_path: Path) -> None:
     data, env = _eod_fixture(tmp_path)
     manifests = data / "manifest" / "regular_kis"

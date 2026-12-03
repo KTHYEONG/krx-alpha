@@ -208,7 +208,7 @@ for sdir in sorted(glob.glob(f"l0/*/*/*/*/dt={D}")):
     vendor, venue, session, stream = sdir.split("/")[1:5]
     if vendor == "db": print(f"Q1 SKIP(db_format) stream={sdir[3:-14]}"); continue
     quote = stream.endswith("ASP0"); lo, hi = WIN[session]; stream_label = sdir[3:-14]
-    n = bad = dup = reg = hmis = emp = ow = px0 = cr = size = 0; sym = collections.Counter(); last = {}; seen = _SequenceBitmap(Q1_MAX_BITMAP_PAGES)
+    n = bad = dup = reg = hmis = emp = blank = ow = px0 = cr = size = 0; sym = collections.Counter(); last = {}; seen = _SequenceBitmap(Q1_MAX_BITMAP_PAGES)
     for fz in sorted(glob.glob(f"{sdir}/*.zst")):
         size += os.path.getsize(fz); fh = os.path.basename(fz)[:2]
         with subprocess.Popen(["nice", "-n", "19", "zstdcat", fz], stdout=subprocess.PIPE) as process:
@@ -219,8 +219,10 @@ for sdir in sorted(glob.glob(f"l0/*/*/*/*/dt={D}")):
                     if vendor == "ls":
                         j = json.loads(r["raw"]); b = j["body"]; s = j["header"]["tr_key"]; t = b["hotime" if quote else "chetime"]
                         a1, b1, px = (int(b["offerho1"]), int(b["bidho1"]), 1) if quote else (0, 0, int(b["price"]))
+                        ta, tb = (int(b["totofferrem"]), int(b["totbidrem"])) if quote else (0, 0)
                     else:
                         p = r["raw"].split("^"); s, t = p[0], p[1]; a1, b1, px = (int(p[3]), int(p[13]), 1) if quote else (0, 0, int(p[2]))
+                        ta, tb = (int(p[43]), int(p[44])) if quote else (0, 0)
                 except (ValueError, KeyError, IndexError, TypeError): bad += 1; continue
                 conn_id, conn_seq = r.get("conn_id"), r.get("conn_seq")
                 if not isinstance(conn_id, str) or not conn_id or type(conn_seq) is not int:
@@ -235,7 +237,9 @@ for sdir in sorted(glob.glob(f"l0/*/*/*/*/dt={D}")):
                 sym[s] += 1
                 reg += conn_seq < last.get(conn_id, -1); last[conn_id] = conn_seq
                 hmis += dt.datetime.fromtimestamp(r["recv_wall_ns"] / 1e9, K).strftime("%H") != fh
-                if not t: emp += 1
+                if not t:
+                    if quote and a1 == 0 and b1 == 0 and ta == 0 and tb == 0: blank += 1
+                    else: emp += 1
                 else: ow += not lo <= t <= hi
                 px0 += px <= 0; cr += a1 > 0 and b1 > 0 and b1 >= a1
             rc = process.wait()
@@ -244,7 +248,7 @@ for sdir in sorted(glob.glob(f"l0/*/*/*/*/dt={D}")):
                 sys.exit(1)
     g = f"{vendor}/{venue}/{session}"; pl = syms.get(g, set())
     v = "FAIL" if dup or reg else ("WARN" if bad or hmis or ow or px0 or cr or (emp and not (vendor == "ls" and quote and emp <= n * 1e-4)) else "PASS")
-    print(f"Q1 {v} stream={sdir[3:-14]} rec={n} B_per_rec={size // max(n, 1)} parse_fail={bad} dup_seq={dup} seq_regress={reg} hour_mismatch={hmis} evt_empty={emp} out_win={ow} px_le0={px0} crossed={cr}")
+    print(f"Q1 {v} stream={sdir[3:-14]} rec={n} B_per_rec={size // max(n, 1)} parse_fail={bad} dup_seq={dup} seq_regress={reg} hour_mismatch={hmis} evt_empty={emp} blank={blank} out_win={ow} px_le0={px0} crossed={cr}")
     print(f"C6 INFO stream={sdir[3:-14]} syms={len(sym)} planned={len(pl)} no_data={len(pl - set(sym))} unplanned={len(set(sym) - pl)} thin_lt100={sum(1 for x in pl if 0 < sym[x] < 100)}")
 EOF
 )
