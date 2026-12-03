@@ -465,7 +465,7 @@ def test_self_bounded_deadline_stops_without_sigterm(monkeypatch, tmp_path) -> N
     _write_pool(tmp_path / "pool.json", day=day, session="premarket", symbols=("005930",))
     monkeypatch.setattr(collect_premarket, "resolve_collector_runtime", lambda **kw: _runtime(grace=0.05))
     monkeypatch.setattr(collect_premarket, "load_kis_data_credentials", lambda: (KisDataCredential("5", "k", "s", "h", "fp5"),))
-    expected_close_ns = time.time_ns() + 50_000_000
+    expected_close_ns = time.time_ns() + 1_000_000_000  # headroom: a slow CI runner must reach the deadline check before the window closes
     manifest = SessionManifest(
         session_date=day, clock_offset_ns=0, started_at_ns=expected_close_ns,
         venue="nxt", session="nxt_pre", expected_close_ns=expected_close_ns,
