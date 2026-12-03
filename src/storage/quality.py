@@ -104,6 +104,7 @@ class QuoteQualitySummary:
     crossed_book: int
     negative_remain: int
     total_remain_short: int
+    blank: int = 0
 
 
 class DqStatus(StrEnum):
@@ -133,6 +134,7 @@ class DqVerdict:
                 "negative_remain": self.quote.negative_remain,
                 "rows": self.quote.rows,
                 "total_remain_short": self.quote.total_remain_short,
+                "blank": self.quote.blank,
             },
             "reasons": list(self.reasons),
             "status": self.status.value,
@@ -460,6 +462,7 @@ def sum_quote_summaries(summaries: Sequence[QuoteQualitySummary]) -> QuoteQualit
         crossed_book=sum(s.crossed_book for s in items),
         negative_remain=sum(s.negative_remain for s in items),
         total_remain_short=sum(s.total_remain_short for s in items),
+        blank=sum(s.blank for s in items),
     )
 
 
@@ -512,16 +515,28 @@ def _flag_quote_invariants(frame: pl.DataFrame) -> pl.DataFrame:
     top_offer_sum = sum((pl.col(c) for c in [f"offerrem{k}" for k in range(1, _QUOTE_LEVELS + 1)]), start=pl.lit(0))
     top_bid_sum = sum((pl.col(c) for c in [f"bidrem{k}" for k in range(1, _QUOTE_LEVELS + 1)]), start=pl.lit(0))
     return frame.with_columns(
-        dq_decode_fail=(
-            pl.col("shcode").is_null()
-            | pl.col("hotime").is_null()
-            | (totals_ok & (pl.col("totofferrem").is_null() | pl.col("totbidrem").is_null()))
+        dq_blank=(
+            pl.col("shcode").is_not_null()
+            & pl.col("hotime").is_null()
+            & pl.col("offerho1").eq(0).fill_null(False)
+            & pl.col("bidho1").eq(0).fill_null(False)
+            & pl.col("totofferrem").eq(0).fill_null(False)
+            & pl.col("totbidrem").eq(0).fill_null(False)
         ),
     ).with_columns(
-        dq_ladder_disorder=(~pl.col("dq_decode_fail")) & ladder_bad,
-        dq_negative_remain=(~pl.col("dq_decode_fail")) & neg_rem,
-        dq_crossed_book=(~pl.col("dq_decode_fail")) & (~in_auction) & (pl.col("bidho1") > 0) & (pl.col("offerho1") > 0) & (pl.col("bidho1") >= pl.col("offerho1")),
-        dq_total_remain_short=(~pl.col("dq_decode_fail")) & totals_ok & ((pl.col("totofferrem") < top_offer_sum) | (pl.col("totbidrem") < top_bid_sum)),
+        dq_decode_fail=(
+            (
+                pl.col("shcode").is_null()
+                | pl.col("hotime").is_null()
+                | (totals_ok & (pl.col("totofferrem").is_null() | pl.col("totbidrem").is_null()))
+            )
+            & (~pl.col("dq_blank"))
+        ),
+    ).with_columns(
+        dq_ladder_disorder=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & ladder_bad,
+        dq_negative_remain=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & neg_rem,
+        dq_crossed_book=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & (~in_auction) & (pl.col("bidho1") > 0) & (pl.col("offerho1") > 0) & (pl.col("bidho1") >= pl.col("offerho1")),
+        dq_total_remain_short=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & totals_ok & ((pl.col("totofferrem") < top_offer_sum) | (pl.col("totbidrem") < top_bid_sum)),
     )
 
 
@@ -534,6 +549,7 @@ def decode_and_flag_quotes(df: pl.DataFrame, *, chunk_rows: int = _QUOTE_CHUNK_R
     crossed_book = 0
     negative_remain = 0
     total_remain_short = 0
+    blank = 0
     for offset in range(0, quotes.height, chunk_rows):
         chunk = quotes.slice(offset, chunk_rows)
         carried = [c for c in ("market_phase", "exchange_event_time") if c in chunk.columns]
@@ -552,6 +568,7 @@ def decode_and_flag_quotes(df: pl.DataFrame, *, chunk_rows: int = _QUOTE_CHUNK_R
         crossed_book += int(flagged["dq_crossed_book"].sum())
         negative_remain += int(flagged["dq_negative_remain"].sum())
         total_remain_short += int(flagged["dq_total_remain_short"].sum())
+        blank += int(flagged["dq_blank"].sum())
     return QuoteQualitySummary(
         rows=quotes.height,
         decode_fail=decode_fail,
@@ -559,4 +576,5 @@ def decode_and_flag_quotes(df: pl.DataFrame, *, chunk_rows: int = _QUOTE_CHUNK_R
         crossed_book=crossed_book,
         negative_remain=negative_remain,
         total_remain_short=total_remain_short,
+        blank=blank,
     )

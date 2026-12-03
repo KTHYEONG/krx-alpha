@@ -369,11 +369,12 @@ def normalize_l0_partition(
             if quote_summary is not None:
                 quote_quality = quote_summary
                 dq_log(
-                    "[DATA] stage=quality tr_id=%s vendor=%s rows=%d decode_fail=%d ladder_disorder=%d crossed_book=%d negative_remain=%d total_remain_short=%d status=%s reasons=%s",
+                    "[DATA] stage=quality tr_id=%s vendor=%s rows=%d decode_fail=%d blank=%d ladder_disorder=%d crossed_book=%d negative_remain=%d total_remain_short=%d status=%s reasons=%s",
                     stream_name,
                     vendor_label,
                     quote_quality.rows,
                     quote_quality.decode_fail,
+                    quote_quality.blank,
                     quote_quality.ladder_disorder,
                     quote_quality.crossed_book,
                     quote_quality.negative_remain,

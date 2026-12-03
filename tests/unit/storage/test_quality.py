@@ -1057,6 +1057,102 @@ def test_decode_truncated_kis_quote_is_decode_fail_not_crash() -> None:
     assert summary.decode_fail == 1
 
 
+def _ls_quote_raw(hotime: str, *, shcode: str | None = '005930', offer_top: int = 0, bid_top: int = 0, totals: int = 0) -> str:
+    import json
+
+    body: dict[str, str] = {'hotime': hotime}
+    if shcode is not None:
+        body['shcode'] = shcode
+    for k in range(10):
+        body[f'offerho{k + 1}'] = str(offer_top if k == 0 else 0)
+        body[f'bidho{k + 1}'] = str(bid_top if k == 0 else 0)
+        body[f'offerrem{k + 1}'] = '0'
+        body[f'bidrem{k + 1}'] = '0'
+    body['totofferrem'] = str(totals)
+    body['totbidrem'] = str(totals)
+    return json.dumps({'header': {'tr_cd': 'H1_', 'tr_key': '005930'}, 'body': body}, ensure_ascii=False)
+
+
+def test_quote_blank_transition_frame_not_decode_fail() -> None:
+    import polars as pl
+    from src.storage.quality import decode_and_flag_quotes
+
+    # Given: 장 전환 빈 호가 프레임 (시각 공백, 호가/잔량 전부 0)
+    df = pl.DataFrame({'raw': [_ls_quote_raw('')], 'tr_id': ['H0STASP0'], 'vendor': ['ls'], 'recv_wall_ns': [100]})
+
+    # When
+    summary = decode_and_flag_quotes(df)
+
+    # Then
+    assert summary is not None
+    assert summary.blank == 1
+    assert summary.decode_fail == 0
+    assert summary.ladder_disorder == 0
+    assert summary.crossed_book == 0
+    assert summary.negative_remain == 0
+    assert summary.total_remain_short == 0
+
+
+def test_quote_empty_time_with_book_is_decode_fail() -> None:
+    import polars as pl
+    from src.storage.quality import decode_and_flag_quotes
+
+    # Given: 시각 공백이지만 호가가 존재
+    df = pl.DataFrame({'raw': [_ls_quote_raw('', offer_top=70100, bid_top=69900, totals=100)], 'tr_id': ['H0STASP0'], 'vendor': ['ls'], 'recv_wall_ns': [100]})
+
+    # When
+    summary = decode_and_flag_quotes(df)
+
+    # Then
+    assert summary is not None
+    assert summary.decode_fail == 1
+    assert summary.blank == 0
+
+
+def test_quote_blank_requires_symbol() -> None:
+    import polars as pl
+    from src.storage.quality import decode_and_flag_quotes
+
+    # Given: 종목코드 없는 빈 호가 프레임
+    df = pl.DataFrame({'raw': [_ls_quote_raw('', shcode=None)], 'tr_id': ['H0STASP0'], 'vendor': ['ls'], 'recv_wall_ns': [100]})
+
+    # When
+    summary = decode_and_flag_quotes(df)
+
+    # Then
+    assert summary is not None
+    assert summary.decode_fail == 1
+    assert summary.blank == 0
+
+
+def test_quote_blank_does_not_fail_verdict() -> None:
+    import json
+
+    from src.core.config import DataQualitySettings
+    from src.storage.quality import DQ_METADATA_KEY, QuoteQualitySummary, evaluate_stream_quality
+
+    # Given: 15587행 중 빈 전환 프레임 23건, 나머지 정상
+    quote = QuoteQualitySummary(rows=15587, decode_fail=0, ladder_disorder=0, crossed_book=0, negative_remain=0, total_remain_short=0, blank=23)
+
+    # When
+    verdict = evaluate_stream_quality(None, quote, settings=DataQualitySettings())
+
+    # Then
+    assert verdict.status.value != 'FAIL'
+    assert json.loads(verdict.to_metadata()[DQ_METADATA_KEY])['quote']['blank'] == 23
+
+
+def test_sum_quote_summaries_sums_blank() -> None:
+    from src.storage.quality import QuoteQualitySummary, sum_quote_summaries
+
+    a = QuoteQualitySummary(rows=10, decode_fail=0, ladder_disorder=0, crossed_book=0, negative_remain=0, total_remain_short=0, blank=2)
+    b = QuoteQualitySummary(rows=10, decode_fail=0, ladder_disorder=0, crossed_book=0, negative_remain=0, total_remain_short=0, blank=3)
+
+    total = sum_quote_summaries([a, b])
+    assert total is not None
+    assert total.blank == 5
+
+
 def _crossed_ls_raw(hotime: int) -> str:
     import json
 
