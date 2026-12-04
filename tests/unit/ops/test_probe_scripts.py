@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import os
 import shutil
 import subprocess
@@ -505,3 +506,95 @@ def test_p_eod_b4_tolerates_vanishing_tmp() -> None:
     assert 'if n.endswith(".tmp"): continue' in body
     assert "except FileNotFoundError: continue" in body
     assert "stale_before_eod(src, [l[2:]" in body
+
+
+_KST = dt.timezone(dt.timedelta(hours=9))
+
+
+def _p_am_night0() -> dt.datetime:
+    now = dt.datetime.now(_KST)
+    day_offset = 1 if now.time() < dt.time(23, 30) else 0
+    return dt.datetime.combine(now.date() - dt.timedelta(days=day_offset), dt.time(23, 30), _KST)
+
+
+def _p_am_env(tmp_path: Path, started: dt.datetime, log_lines: list[str]) -> dict[str, str]:
+    home = tmp_path / "home"
+    (home / "krx-alpha" / "data").mkdir(parents=True)
+    (home / "krx-alpha" / "data" / "calendar_cache.json").write_text("{}", encoding="utf-8")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    docker = bindir / "docker"
+    docker.write_text(
+        '#!/bin/sh\ncase "$1" in\n'
+        'inspect) echo "running|$STARTED|0|false|$REV" ;;\n'
+        'image) echo "$REV" ;;\n'
+        'logs) cat "$LOG_FILE" ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+    docker.chmod(0o755)
+    systemctl = bindir / "systemctl"
+    systemctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    systemctl.chmod(0o755)
+    log_file = tmp_path / "docker.log"
+    log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    started_utc = started.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
+    return _hermetic_env(
+        HOME=str(home),
+        PATH=f"{bindir}:/usr/bin:/bin",
+        STARTED=started_utc,
+        REV="a" * 40,
+        LOG_FILE=str(log_file),
+    )
+
+
+def _p_am_r5(tmp_path: Path, started: dt.datetime, log_lines: list[str]) -> str:
+    result = subprocess.run(  # noqa: S603 - fixed argv, hermetic probe
+        [_BASH, str(_PROBES_DIR / "p_am.sh")],
+        capture_output=True, text=True, env=_p_am_env(tmp_path, started, log_lines), timeout=60, check=False,
+    )
+    return next(line for line in result.stdout.splitlines() if line.startswith("R5 "))
+
+
+def _nightly_chain(at: dt.datetime, *, repair: str = "OK", tick_tape: str = "OK") -> list[str]:
+    stamp = at.isoformat(timespec="milliseconds")
+    return [
+        f"{stamp} stage=nightly_tick_tape status={tick_tape}",
+        f"{stamp} stage=tick_tape_backfill status=OK symbol_days=10 failed=0 oversize=0 edge_partial=0",
+        f"{stamp} stage=nightly_repair status={repair}",
+        f"{stamp} stage=repair_ticks status=OK run_id=r1 merged=5 failed=0",
+        f"{stamp} stage=nightly_minute_bars status=OK",
+    ]
+
+
+def test_r5_late_start_with_full_chain_passes(tmp_path: Path) -> None:
+    night0 = _p_am_night0()
+    started = night0 + dt.timedelta(minutes=9)
+    r5 = _p_am_r5(tmp_path, started, _nightly_chain(night0 + dt.timedelta(minutes=10)))
+    assert r5.startswith("R5 PASS ")
+    assert "cover_basis=chain" in r5
+
+
+def test_r5_late_start_partial_chain_unknown(tmp_path: Path) -> None:
+    night0 = _p_am_night0()
+    started = night0 + dt.timedelta(minutes=9)
+    lines = [f"{(night0 + dt.timedelta(minutes=10)).isoformat(timespec='milliseconds')} stage=nightly_tick_tape status=OK"]
+    r5 = _p_am_r5(tmp_path, started, lines)
+    assert r5.startswith("R5 UNKNOWN ")
+    assert "cover_basis=none" in r5
+
+
+def test_r5_late_start_chain_fail_is_fail(tmp_path: Path) -> None:
+    night0 = _p_am_night0()
+    started = night0 + dt.timedelta(minutes=9)
+    r5 = _p_am_r5(tmp_path, started, _nightly_chain(night0 + dt.timedelta(minutes=10), repair="FAIL"))
+    assert r5.startswith("R5 FAIL ")
+    assert "cover_basis=chain" in r5
+
+
+def test_r5_covered_unchanged(tmp_path: Path) -> None:
+    night0 = _p_am_night0()
+    started = night0 - dt.timedelta(hours=1)
+    r5 = _p_am_r5(tmp_path, started, _nightly_chain(night0 + dt.timedelta(minutes=10)))
+    assert r5.startswith("R5 PASS ")
+    assert "cover_basis=logs" in r5

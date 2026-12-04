@@ -64,12 +64,14 @@ tt, rp, mb = (last(rf"stage=nightly_{j} status=(OK|NOOP|FAIL)") for j in ("tick_
 tsum, rsum = last(r"stage=tick_tape_backfill status="), last(r"stage=repair_ticks status=(OK|DEGRADED|FAIL|SKIP) run_id")
 mism = [re.search(r"day=(\S+)", l).group(1) for l in nl if "stage=repair_ticks status=MISMATCH" in l]
 f = lambda l, k: (re.search(rf"\b{k}=(\S+)", l) or [None, "-"])[1]
+chain_seen = bool(tt) and bool(rp)
+basis = "logs" if cover else ("chain" if chain_seen else "none")
 v = "PASS"
-if not cover: v = "UNKNOWN"
+if not cover and not chain_seen: v = "UNKNOWN"
 elif "status=FAIL" in tt or "status=FAIL" in rp or f(tsum, "failed") not in ("0", "-") or f(tsum, "oversize") not in ("0", "-") or "status=FAIL" in rsum: v = "FAIL"
 elif not tt or not rp: v = "FAIL"
 elif "DEGRADED" in rsum or mism or f(tsum, "edge_partial") not in ("0", "-"): v = "WARN"
-print(f"R5 {v} logs_cover_night={cover} tick_tape={f(tt, 'status')} tape_symbol_days={f(tsum, 'symbol_days')} tape_failed={f(tsum, 'failed')} oversize={f(tsum, 'oversize')} repair={f(rp, 'status')} repair_summary={f(rsum, 'status')} merged={f(rsum, 'merged')} failed={f(rsum, 'failed')} mismatch_days={','.join(sorted(set(mism))) or '-'} minute_bars={f(mb, 'status') if mb else 'disabled'}")
+print(f"R5 {v} logs_cover_night={cover} cover_basis={basis} tick_tape={f(tt, 'status')} tape_symbol_days={f(tsum, 'symbol_days')} tape_failed={f(tsum, 'failed')} oversize={f(tsum, 'oversize')} repair={f(rp, 'status')} repair_summary={f(rsum, 'status')} merged={f(rsum, 'merged')} failed={f(rsum, 'failed')} mismatch_days={','.join(sorted(set(mism))) or '-'} minute_bars={f(mb, 'status') if mb else 'disabled'}")
 # events (persistent) for repair gate and alert/criticals
 ev = []
 for fn in sorted(glob.glob("logs/events-*.jsonl")):
