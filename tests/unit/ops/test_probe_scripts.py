@@ -604,3 +604,38 @@ def test_p_eod_c5_program_trade_excludes_foreign_issuers() -> None:
     # 2026-12-07: three 9xxxxx issuers in the plan made C5 program_trade FAIL at 2744/2786 with no job failure.
     body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
     assert 'not (kind == "program_trade" and s.startswith("9"))' in body
+
+
+def _p_eod_peer_rule():
+    import ast
+
+    source = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8").split("PY=$(cat <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
+    tree = ast.parse(source)
+    keep = [
+        node
+        for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name == "overlaps_peer")
+        or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PEER_WINDOW_S" for t in node.targets))
+    ]
+    namespace: dict[str, object] = {}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), "<peer>", "exec"), namespace)  # noqa: S102 - repository-owned code
+    return namespace["overlaps_peer"], namespace["PEER_WINDOW_S"]
+
+
+def test_p_eod_ls_gap_is_vendor_only_when_kis_peer_is_clean() -> None:
+    # 2026-12-07: LS-only open lag (KIS/DB <=1.6 s) was reported as our C3 WARN and A2 CRITICAL.
+    overlaps_peer, window = _p_eod_peer_rule()
+    gap = (1000.0, 1107.0)
+    assert overlaps_peer(*gap, None)  # no KIS manifest: peer unobservable, never attribute to the vendor
+    assert not overlaps_peer(*gap, [])
+    assert overlaps_peer(*gap, [(1050.0, 1051.0)])
+    assert overlaps_peer(*gap, [(gap[1] + window - 1.0, gap[1] + window + 5.0)])
+    assert not overlaps_peer(*gap, [(gap[1] + window, gap[1] + window + 5.0)])
+    assert not overlaps_peer(*gap, [(gap[0] - window - 5.0, gap[0] - window)])
+
+
+def test_p_eod_vendor_gap_still_warns_past_cap() -> None:
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert "vgap > VENDOR_GAP_MAX_S" in body
+    assert 'g == "ls/krx/regular" and not overlaps_peer(s0, s1, peer)' in body
+    assert '"comp=cli-collect-stream " in l and "stage=ingest_lag" in l' in body

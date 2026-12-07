@@ -41,6 +41,15 @@ def ts(l):
 def jl(p):
     try: return json.load(open(p))
     except (OSError, ValueError): return None
+# LS-only open lag is vendor-side (12-07 probe: KIS/DB lag <=1.6 s while LS lagged 47 s); KIS gaps near the event mean a shared fault.
+PEER_WINDOW_S = 60.0
+VENDOR_GAP_MAX_S = 300.0  # a longer LS-only gap is an outage to drill, not open lag
+def overlaps_peer(start, end, peer):
+    return peer is None or any(p0 - PEER_WINDOW_S < end and start < p1 + PEER_WINDOW_S for p0, p1 in peer)
+def kis_regular_gaps(day):
+    ms = [m for p in sorted(glob.glob(f"manifest/regular_kis/{day}.krx.shard-*.json")) if (m := jl(p))]
+    return [(g["gap_start_ns"] / 1e9, g["gap_end_ns"] / 1e9) for m in ms for g in m["gaps"]] if ms else None
+peer = kis_regular_gaps(D)
 cover = any(l[:10] == D for l in L)
 print(f"CTX now={now:%F %T %a} logs_cover_D={cover} D={D} kind={'BUSINESS' if biz else ('WEEKEND' if Dd.weekday() >= 5 else 'HOLIDAY')} P={P} N={N}")
 if Dd.weekday() >= 5: print("R4 SKIP(weekend_no_eod)"); sys.exit(0)
@@ -66,8 +75,10 @@ else:
     print(f"A3 {'PASS' if os.path.exists(f'logs/eod_digests/{D}.txt') and (st != 'DEGRADED' or sent) else ('SKIP(holiday)' if st == 'HOLIDAY' else 'WARN')} digest_file={os.path.exists(f'logs/eod_digests/{D}.txt')} mailed={sent}")
 eodt = dt.datetime.fromisoformat(cur["ts"]) if cur else now
 crit = [l for l in L if "level=CRITICAL" in l and (t := ts(l)) and t.date() == Dd]
-keys = collections.Counter(f"{f(l, 'stage')}:{f(l, 'status')}:{f(l, 'reason')}" for l in crit)
-print(f"A2 {'PASS' if not crit else 'WARN'} critical_today={len(crit)} keys={dict(keys.most_common(8))}")
+vlag = [l for l in crit if "comp=cli-collect-stream " in l and "stage=ingest_lag" in l and not overlaps_peer(ts(l).timestamp(), ts(l).timestamp(), peer)]
+own = [l for l in crit if l not in vlag]
+keys = collections.Counter(f"{f(l, 'stage')}:{f(l, 'status')}:{f(l, 'reason')}" for l in own)
+print(f"A2 {'PASS' if not own else 'WARN'} critical_today={len(own)} vendor_ls_lag={len(vlag)} keys={dict(keys.most_common(8))}")
 # R6 repair gate, R7 program sync, R8 next premarket pool
 exp = [l for l in crit if "stage=repair_hold status=EXPIRED" in l]; ovd = [f(l, "days") for l in crit if "stage=repair_overdue" in l]
 print(f"R6 {'FAIL' if exp else ('WARN' if ovd else 'PASS')} hold_expired={[f(l, 'day') for l in exp]} overdue={ovd or '-'}")
@@ -107,18 +118,21 @@ for g, fs in groups.items():
     ms = [(p, jl(p)) for p in fs]; ms = [(p, m) for p, m in ms if m]
     if not ms and (r := skip_reason(g)): print(f"C3 SKIP({r}) group={g}"); syms[g] = set(); continue
     if not ms: print(f"C3 FAIL group={g} manifest=MISSING"); syms[g] = set(); continue
-    bad = []; un = 0; gapmax = 0.0; off = 0.0; boots = 0; late = 0.0
+    bad = []; un = 0; gapmax = 0.0; vgap = 0.0; off = 0.0; boots = 0; late = 0.0
     for p, m in ms:
         a = acked(m); pl = {(x["symbol"], x["tr_id"]) for x in m.get("planned_pairs") or []}
         un += len(pl - a); boots = max(boots, len(m["boots"])); off = max(off, abs(m["clock_offset_ns"]) / 1e6)
-        gapmax = max([gapmax] + [(x["gap_end_ns"] - x["gap_start_ns"]) / 1e9 for x in m["gaps"]])
+        for x in m["gaps"]:
+            s0, s1 = x["gap_start_ns"] / 1e9, x["gap_end_ns"] / 1e9
+            if g == "ls/krx/regular" and not overlaps_peer(s0, s1, peer): vgap = max(vgap, s1 - s0)
+            else: gapmax = max(gapmax, s1 - s0)
         if m.get("degraded_reason"): bad.append(f"{os.path.basename(p)}:degraded={m['degraded_reason']}")
         if m.get("expected_close_ns") and m.get("writer_closed_at_ns"): late = max(late, (m["writer_closed_at_ns"] - m["expected_close_ns"]) / 1e9)
         elif g != "ls/krx/regular" and not m.get("writer_closed_at_ns"): bad.append(f"{os.path.basename(p)}:not_closed")
     syms[g] = {s for _, m in ms for s, _ in acked(m)}
     if g == "ls/krx/regular" and ms[0][1].get("candidates_rev") == cand.get("rev") and syms[g] != cs: bad.append(f"acked_syms!=candidates({len(syms[g])}/{len(cs)})")
-    v = "FAIL" if bad or un or off >= 5 else ("WARN" if boots > 1 or gapmax > 30 or late > (130 if g in ("kis/krx/regular", "kis/nxt/regular") else 10) else "PASS")
-    print(f"C3 {v} group={g} files={len(ms)} acked_syms={len(syms[g])} unacked={un} boots={boots} max_gap_s={gapmax:.1f} clock_ms={off:.3f} close_late_s={late:.1f} issues={bad or '-'}")
+    v = "FAIL" if bad or un or off >= 5 else ("WARN" if boots > 1 or gapmax > 30 or vgap > VENDOR_GAP_MAX_S or late > (130 if g in ("kis/krx/regular", "kis/nxt/regular") else 10) else "PASS")
+    print(f"C3 {v} group={g} files={len(ms)} acked_syms={len(syms[g])} unacked={un} boots={boots} max_gap_s={gapmax:.1f} vendor_gap_s={vgap:.1f} clock_ms={off:.3f} close_late_s={late:.1f} issues={bad or '-'}")
 for venue, suf in (("krx", ""), ("nxt", ".nxt")):
     u = jl(f"universe/aftermarket/{D}{suf}.json"); g = f"kis/{venue}/{'krx_after' if venue == 'krx' else 'nxt_after'}"
     if not u: print(f"C4 FAIL universe=aftermarket{suf or '.krx'} MISSING"); continue
