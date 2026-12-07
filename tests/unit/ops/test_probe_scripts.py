@@ -598,3 +598,9 @@ def test_r5_covered_unchanged(tmp_path: Path) -> None:
     r5 = _p_am_r5(tmp_path, started, _nightly_chain(night0 + dt.timedelta(minutes=10)))
     assert r5.startswith("R5 PASS ")
     assert "cover_basis=logs" in r5
+
+
+def test_p_eod_c5_program_trade_excludes_foreign_issuers() -> None:
+    # 2026-12-07: three 9xxxxx issuers in the plan made C5 program_trade FAIL at 2744/2786 with no job failure.
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert 'not (kind == "program_trade" and s.startswith("9"))' in body

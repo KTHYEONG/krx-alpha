@@ -283,7 +283,8 @@ for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
         if kind == "investor_estimate" and os.path.exists(f"/app/data/l1/snapshot/investor_estimate_market/dt={D}.parquet"): continue  # c080e73: per-symbol file retired, market sweep owns it
         print(f"C5 FAIL kind={kind} MISSING"); continue
     df = pl.read_parquet(f, columns=[x for x in ("symbol", "session_date", "observed_at_ns") if x in pq.read_schema(f).names]); n = df.height
-    if kind in PER: exp, lo = PER[kind][0] * len(plan), PER[kind][1]
+    # foreign-incorporated issuers (code prefix 9) never return program-trade rows (0 of 19 symbol-days 11-07..12-07)
+    if kind in PER: exp, lo = PER[kind][0] * sum(1 for s in plan if not (kind == "program_trade" and s.startswith("9"))), PER[kind][1]
     elif kind in FIX: exp, lo = FIX[kind]
     else:
         prev = sorted(x for x in glob.glob(f"{k}/dt=*.parquet") if x < f)[-5:]; exp = statistics.median([pq.read_metadata(x).num_rows for x in prev]) if prev else n; lo = 0.90
