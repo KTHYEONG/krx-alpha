@@ -292,6 +292,12 @@ PQ=$(cat <<'EOF'
 import datetime as dt, glob, json, os, statistics, time
 import polars as pl, pyarrow.parquet as pq
 D = os.environ["D"]; t0 = time.time() - 26 * 3600; c = pl.col
+def status_excluded(df, plan, sources):
+    """Status rows outside the plan that carry an exclusion flag: the nightly universe build looked them up, then dropped them (12-08: 056360, 115440)."""
+    cols = [k for k in sources.values() if k in df.columns]
+    if not cols: return set()
+    hit = df.filter(pl.any_horizontal([pl.col(k).cast(pl.Boolean, strict=False).fill_null(False) for k in cols]))
+    return set(hit["symbol"].to_list()) - plan
 def footer(f):
     md = pq.read_metadata(f); return md.num_rows, json.loads((md.metadata or {}).get(b"krx_alpha.dq", b"{}"))
 # Q3 conservation: L1 regular H0STCNT0 rows == session-audit trades_received (independent L0 pass at the session's EOD)
@@ -324,14 +330,18 @@ for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
     elif kind in FIX: exp, lo = FIX[kind]
     else:
         prev = sorted(x for x in glob.glob(f"{k}/dt=*.parquet") if x < f)[-5:]; exp = statistics.median([pq.read_metadata(x).num_rows for x in prev]) if prev else n; lo = 0.90
+    extra = set()
+    if kind == "security_status":
+        from src.universe.status_policy import EXCLUSION_FLAG_SOURCES
+        extra = status_excluded(pl.read_parquet(f, columns=[x for x in ("symbol", *EXCLUSION_FLAG_SOURCES.values()) if x in pq.read_schema(f).names]), plan, EXCLUSION_FLAG_SOURCES); exp += len(extra)
     if kind == "investor_estimate" and "observed_at_ns" in df.columns:  # rows are cumulative per poll (5 buckets x symbols at the last poll); total rows depend on the poll schedule, so judge the last poll only
         last = int(df["observed_at_ns"].max()); n = int((df["observed_at_ns"] >= last - 180 * 10**9).sum()); exp, lo = 5 * len(plan), 0.95
     if kind == "ranking" and "observed_at_ns" in df.columns:  # a gainers list on a broad down day returns < 30 names per poll (11-23: 21-29 rows, min change 0.0%); judge polls (2 lists x 390), not rows
         n = int(df["observed_at_ns"].n_unique()); exp, lo = FIX[kind][0] / 30, 0.96
     sd = int((df["session_date"].cast(pl.String) != D).sum()) if "session_date" in df.columns else 0
-    nul = sum(int(df[x].null_count()) for x in df.columns); symd = len(set(df["symbol"].unique().to_list()) ^ plan) if kind in PER and PER[kind][1] == 1.0 else 0
+    nul = sum(int(df[x].null_count()) for x in df.columns); symd = len((set(df["symbol"].unique().to_list()) ^ plan) - extra) if kind in PER and PER[kind][1] == 1.0 else 0
     r = n / exp if exp else 0; ok = lo <= r <= (1.10 if kind == "news_title" else 1.0 + 1e-9 if kind in FIX and FIX[kind][1] == 1.0 else 10) and not sd and not nul and not symd
-    print(f"C5 {'PASS' if ok else 'FAIL'} kind={kind} rows={n} expected={exp:.0f} ratio={r:.3f} bad_date={sd} nulls={nul} symdiff={symd}")
+    print(f"C5 {'PASS' if ok else 'FAIL'} kind={kind} rows={n} expected={exp:.0f} ratio={r:.3f} bad_date={sd} nulls={nul} symdiff={symd}" + (f" status_excluded={len(extra)}" if kind == "security_status" else ""))
 # Q5 snapshot content invariants (newest partitions)
 def last(kind): return sorted(glob.glob(f"/app/data/l1/snapshot/{kind}/dt=*.parquet"))[-1]
 def cnt(df, e): return int(df.select(e.sum()).item())

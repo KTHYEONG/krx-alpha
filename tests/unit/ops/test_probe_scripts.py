@@ -677,3 +677,35 @@ def test_p_eod_c3_reads_lease_expiry() -> None:
     assert 'fl.get("role") != "primary"' in body
     assert 'm.group(2) == str(r.get("pid"))' in body
     assert "own_stall_gaps=" in body
+
+
+def _p_eod_status_excluded():
+    import ast
+
+    source = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8").split("PQ=$(cat <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
+    keep = [node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == "status_excluded"]
+    import polars as pl
+
+    namespace: dict[str, object] = {"pl": pl}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), "<status>", "exec"), namespace)  # noqa: S102 - repository-owned code
+    return namespace["status_excluded"]
+
+
+def test_p_eod_c5_security_status_allows_only_excluded_extras() -> None:
+    # 2026-12-08: 056360/115440 were looked up by the nightly universe build, excluded (short_overheated), and made C5 FAIL 199/197.
+    import polars as pl
+
+    from src.universe.status_policy import EXCLUSION_FLAG_SOURCES
+
+    status_excluded = _p_eod_status_excluded()
+    frame = pl.DataFrame(
+        {
+            "symbol": ["000001", "056360", "999999"],
+            "short_overheated": [False, True, None],
+            "trading_halted": [False, False, False],
+        }
+    )
+    assert status_excluded(frame, {"000001"}, EXCLUSION_FLAG_SOURCES) == {"056360"}
+    assert status_excluded(frame.select("symbol"), {"000001"}, EXCLUSION_FLAG_SOURCES) == set()
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert "(set(df[\"symbol\"].unique().to_list()) ^ plan) - extra" in body
