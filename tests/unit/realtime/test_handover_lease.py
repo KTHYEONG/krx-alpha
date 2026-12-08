@@ -141,7 +141,7 @@ async def test_preempted_standby_is_dropped_and_primary_survives(tmp_path: pathl
             ledger.acquire("rival", LeaseRole.PRIMARY)
         clock.advance(_TTL_S / 3)
         assert await handover.step(set(), primary) is None
-        assert standby.closed
+        await _until(lambda: standby.closed)
         assert not handover.active
         assert not primary.done()
         assert [(row["owner"], row["role"]) for row in _rows(tmp_path)] == [("owner", "primary")]
@@ -324,7 +324,7 @@ async def test_standby_lease_lapsed_at_cut_over_drops_only_the_standby(
         handover.admit(_frame("o1", "090000", "old"), from_standby=False)
         clock.wall_ns += int((_TTL_S + 1) * 1_000_000_000)
         assert await handover.step(set(), primary) is None
-        assert standby.closed
+        await _until(lambda: standby.closed)
         assert not handover.active
         assert not primary.done()
         assert "status=STANDBY_LOST reason=lease_lost" in caplog.text

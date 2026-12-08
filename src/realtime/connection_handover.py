@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.realtime.adapter_close import CLOSE_DEADLINE_S, close_within
 from src.realtime.contracts import L0Frame, VendorAdapter
 from src.realtime.lag_monitor import event_second_of
 from src.realtime.ls_limits import classify_ls_close_reason, describe_disconnect
@@ -100,6 +101,7 @@ class Handover:
         owner: str = "",
         primary_lease: Lease | None = None,
         lease_ttl_s: float = 0.0,
+        close_deadline_s: float = CLOSE_DEADLINE_S,
     ) -> None:
         if max_s <= 0 or cooldown_s < 0:
             raise ValueError("max_s must be positive and cooldown_s non-negative")
@@ -109,6 +111,8 @@ class Handover:
             raise ValueError("refresh_cooldown_s must be non-negative")
         if lease_ledger is not None and lease_ttl_s <= 0:
             raise ValueError("lease_ttl_s must be positive when a lease ledger is used")
+        if close_deadline_s <= 0:
+            raise ValueError("close_deadline_s must be positive")
         self._factory = adapter_factory
         self._pairs = pairs
         self._request = request
@@ -139,13 +143,16 @@ class Handover:
         self._lease_renew_s = lease_ttl_s / 3
         self._lease_tended_at: float | None = monotonic() if lease_ledger is not None else None
         self._opening_lease: Lease | None = None
+        self._close_deadline_s = close_deadline_s
+        self._closing: set[asyncio.Task[None]] = set()
+        self._reopen_after: asyncio.Task[None] | None = None
 
     def _current_pairs(self) -> list[tuple[str, str]]:
         return list(self._pairs() if callable(self._pairs) else self._pairs)
 
     @property
     def active(self) -> bool:
-        return self._opening is not None or self._standby is not None
+        return self._opening is not None or self._standby is not None or self._reopen_after is not None
 
     def tasks(self) -> set[asyncio.Future[Any]]:
         """Tasks the receive loop must also wait on."""
@@ -154,6 +161,8 @@ class Handover:
             found.add(self._opening)
         if self._standby is not None:
             found.add(self._standby.recv_task)
+        if self._reopen_after is not None:
+            found.add(self._reopen_after)
         return found
 
     def standby_lag_s(self) -> float | None:
@@ -230,10 +239,9 @@ class Handover:
             return None
         return adapter
 
-    @staticmethod
-    async def _close(adapter: VendorAdapter) -> None:
+    async def _close(self, adapter: VendorAdapter) -> None:
         with contextlib.suppress(Exception):
-            await adapter.aclose()
+            await close_within(adapter, self._close_deadline_s, role="standby")
 
     def admit(self, frame: L0Frame, *, from_standby: bool) -> bool:
         """Account `frame` and return False when the other connection already recorded the same payload."""
@@ -265,14 +273,17 @@ class Handover:
 
     async def step(self, done: set[asyncio.Future[Any]], primary_recv: asyncio.Task[L0Frame]) -> CutOver | None:
         """Advance after a wait: adopt a finished standby, drop a failed one, and cut over when due."""
+        if self._reopen_after is not None and self._reopen_after.done():
+            self._reopen_after = None
+            self._refresh_overlap = self._start_opening()
+            return None
         if self._refresh_pending:
             self._refresh_pending = False
-            if self._standby is not None:
-                # Keep the dropped standby's keys so the primary does not record its payloads again.
-                primary_seen = self._seen.copy()
-                await self._drop_standby()
-                self._seen = primary_seen
-            self._refresh_overlap = self._start_opening()
+            # Keep the dropped standby's keys so the primary does not record its payloads again.
+            primary_seen = self._seen.copy()
+            self._reopen_after = self._detach_standby()
+            self._seen = primary_seen
+            self._refresh_overlap = self._reopen_after is not None or self._start_opening()
             return None
         if self._opening is not None and self._opening in done:
             opening, self._opening = self._opening, None
@@ -367,13 +378,24 @@ class Handover:
         self._take_over_primary_lease(standby.lease)
         return CutOver(standby.adapter, standby.recv_task)
 
-    async def _drop_standby(self) -> None:
+    def _detach_standby(self) -> asyncio.Task[None] | None:
+        """Forget the standby now; its teardown runs in the background and releases its lease when done."""
         standby, self._standby = self._standby, None
         self._seen.clear()
-        if standby is not None:
+        if standby is None:
+            return None
+        task = asyncio.ensure_future(self._teardown(standby))
+        self._closing.add(task)
+        task.add_done_callback(self._closing.discard)
+        return task
+
+    async def _teardown(self, standby: _Standby) -> None:
+        try:
             standby.recv_task.cancel()
             await asyncio.gather(standby.recv_task, return_exceptions=True)
             await self._close(standby.adapter)
+        finally:
+            # The STANDBY slot is released only after its socket is gone, so live sockets never exceed the cap.
             self._release_lease(standby.lease)
 
     async def aclose(self) -> None:
@@ -387,7 +409,10 @@ class Handover:
             if outcome is not None and not isinstance(outcome, BaseException):
                 await self._close(outcome)
             self._release_lease(lease)
-        await self._drop_standby()
+        self._reopen_after = None
+        self._detach_standby()
+        if self._closing:
+            await asyncio.gather(*list(self._closing), return_exceptions=True)
 
     def release_primary_lease(self) -> None:
         """Return this process's PRIMARY slot to the ledger; call once the receive loop has stopped."""
@@ -420,7 +445,7 @@ class Handover:
             _fmt_s(self._safe_standby_lag_s()),
             described["close_reason"],
         )
-        await self._drop_standby()
+        self._detach_standby()
 
     def _safe_standby_lag_s(self) -> float | None:
         try:

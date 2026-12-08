@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -11,6 +13,7 @@ from src.realtime.connection_handover import Handover, SwapRequest
 from src.realtime.contracts import L0Frame, VendorAck, VendorDisconnected
 from src.realtime.lag_monitor import event_second_of
 from src.realtime.streamer import RealtimeStreamer
+from src.realtime.ws_lease import LeaseRole, WsLeaseLedger
 
 _PAIRS = [("005930", "H0STCNT0")]
 
@@ -369,8 +372,10 @@ def _refresh_handover(**kwargs: Any) -> tuple[Handover, SwapRequest, list[_Adapt
     made: list[_Adapter] = []
     now = {"t": 1000.0}
 
+    make_adapter: Callable[[], _Adapter] = kwargs.pop("make_adapter", _Adapter)
+
     def _factory() -> _Adapter:
-        adapter = _Adapter()
+        adapter = make_adapter()
         made.append(adapter)
         return adapter
 
@@ -402,6 +407,14 @@ async def _adopt_standby(handover: Handover, made: list[_Adapter], primary: asyn
     return handover._standby.adapter  # noqa: SLF001
 
 
+async def _reopened(handover: Handover, primary: asyncio.Task[Any]) -> None:
+    """Drive step() until the replacement standby opening starts after a refresh teardown."""
+    async with asyncio.timeout(2.0):
+        while handover._opening is None:  # noqa: SLF001
+            await handover.step(set(), primary)
+            await asyncio.sleep(0.001)
+
+
 @_sync
 async def test_stalled_standby_is_refreshed_on_lag_request() -> None:
     handover, request, made = _refresh_handover()
@@ -414,7 +427,8 @@ async def test_stalled_standby_is_refreshed_on_lag_request() -> None:
         handover.maybe_start(eligible=True)
         assert handover._refresh_pending  # noqa: SLF001
         await handover.step(set(), primary)
-        assert old.closed
+        await _until(lambda: old.closed)
+        await _reopened(handover, primary)
         assert handover._opening is not None  # noqa: SLF001
         assert handover._standby is None  # noqa: SLF001
         assert not primary.done()
@@ -459,7 +473,7 @@ async def test_silent_standby_counts_as_stalled() -> None:
         handover.maybe_start(eligible=True)
         assert handover._refresh_pending  # noqa: SLF001
         await handover.step(set(), primary)
-        assert old.closed
+        await _until(lambda: old.closed)
     finally:
         primary.cancel()
         await asyncio.gather(primary, return_exceptions=True)
@@ -476,6 +490,7 @@ async def test_refresh_cooldown_blocks_second_refresh() -> None:
         request.request()
         handover.maybe_start(eligible=True)
         await handover.step(set(), primary)
+        await _reopened(handover, primary)
         done_opening = handover._opening  # noqa: SLF001
         assert done_opening is not None
         await asyncio.wait({done_opening})
@@ -545,7 +560,8 @@ async def test_primary_failure_promotes_fresh_standby_after_refresh() -> None:
         request.request()
         handover.maybe_start(eligible=True)
         await handover.step(set(), primary)
-        assert old_standby.closed
+        await _until(lambda: old_standby.closed)
+        await _reopened(handover, primary)
         opening = handover._opening  # noqa: SLF001
         assert opening is not None
         await asyncio.wait({opening})
@@ -574,6 +590,7 @@ async def test_refresh_preserves_deduplication_through_opening() -> None:
         await handover.step(set(), primary)
         assert handover.admit(_frame("during", "090001", "old"), from_standby=False)
         assert not handover.admit(_frame("standby", "090000", "old"), from_standby=False)
+        await _reopened(handover, primary)
         opening = handover._opening  # noqa: SLF001
         assert opening is not None
         await asyncio.wait({opening})
@@ -619,6 +636,7 @@ async def test_request_during_refresh_cooldown_fires_after_cooldown() -> None:
         request.request()
         handover.maybe_start(eligible=True)
         await handover.step(set(), primary)
+        await _reopened(handover, primary)
         opening = handover._opening  # noqa: SLF001
         assert opening is not None
         await asyncio.wait({opening})
@@ -668,6 +686,7 @@ async def test_primary_does_not_rerecord_dropped_standby_payloads_after_refresh(
         request.request()
         handover.maybe_start(eligible=True, live_connections=2)
         await handover.step(set(), primary)
+        await _reopened(handover, primary)
         opening = handover._opening  # noqa: SLF001
         assert opening is not None
         await asyncio.wait({opening})
@@ -833,3 +852,196 @@ async def test_standby_lost_survives_broken_lag_source(caplog: pytest.LogCapture
 def test_state_interval_must_be_positive() -> None:
     with pytest.raises(ValueError, match="handover_state_interval_s"):
         RealtimeStreamer(adapter=_Adapter(), sink=_Sink(), replay_pairs=_PAIRS, handover_state_interval_s=0.0)
+
+
+class _SlowClose(_Adapter):
+    def __init__(self, delay_s: float) -> None:
+        super().__init__()
+        self.delay_s = delay_s
+
+    async def aclose(self) -> None:
+        await asyncio.sleep(self.delay_s)
+        self.closed = True
+
+
+class _HangingClose(_Adapter):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled = False
+
+    async def aclose(self) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+@_sync
+async def test_stalled_standby_close_does_not_block_primary(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    old = _Adapter()
+    stalled = _HangingClose()
+    made: list[_Adapter] = []
+
+    def _factory() -> _Adapter:
+        adapter = stalled if not made else _Adapter()
+        made.append(adapter)
+        return adapter
+
+    request = SwapRequest()
+    handover = Handover(
+        adapter_factory=_factory,
+        pairs=_PAIRS,
+        request=request,
+        max_s=60.0,
+        cooldown_s=0.0,
+        stall_lag_s=0.02,
+        refresh_cooldown_s=0.0,
+        close_deadline_s=0.3,
+    )
+    sink = _Sink()
+    stop = asyncio.Event()
+    streamer = RealtimeStreamer(
+        adapter=old,
+        sink=sink,
+        replay_pairs=_PAIRS,
+        handover=handover,
+        silence_limit=lambda: 30.0,
+        silence_poll_interval_s=0.01,
+        flush_interval_s=0.01,
+    )
+    task = asyncio.ensure_future(streamer.pump(stop))
+    try:
+        old.q.put_nowait(_frame("o0", "090000", "old"))
+        await _until(lambda: sink.raws == ["o0"])
+        request.request()
+        await _until(lambda: handover._standby is not None)  # noqa: SLF001
+        await asyncio.sleep(0.05)
+        refresh_requested = time.monotonic()
+        request.request()
+        old.q.put_nowait(_frame("o1", "090001", "old"))
+        await _until(lambda: "status=STANDBY_REFRESH" in caplog.text)
+        old.q.put_nowait(_frame("o2", "090002", "old"))
+        await _until(lambda: "o2" in sink.raws)
+        assert time.monotonic() - refresh_requested < 0.3
+        await _until(lambda: "status=FORCED role=standby" in caplog.text)
+        assert stalled.cancelled
+    finally:
+        stop.set()
+        assert await asyncio.wait_for(task, 2.0) == "stopped"
+
+
+@_sync
+async def test_refresh_reopens_only_after_old_standby_released(tmp_path: Any, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    ledger = WsLeaseLedger(tmp_path, vendor="ls", key_id="k1", max_connections=2, ttl_s=30.0)
+    primary_lease = ledger.acquire("owner", LeaseRole.PRIMARY)
+    made: list[_Adapter] = []
+    observed: dict[str, bool] = {}
+
+    def _factory() -> _Adapter:
+        if made:
+            observed["old_closed_before_reopen"] = made[0].closed
+        adapter = _SlowClose(0.1)
+        made.append(adapter)
+        return adapter
+
+    request = SwapRequest()
+    handover = Handover(
+        adapter_factory=_factory,
+        pairs=_PAIRS,
+        request=request,
+        max_s=60.0,
+        cooldown_s=0.0,
+        stall_lag_s=0.02,
+        refresh_cooldown_s=0.0,
+        lease_ledger=ledger,
+        owner="owner",
+        primary_lease=primary_lease,
+        lease_ttl_s=30.0,
+        close_deadline_s=5.0,
+    )
+    primary: asyncio.Task[Any] = asyncio.ensure_future(asyncio.Event().wait())
+    try:
+        request.request()
+        handover.maybe_start(eligible=True)
+        opening = handover._opening  # noqa: SLF001
+        assert opening is not None
+        await asyncio.wait({opening})
+        await handover.step({opening}, primary)
+        assert handover._standby is not None  # noqa: SLF001
+        await asyncio.sleep(0.05)
+        request.request()
+        handover.maybe_start(eligible=True)
+        assert handover._refresh_pending  # noqa: SLF001
+        await handover.step(set(), primary)
+        async with asyncio.timeout(5.0):
+            while handover._standby is None:  # noqa: SLF001
+                current = handover._opening  # noqa: SLF001
+                done = {current} if current is not None and current.done() else set()
+                await handover.step(done, primary)
+                await asyncio.sleep(0.005)
+        assert len(made) == 2
+        assert observed == {"old_closed_before_reopen": True}
+        assert "status=OPEN_SKIPPED" not in caplog.text
+    finally:
+        primary.cancel()
+        await asyncio.gather(primary, return_exceptions=True)
+        await handover.aclose()
+    assert ledger.acquire("probe", LeaseRole.STANDBY) is not None
+
+
+@_sync
+async def test_refresh_keeps_dedup_while_old_standby_closes() -> None:
+    handover, request, made = _refresh_handover(window=lambda: True, make_adapter=lambda: _SlowClose(0.05))
+    primary: asyncio.Task[Any] = asyncio.ensure_future(asyncio.Event().wait())
+    try:
+        await _adopt_standby(handover, made, primary)
+        assert handover.admit(_frame("before", "090000", "old"), from_standby=False)
+        assert handover.admit(_frame("standby", "090000", "standby"), from_standby=True)
+        request.request()
+        handover.maybe_start(eligible=True, live_connections=2)
+        await handover.step(set(), primary)
+        assert not made[0].closed
+        assert handover.admit(_frame("during", "090001", "old"), from_standby=False)
+        assert not handover.admit(_frame("standby", "090000", "old"), from_standby=False)
+        await _reopened(handover, primary)
+        await _until(lambda: made[0].closed)
+        opening = handover._opening  # noqa: SLF001
+        assert opening is not None
+        await asyncio.wait({opening})
+        await handover.step({opening}, primary)
+        for raw in ("before", "during", "standby"):
+            assert not handover.admit(_frame(raw, "090001", "fresh"), from_standby=True)
+    finally:
+        primary.cancel()
+        await asyncio.gather(primary, return_exceptions=True)
+        await handover.aclose()
+
+
+@_sync
+async def test_aclose_waits_for_pending_teardowns_bounded() -> None:
+    handover, request, made = _refresh_handover(make_adapter=_HangingClose, close_deadline_s=0.1)
+    primary: asyncio.Task[Any] = asyncio.ensure_future(asyncio.Event().wait())
+    try:
+        old = await _adopt_standby(handover, made, primary)
+        handover.admit(_frame("s1", "090000", "new"), from_standby=True)
+        request.request()
+        handover.maybe_start(eligible=True)
+        await handover.step(set(), primary)
+    finally:
+        primary.cancel()
+        await asyncio.gather(primary, return_exceptions=True)
+    started = time.monotonic()
+    await handover.aclose()
+    assert time.monotonic() - started < 1.0
+    assert old.cancelled  # type: ignore[attr-defined]
+    assert not handover._closing  # noqa: SLF001
+
+
+def test_close_deadline_validated() -> None:
+    with pytest.raises(ValueError, match="close_deadline_s"):
+        Handover(adapter_factory=_Adapter, pairs=_PAIRS, request=SwapRequest(), max_s=10, cooldown_s=0, close_deadline_s=0)
+    with pytest.raises(ValueError, match="close_deadline_s"):
+        RealtimeStreamer(adapter=_Adapter(), sink=_Sink(), replay_pairs=_PAIRS, close_deadline_s=0)

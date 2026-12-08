@@ -150,6 +150,7 @@ LAYER_RANK["src/realtime/regular_open_watch.py"] = 1
 LAYER_RANK["src/realtime/connection_handover.py"] = 2
 LAYER_RANK["src/realtime/ls_limits.py"] = 1
 LAYER_RANK["src/realtime/ws_lease.py"] = 1
+LAYER_RANK["src/realtime/adapter_close.py"] = 1
 LAYER_RANK["src/realtime/connect_guard.py"] = 1
 LAYER_RANK["src/cli/collect_regular_kis.py"] = 7
 LAYER_RANK["src/marketdata/kiwoom_ticks.py"] = 1

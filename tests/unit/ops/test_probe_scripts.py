@@ -639,3 +639,41 @@ def test_p_eod_vendor_gap_still_warns_past_cap() -> None:
     assert "vgap > VENDOR_GAP_MAX_S" in body
     assert 'g == "ls/krx/regular" and not overlaps_peer(s0, s1, peer)' in body
     assert '"comp=cli-collect-stream " in l and "stage=ingest_lag" in l' in body
+
+
+def _p_eod_stall_rule():
+    import ast
+
+    source = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8").split("PY=$(cat <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
+    tree = ast.parse(source)
+    keep = [
+        node
+        for node in tree.body
+        if (isinstance(node, ast.FunctionDef) and node.name == "stalled_inside")
+        or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PEER_WINDOW_S" for t in node.targets))
+    ]
+    namespace: dict[str, object] = {}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), "<stall>", "exec"), namespace)  # noqa: S102 - repository-owned code
+    return namespace["stalled_inside"], namespace["PEER_WINDOW_S"]
+
+
+def test_p_eod_stall_inside_gap_is_ours() -> None:
+    # 2026-12-08: LS open-loss gaps overlapped the shard's own primary-lease EXPIRE (stalled teardown), not the vendor.
+    stalled_inside, window = _p_eod_stall_rule()
+    gap = (1000.0, 1107.0)
+    assert stalled_inside(*gap, [1050.0])
+    assert stalled_inside(*gap, [gap[1] + window - 1.0])
+    assert stalled_inside(*gap, [gap[0] - window + 1.0])
+    assert not stalled_inside(*gap, [])
+    assert not stalled_inside(*gap, [gap[1] + window + 1.0])
+    assert not stalled_inside(*gap, [gap[0] - window - 1.0])
+
+
+def test_p_eod_c3_reads_lease_expiry() -> None:
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert "stalled_inside(" in body
+    assert 'g == "ls/krx/regular" and not overlaps_peer(s0, s1, peer)' in body
+    assert 'fl.get("action") != "EXPIRE"' in body
+    assert 'fl.get("role") != "primary"' in body
+    assert 'm.group(2) == str(r.get("pid"))' in body
+    assert "own_stall_gaps=" in body

@@ -25,6 +25,7 @@ from src.core.session_anchors import (
     STANDARD_NXT_PREMARKET_OPEN,
     SessionAnchors,
 )
+from src.realtime.adapter_close import CLOSE_DEADLINE_S, close_within
 from src.realtime.connection_handover import Handover
 from src.realtime.contracts import (
     HeartbeatProbe,
@@ -238,7 +239,10 @@ class RealtimeStreamer:
         pairs_provider: Callable[[], list[tuple[str, str]]] | None = None,
         live_watch: LiveSubscriptionWatch | None = None,
         observer: StreamObserver | None = None,
+        close_deadline_s: float = CLOSE_DEADLINE_S,
     ) -> None:
+        if close_deadline_s <= 0:
+            raise ValueError(f"close_deadline_s must be positive, got {close_deadline_s}")
         if silence_poll_interval_s <= 0:
             raise ValueError(f"silence_poll_interval_s must be positive, got {silence_poll_interval_s}")
         if handover_state_interval_s <= 0:
@@ -256,6 +260,7 @@ class RealtimeStreamer:
         self._handover = handover
         self._silence_poll_interval_s = silence_poll_interval_s
         self._handover_state_interval_s = handover_state_interval_s
+        self._close_deadline_s = close_deadline_s
         self._backoff_max_s = backoff_max_s
         self._rng = rng
         self._wall_ns = wall_ns
@@ -317,7 +322,7 @@ class RealtimeStreamer:
 
     async def _retire_adapter(self) -> None:
         try:
-            await self._adapter.aclose()
+            await close_within(self._adapter, self._close_deadline_s, role="retired")
         except Exception:  # noqa: BLE001 - the retired connection is already replaced
             logger.debug("[DATA] stage=stream_close status=SUPPRESSED reason=retired")
 
@@ -509,7 +514,7 @@ class RealtimeStreamer:
                 )
                 cleanup_error = flush_exc if isinstance(flush_exc, KrxAlphaError) else JournalWriteError(str(flush_exc))
             try:
-                await self._adapter.aclose()
+                await close_within(self._adapter, self._close_deadline_s, role="primary")
             except VendorDisconnected as close_exc:
                 logger.debug("[DATA] stage=stream_close status=SUPPRESSED error_type=%s", type(close_exc).__name__)
             except KrxAlphaError as close_exc:

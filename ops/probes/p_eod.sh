@@ -49,7 +49,26 @@ def overlaps_peer(start, end, peer):
 def kis_regular_gaps(day):
     ms = [m for p in sorted(glob.glob(f"manifest/regular_kis/{day}.krx.shard-*.json")) if (m := jl(p))]
     return [(g["gap_start_ns"] / 1e9, g["gap_end_ns"] / 1e9) for m in ms for g in m["gaps"]] if ms else None
+def stalled_inside(start, end, stall_times):
+    return any(start - PEER_WINDOW_S <= t <= end + PEER_WINDOW_S for t in stall_times)
+def own_stalls(day):
+    out = {}
+    try: fh = open("logs/events-cli-collect-stream.jsonl", errors="replace")
+    except OSError: return out
+    with fh:
+        for l in fh:
+            try: r = json.loads(l)
+            except ValueError: continue
+            fl = r.get("fields") or {}
+            if not str(r.get("ts", "")).startswith(day) or fl.get("stage") != "ws_lease" or fl.get("action") != "EXPIRE" or fl.get("role") != "primary": continue
+            m = re.fullmatch(r"ls-shard-(\d+)-(\d+)", fl.get("owner", ""))
+            if not m or m.group(2) == str(r.get("pid")): continue
+            try: t = dt.datetime.fromisoformat(r["ts"]).timestamp()
+            except (KeyError, ValueError): continue
+            out.setdefault(int(m.group(1)), []).append(t)
+    return out
 peer = kis_regular_gaps(D)
+stalls = own_stalls(D)
 cover = any(l[:10] == D for l in L)
 print(f"CTX now={now:%F %T %a} logs_cover_D={cover} D={D} kind={'BUSINESS' if biz else ('WEEKEND' if Dd.weekday() >= 5 else 'HOLIDAY')} P={P} N={N}")
 if Dd.weekday() >= 5: print("R4 SKIP(weekend_no_eod)"); sys.exit(0)
@@ -118,13 +137,16 @@ for g, fs in groups.items():
     ms = [(p, jl(p)) for p in fs]; ms = [(p, m) for p, m in ms if m]
     if not ms and (r := skip_reason(g)): print(f"C3 SKIP({r}) group={g}"); syms[g] = set(); continue
     if not ms: print(f"C3 FAIL group={g} manifest=MISSING"); syms[g] = set(); continue
-    bad = []; un = 0; gapmax = 0.0; vgap = 0.0; off = 0.0; boots = 0; late = 0.0
+    bad = []; un = 0; gapmax = 0.0; vgap = 0.0; off = 0.0; boots = 0; late = 0.0; own = 0
     for p, m in ms:
+        shard_no = int(m_.group(1)) if (m_ := re.search(r"shard-(\d+)\.json$", p)) else 0
         a = acked(m); pl = {(x["symbol"], x["tr_id"]) for x in m.get("planned_pairs") or []}
         un += len(pl - a); boots = max(boots, len(m["boots"])); off = max(off, abs(m["clock_offset_ns"]) / 1e6)
         for x in m["gaps"]:
             s0, s1 = x["gap_start_ns"] / 1e9, x["gap_end_ns"] / 1e9
-            if g == "ls/krx/regular" and not overlaps_peer(s0, s1, peer): vgap = max(vgap, s1 - s0)
+            if g == "ls/krx/regular" and not overlaps_peer(s0, s1, peer):
+                if stalled_inside(s0, s1, stalls.get(shard_no, [])): own += 1; gapmax = max(gapmax, s1 - s0)
+                else: vgap = max(vgap, s1 - s0)
             else: gapmax = max(gapmax, s1 - s0)
         if m.get("degraded_reason"): bad.append(f"{os.path.basename(p)}:degraded={m['degraded_reason']}")
         if m.get("expected_close_ns") and m.get("writer_closed_at_ns"): late = max(late, (m["writer_closed_at_ns"] - m["expected_close_ns"]) / 1e9)
@@ -132,7 +154,7 @@ for g, fs in groups.items():
     syms[g] = {s for _, m in ms for s, _ in acked(m)}
     if g == "ls/krx/regular" and ms[0][1].get("candidates_rev") == cand.get("rev") and syms[g] != cs: bad.append(f"acked_syms!=candidates({len(syms[g])}/{len(cs)})")
     v = "FAIL" if bad or un or off >= 5 else ("WARN" if boots > 1 or gapmax > 30 or vgap > VENDOR_GAP_MAX_S or late > (130 if g in ("kis/krx/regular", "kis/nxt/regular") else 10) else "PASS")
-    print(f"C3 {v} group={g} files={len(ms)} acked_syms={len(syms[g])} unacked={un} boots={boots} max_gap_s={gapmax:.1f} vendor_gap_s={vgap:.1f} clock_ms={off:.3f} close_late_s={late:.1f} issues={bad or '-'}")
+    print(f"C3 {v} group={g} files={len(ms)} acked_syms={len(syms[g])} unacked={un} boots={boots} max_gap_s={gapmax:.1f} vendor_gap_s={vgap:.1f} own_stall_gaps={own} clock_ms={off:.3f} close_late_s={late:.1f} issues={bad or '-'}")
 for venue, suf in (("krx", ""), ("nxt", ".nxt")):
     u = jl(f"universe/aftermarket/{D}{suf}.json"); g = f"kis/{venue}/{'krx_after' if venue == 'krx' else 'nxt_after'}"
     if not u: print(f"C4 FAIL universe=aftermarket{suf or '.krx'} MISSING"); continue

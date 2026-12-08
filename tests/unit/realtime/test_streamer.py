@@ -2954,3 +2954,72 @@ def test_backoff_base_matches_plain_power_and_survives_nonpositive_base() -> Non
     assert _backoff_base_s(60.0, 1.0, 5000) >= 60.0
     assert _backoff_base_s(60.0, 0.0, 5000) == 0.0
     assert _backoff_base_s(60.0, -1.0, 2) == -2.0
+
+
+def test_retire_and_final_close_are_bounded(caplog) -> None:
+    import asyncio
+    import logging
+    import time
+
+    from src.realtime.connection_handover import Handover, SwapRequest
+    from src.realtime.contracts import VendorDisconnected
+    from src.realtime.streamer import RealtimeStreamer
+    from tests.unit.realtime.test_connection_handover import (
+        _PAIRS,
+        _Adapter,
+        _frame,
+        _HangingClose,
+        _Sink,
+        _until,
+    )
+
+    async def run() -> None:
+        final = _HangingClose()
+        final.q.put_nowait(VendorDisconnected("closed"))
+        caplog.set_level(logging.WARNING)
+        streamer = RealtimeStreamer(adapter=final, sink=_Sink(), replay_pairs=_PAIRS, close_deadline_s=0.05)
+        started = time.monotonic()
+        assert await streamer.pump(asyncio.Event()) == "disconnect"
+        assert time.monotonic() - started < 1.0
+        assert final.cancelled
+        assert "status=FORCED role=primary" in caplog.text
+
+        old = _HangingClose()
+        new = _Adapter()
+        request = SwapRequest()
+        handover = Handover(
+            adapter_factory=lambda: new,
+            pairs=_PAIRS,
+            request=request,
+            max_s=60.0,
+            cooldown_s=0.0,
+            close_deadline_s=0.05,
+        )
+        sink = _Sink()
+        stop = asyncio.Event()
+        streamer = RealtimeStreamer(
+            adapter=old,
+            sink=sink,
+            replay_pairs=_PAIRS,
+            handover=handover,
+            silence_limit=lambda: 30.0,
+            silence_poll_interval_s=0.01,
+            flush_interval_s=0.01,
+            close_deadline_s=0.05,
+        )
+        task = asyncio.ensure_future(streamer.pump(stop))
+        old.q.put_nowait(_frame("o0", "090000", "old"))
+        await _until(lambda: sink.raws == ["o0"])
+        request.request()
+        await _until(lambda: handover._standby is not None)  # noqa: SLF001
+        old.q.put_nowait(VendorDisconnected("gone"))
+        started = time.monotonic()
+        new.q.put_nowait(_frame("x1", "090001", "new"))
+        await _until(lambda: "status=FORCED role=retired" in caplog.text)
+        assert time.monotonic() - started < 1.0
+        assert old.cancelled
+        await _until(lambda: "x1" in sink.raws)
+        stop.set()
+        assert await asyncio.wait_for(task, 2.0) == "stopped"
+
+    asyncio.run(run())
