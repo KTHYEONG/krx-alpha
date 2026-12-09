@@ -17,7 +17,7 @@ import pytest
 
 from deploy.shared import host_broker_contract as contract
 
-CANONICAL_SHA256 = "f1d63e22493355082d1afadb87fbe1a8eed3c8f6aedd8123cd8f5598691637a7"
+CANONICAL_SHA256 = "77091836f6f3cc37da19a7fda1f061108eb66b6e049edbfb60736f60276d784a"
 CANONICAL_PATH = Path(__file__).resolve().parents[3] / "deploy" / "shared" / "host_broker_contract.py"
 
 
