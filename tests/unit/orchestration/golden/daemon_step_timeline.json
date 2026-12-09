@@ -379,6 +379,18 @@
           ]
         ],
         [
+          "new",
+          "kiwoom_open_probe",
+          [
+            "<PY>",
+            "-m",
+            "src.cli.main",
+            "probe-kiwoom-open",
+            "--session-date",
+            "2026-09-16"
+          ]
+        ],
+        [
           "ensure",
           "regular",
           "running"
@@ -1435,6 +1447,11 @@
         ],
         [
           "stop",
+          "kiwoom_open_probe",
+          15.0
+        ],
+        [
+          "stop",
           "nxt:0",
           15.0
         ],
@@ -2285,6 +2302,18 @@
           ]
         ],
         [
+          "new",
+          "kiwoom_open_probe",
+          [
+            "<PY>",
+            "-m",
+            "src.cli.main",
+            "probe-kiwoom-open",
+            "--session-date",
+            "2026-09-18"
+          ]
+        ],
+        [
           "ensure",
           "regular",
           "running"
@@ -2447,6 +2476,8 @@
     "[DAEMON] stage=ls_after_secondary status=RESTARTED exit_code=%s",
     "[DAEMON] stage=ls_nxt_regular_secondary status=FAIL reason=circuit_open",
     "[DAEMON] stage=ls_nxt_regular_secondary status=RESTARTED exit_code=%s",
+    "[DAEMON] stage=kiwoom_open_probe status=FAIL reason=circuit_open",
+    "[DAEMON] stage=kiwoom_open_probe status=RESTARTED exit_code=%s",
     "[DAEMON] stage=market_sweep status=FAIL reason=circuit_open",
     "[DAEMON] stage=market_sweep status=RESTARTED exit_code=%s",
     "[DAEMON] stage=nightly_%s status=FAIL exit_code=launch reason=%s",

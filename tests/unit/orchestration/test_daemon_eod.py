@@ -67,7 +67,7 @@ def test_run_collector_daemon_eod_stops_supervised_process(tmp_path, monkeypatch
 
     run_collector_daemon(sleep_fn=MagicMock(), max_cycles=2, now_fn=lambda: next(times))
 
-    assert stop_calls == [15.0]
+    assert stop_calls == [15.0, 15.0]
 
 
 def test_run_collector_daemon_eod_passes_quarantine_root(tmp_path, monkeypatch) -> None:
@@ -495,7 +495,7 @@ def test_run_collector_daemon_stops_stale_day_streamer_when_eod_was_missed(tmp_p
         )
 
     # Then: 전일 스트리머를 정지하고 재기동하지 않는다
-    assert stops == ["2026-09-14"]
+    assert stops == ["2026-09-14", "2026-09-14"]
     assert ensured_dates == ["2026-09-14"]
     assert "stage=streamer status=STOP_STALE_DAY stop_result=graceful" in caplog.text
 

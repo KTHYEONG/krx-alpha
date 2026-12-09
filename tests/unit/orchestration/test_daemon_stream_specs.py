@@ -69,6 +69,7 @@ def test_spec_table_order_and_roles() -> None:
         daemon_mod.StreamChildKey.LS_AFTER_SECONDARY,
         daemon_mod.StreamChildKey.LS_NXT_REGULAR,
         daemon_mod.StreamChildKey.INTRADAY_DISCOVERY,
+        daemon_mod.StreamChildKey.KIWOOM_OPEN_PROBE,
         daemon_mod.StreamChildKey.AFTERMARKET,
         daemon_mod.StreamChildKey.PREMARKET,
         daemon_mod.StreamChildKey.REGULAR_KIS,
@@ -91,6 +92,7 @@ def test_spec_table_order_and_roles() -> None:
         daemon_mod.StreamChildKey.LS_AFTER_SECONDARY,
         daemon_mod.StreamChildKey.LS_NXT_REGULAR,
         daemon_mod.StreamChildKey.INTRADAY_DISCOVERY,
+        daemon_mod.StreamChildKey.KIWOOM_OPEN_PROBE,
     ]
 
 

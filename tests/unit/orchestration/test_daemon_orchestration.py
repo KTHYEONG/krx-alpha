@@ -908,8 +908,9 @@ def test_run_collector_daemon_retries_orchestration_after_backoff_same_day(tmp_p
         daemon_mod.run_collector_daemon(settings=settings, sleep_fn=lambda s: None, max_cycles=4, now_fn=lambda: next(times))
 
     assert len(attempts) == 2
-    assert len(constructed) == 1
+    assert len(constructed) == 2
     assert "--degraded-reason" not in constructed[0]
+    assert "probe-kiwoom-open" in constructed[1]
     failures = [r.getMessage() for r in caplog.records if "reason=candidates_not_ready" in r.getMessage()]
     assert len(failures) == 1
     assert "attempt=1" in failures[0]
@@ -1054,9 +1055,10 @@ def test_run_collector_daemon_replaces_degraded_streamer_after_successful_retry(
     with caplog.at_level(logging.INFO):
         daemon_mod.run_collector_daemon(settings=settings, sleep_fn=lambda s: None, max_cycles=2, now_fn=lambda: next(times))
 
-    assert len(constructed) == 2
+    assert len(constructed) == 3
     assert "--degraded-reason" in constructed[0]
     assert "--degraded-reason" not in constructed[1]
+    assert "probe-kiwoom-open" in constructed[2]
     assert stops == [15.0]
     assert "stage=streamer status=REPLACE_DEGRADED stop_result=graceful" in caplog.text
 

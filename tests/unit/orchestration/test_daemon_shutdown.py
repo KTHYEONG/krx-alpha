@@ -140,7 +140,7 @@ def test_shutdown_during_session_stops_all_children_together(tmp_path, monkeypat
     with caplog.at_level(logging.INFO):
         daemon_mod.run_collector_daemon(settings=settings, sleep_fn=_sleep, max_cycles=10, now_fn=lambda: next(times), shutdown=shutdown)
 
-    assert seen["n"] == 4
+    assert seen["n"] == 5
     assert seen["deadline"] == daemon_mod.SHUTDOWN_CHILD_DEADLINE_S
     n_after_shutdown = len(ensure_calls)
     assert n_after_shutdown >= 3

@@ -1193,6 +1193,17 @@ class UniverseTierSettings(BaseSettings):
         return self
 
 
+class KiwoomOpenProbeSettings(BaseSettings):
+    """Kiwoom 0D open measurement window (env_prefix='KRX_ALPHA_KIWOOM_OPEN_PROBE_'); active only on listed dates."""
+
+    model_config = SettingsConfigDict(env_prefix="KRX_ALPHA_KIWOOM_OPEN_PROBE_", extra="ignore")
+
+    dates: tuple[dt.date, ...] = (dt.date(2026, 12, 10), dt.date(2026, 12, 11), dt.date(2026, 12, 14))
+    lead_s: float = Field(default=180.0, ge=0)
+    duration_s: float = Field(default=600.0, gt=0)
+    bucket_s: float = Field(default=10.0, gt=0)
+
+
 @dataclass(frozen=True)
 class CollectorRuntime:
     collector: CollectorSettings
@@ -1208,6 +1219,7 @@ class CollectorRuntime:
     intraday: IntradayAdmissionSettings = field(default_factory=lambda: IntradayAdmissionSettings())
     feed_control: FeedControlSettings = field(default_factory=lambda: FeedControlSettings())
     market_sweep: MarketSweepSettings = field(default_factory=lambda: MarketSweepSettings())
+    kiwoom_open_probe: KiwoomOpenProbeSettings = field(default_factory=lambda: KiwoomOpenProbeSettings())
 
 
 def resolve_collector_runtime(
@@ -1224,6 +1236,7 @@ def resolve_collector_runtime(
     intraday: IntradayAdmissionSettings | None = None,
     feed_control: FeedControlSettings | None = None,
     market_sweep: MarketSweepSettings | None = None,
+    kiwoom_open_probe: KiwoomOpenProbeSettings | None = None,
 ) -> CollectorRuntime:
     """Resolve one coherent collector configuration before child processes start.
 
@@ -1338,6 +1351,7 @@ def resolve_collector_runtime(
         intraday=resolved_intraday,
         feed_control=resolved_feed_control,
         market_sweep=resolved_market_sweep,
+        kiwoom_open_probe=kiwoom_open_probe if kiwoom_open_probe is not None else KiwoomOpenProbeSettings(),
     )
 
 
