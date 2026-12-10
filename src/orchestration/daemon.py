@@ -1147,20 +1147,6 @@ def _intraday_discovery_active(runtime: CollectorRuntime, now: dt.datetime, anch
     return anchors.regular_open <= now.astimezone(_KST).time() < end
 
 
-def _kiwoom_open_probe_cmd(today: dt.date, paths: DataPaths) -> list[str]:
-    return [sys.executable, "-m", "src.cli.main", "probe-kiwoom-open", "--session-date", today.isoformat()]
-
-
-def _kiwoom_open_probe_active(runtime: CollectorRuntime, now: dt.datetime, anchors: SessionAnchors) -> bool:
-    """True only on a listed probe date, from regular open minus the lead until the probe duration has elapsed, KST."""
-    local = now.astimezone(_KST)
-    probe = runtime.kiwoom_open_probe
-    if local.date() not in probe.dates:
-        return False
-    start = dt.datetime.combine(local.date(), anchors.regular_open, tzinfo=_KST) - dt.timedelta(seconds=probe.lead_s)
-    return start <= local < start + dt.timedelta(seconds=probe.duration_s)
-
-
 def _aftermarket_stream_cmd(today: dt.date, paths: DataPaths, *, shard: AftermarketShard) -> list[str]:
     return [
         sys.executable,
@@ -1370,7 +1356,6 @@ class StreamRole(StrEnum):
     REGULAR_KIS = "regular_kis"
     REGULAR_LS = "regular_ls"
     INTRADAY_DISCOVERY = "intraday_discovery"
-    KIWOOM_OPEN_PROBE = "kiwoom_open_probe"
 
 
 class StreamChildKey(StrEnum):
@@ -1389,7 +1374,6 @@ class StreamChildKey(StrEnum):
     REGULAR_KIS = "regular_kis"
     REGULAR_LS_B = "regular_ls_b"
     INTRADAY_DISCOVERY = "intraday_discovery"
-    KIWOOM_OPEN_PROBE = "kiwoom_open_probe"
 
 
 _DB_CROSSCHECK_SESSION_INDEX: Final[Mapping[StreamChildKey, int]] = {
@@ -2099,19 +2083,6 @@ class DaemonRunner:
             logs=SupervisionLogs(
                 restarted="[DAEMON] stage=intraday_discovery status=RESTARTED exit_code=%s",
                 circuit_open="[DAEMON] stage=intraday_discovery status=FAIL reason=circuit_open",
-                circuit_level=logging.WARNING,
-            ),
-        ),
-        StreamChildSpec(
-            key=StreamChildKey.KIWOOM_OPEN_PROBE,
-            role=StreamRole.KIWOOM_OPEN_PROBE,
-            lifecycle=ChildLifecycle.SESSION,
-            enabled=lambda runtime: bool(runtime.kiwoom_open_probe.dates),
-            cmd=lambda today, paths, reason: _kiwoom_open_probe_cmd(today, paths),
-            active=_kiwoom_open_probe_active,
-            logs=SupervisionLogs(
-                restarted="[DAEMON] stage=kiwoom_open_probe status=RESTARTED exit_code=%s",
-                circuit_open="[DAEMON] stage=kiwoom_open_probe status=FAIL reason=circuit_open",
                 circuit_level=logging.WARNING,
             ),
         ),

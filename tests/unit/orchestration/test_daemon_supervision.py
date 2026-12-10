@@ -61,7 +61,7 @@ def test_run_collector_daemon_streamer_active_spawns_supervised_process(tmp_path
 
     run_collector_daemon(sleep_fn=MagicMock(), max_cycles=1, now_fn=lambda: active)
 
-    assert calls == ["constructed", "constructed", "ensure_running"]
+    assert calls == ["constructed", "ensure_running"]
 
 
 def test_run_collector_daemon_streamer_active_skips_spawn_when_not_ready(tmp_path, monkeypatch) -> None:
@@ -393,9 +393,9 @@ def test_daemon_spawns_snapshot_supervisor_when_enabled(tmp_path, monkeypatch) -
         now_fn=lambda: dt.datetime(2026, 9, 8, 9, 0, 0, tzinfo=ZoneInfo("Asia/Seoul")),
     )
 
-    kinds = [("snapshots" if "collect-snapshots" in sup.cmd else "kiwoom_probe" if "probe-kiwoom-open" in sup.cmd else "streamer") for sup in created]
-    assert sorted(kinds) == ["kiwoom_probe", "snapshots", "streamer"]
-    assert all(sup.ensure_calls == (0 if kind == "kiwoom_probe" else 1) for sup, kind in zip(created, kinds, strict=True))
+    kinds = ["snapshots" if "collect-snapshots" in sup.cmd else "streamer" for sup in created]
+    assert sorted(kinds) == ["snapshots", "streamer"]
+    assert all(sup.ensure_calls == 1 for sup in created)
 
 
 def test_daemon_does_not_restart_snapshots_after_run_end(tmp_path, monkeypatch) -> None:
@@ -416,11 +416,10 @@ def test_daemon_does_not_restart_snapshots_after_run_end(tmp_path, monkeypatch) 
         now_fn=lambda: dt.datetime(2026, 9, 8, 15, 39, 30, tzinfo=ZoneInfo("Asia/Seoul")),
     )
 
-    by_kind = {("snapshots" if "collect-snapshots" in sup.cmd else "kiwoom_probe" if "probe-kiwoom-open" in sup.cmd else "streamer"): sup for sup in created}
-    assert set(by_kind) == {"snapshots", "streamer", "kiwoom_probe"}
+    by_kind = {"snapshots" if "collect-snapshots" in sup.cmd else "streamer": sup for sup in created}
+    assert set(by_kind) == {"snapshots", "streamer"}
     assert by_kind["snapshots"].ensure_calls == 0
     assert by_kind["streamer"].ensure_calls == 1
-    assert by_kind["kiwoom_probe"].ensure_calls == 0
 
 
 def test_daemon_without_snapshot_flag_keeps_existing_spawn_set(tmp_path, monkeypatch) -> None:
@@ -441,9 +440,8 @@ def test_daemon_without_snapshot_flag_keeps_existing_spawn_set(tmp_path, monkeyp
         now_fn=lambda: dt.datetime(2026, 9, 8, 9, 0, 0, tzinfo=ZoneInfo("Asia/Seoul")),
     )
 
-    assert len(created) == 2
+    assert len(created) == 1
     assert "collect-snapshots" not in created[0].cmd
-    assert "probe-kiwoom-open" in created[1].cmd
 
 
 def test_daemon_recreates_snapshot_supervisor_after_degraded_retry(tmp_path, monkeypatch) -> None:
@@ -775,7 +773,7 @@ def test_daemon_stops_stale_supervisors_on_holiday(tmp_path, monkeypatch) -> Non
     daemon_mod.run_collector_daemon(
         settings=settings, sleep_fn=lambda s: None, max_cycles=2, now_fn=lambda: next(times)
     )
-    assert stops == ["2026-09-14", "2026-09-14"]
+    assert stops == ["2026-09-14"]
     assert ensures == ["2026-09-14"]
 
 

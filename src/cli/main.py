@@ -38,7 +38,6 @@ def register_subcommands(subparsers: argparse._SubParsersAction[argparse.Argumen
         l1_reencode,
         order,
         probe_db_stream,
-        probe_kiwoom_open,
         repair_ticks,
         toss_program_trades_backfill,
         universe_plan,
@@ -56,7 +55,6 @@ def register_subcommands(subparsers: argparse._SubParsersAction[argparse.Argumen
     collect_stream_ls_nxt.add_parser(subparsers)
     collect_stream_toss.add_parser(subparsers)
     probe_db_stream.add_parser(subparsers)
-    probe_kiwoom_open.add_parser(subparsers)
     gapfill_ticks.add_parser(subparsers)
     backfill_tick_tape.add_parser(subparsers)
     backfill_minute_bars.add_parser(subparsers)

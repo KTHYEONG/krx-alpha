@@ -189,8 +189,6 @@ class _TimelineHarness:
                     self._key = f"{venue}:{idx}"
                 elif any("collect-snapshots" in c for c in self.cmd):
                     self._key = "snapshot"
-                elif any("probe-kiwoom-open" in c for c in self.cmd):
-                    self._key = "kiwoom_open_probe"
                 else:
                     self._key = "regular"
                 harness.calls.append(["new", self._key, argv])
