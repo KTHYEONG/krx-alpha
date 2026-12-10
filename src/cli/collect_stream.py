@@ -50,7 +50,7 @@ from src.realtime.session import (
 from src.realtime.streamer import RealtimeStreamer
 from src.realtime.streaming_child import HandoverSettings, resolve_clock_overrides, run_streaming_child
 from src.realtime.ws_lease import Lease, LeaseRole, LeaseUnavailable, WsLeaseLedger
-from src.storage.layout import L0_VENDOR_TOSS
+from src.storage.layout import L0_VENDOR_DB, L0_VENDOR_TOSS
 from src.universe.intraday import read_dynamic_admissions
 from src.universe.ipc import CandidateFileError, read_candidates
 
@@ -194,7 +194,11 @@ def vendor_streams(settings: CollectorSettings, vendor: str, venue: str = "krx")
     """Logical stream ids a vendor's child subscribes; Toss defaults to trade only and LS-NXT uses the NXT ids."""
     if vendor == "ls" and venue == "nxt":
         return LS_NXT_STREAMS
-    return tuple(settings.toss_streams) if vendor == L0_VENDOR_TOSS else tuple(settings.streams)
+    if vendor == L0_VENDOR_TOSS:
+        return tuple(settings.toss_streams)
+    if vendor == L0_VENDOR_DB:
+        return tuple(settings.db_streams)
+    return tuple(settings.streams)
 
 
 def _warm_static_pairs(

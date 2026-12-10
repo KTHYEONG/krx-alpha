@@ -326,7 +326,7 @@ def test_db_specs_enabled_only_by_secondary_feeds(tmp_path, monkeypatch) -> None
     }
 
 
-def _hot_runner(tmp_path, monkeypatch, *, regular_kis: bool):
+def _hot_runner(tmp_path, monkeypatch, *, regular_kis: bool, hot: int = 25):
     import pathlib
 
     from src.core.config import CollectorSettings, FeedControlSettings, RegularKisSettings, resolve_collector_runtime
@@ -337,7 +337,7 @@ def _hot_runner(tmp_path, monkeypatch, *, regular_kis: bool):
     feed = FeedControlSettings(
         watch_groups=("ls:0",),
         secondary_feeds=("db:0", "db:1"),
-        hot_symbols=(("db:0", 25), ("db:1", 25)),
+        hot_symbols=(("db:0", hot), ("db:1", hot)),
     )
     rk = RegularKisSettings(enabled=True, credential_slots=("1",), pair_capacity_per_connection=41) if regular_kis else None
     runtime = resolve_collector_runtime(collector=settings, feed_control=feed, regular_kis=rk)
@@ -395,6 +395,47 @@ def test_db_hot_lists_disjoint_and_exclude_kis_plan(tmp_path, monkeypatch) -> No
     assert not set(list0) & set(list1)
     assert db0[db0.index("--hot-symbols") + 1] == str(len(list0))
     assert db1[db1.index("--hot-symbols") + 1] == str(len(list1))
+
+
+def test_db_hot_plan_prefers_ls_symbols_without_kis(tmp_path, monkeypatch) -> None:
+    from src.realtime.contracts import MarketVenue
+    from src.realtime.kis_sharding import AftermarketShard
+    from src.realtime.ls_sharding import LsShard
+
+    daemon_mod, runner = _hot_runner(tmp_path, monkeypatch, regular_kis=True, hot=50)
+    _capture_supervisors(monkeypatch, daemon_mod)
+    day = dt.date(2026, 9, 14)
+    _ranked_candidates(runner._paths.candidates, 150)
+    kis_symbols = tuple(f"{i:06d}" for i in range(10))
+    runner.state.regular_kis_plan = (AftermarketShard(MarketVenue.KRX, 0, kis_symbols, ("H0STCNT0", "H0STASP0"), "1", "id1"),)
+    runner.state.regular_kis_plan_day = day
+    ls_symbols = tuple(f"{i:06d}" for i in range(120))
+    runner.state.ls_shard_plan = (LsShard(0, ls_symbols, ("H0STCNT0", "H0STASP0"), 0, True),)
+    runner.state.ls_shard_plan_day = day
+
+    runner._start_ready_children(day)
+
+    list0 = _hot_list(runner.children.db_crosscheck.cmd)
+    list1 = _hot_list(runner.children.db_crosscheck_b.cmd)
+    assert list0 == tuple(f"{i:06d}" for i in range(10, 60))
+    assert list1 == tuple(f"{i:06d}" for i in range(60, 110))
+    assert not set(list0) & set(list1)
+    assert not set(list0 + list1) & set(kis_symbols)
+    assert not set(list0 + list1) & {f"{i:06d}" for i in range(120, 150)}
+
+
+def test_db_hot_plan_falls_back_to_candidates_without_ls_plan(tmp_path, monkeypatch) -> None:
+    daemon_mod, runner = _hot_runner(tmp_path, monkeypatch, regular_kis=False, hot=50)
+    _capture_supervisors(monkeypatch, daemon_mod)
+    day = dt.date(2026, 9, 14)
+    _ranked_candidates(runner._paths.candidates, 120)
+    runner.state.ls_shard_plan = ()
+    runner.state.ls_shard_plan_day = day
+
+    runner._start_ready_children(day)
+
+    assert _hot_list(runner.children.db_crosscheck.cmd) == tuple(f"{i:06d}" for i in range(50))
+    assert _hot_list(runner.children.db_crosscheck_b.cmd) == tuple(f"{i:06d}" for i in range(50, 100))
 
 
 def test_db_hot_without_regular_kis_uses_candidate_order(tmp_path, monkeypatch) -> None:

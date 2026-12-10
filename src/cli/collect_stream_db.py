@@ -60,14 +60,14 @@ def _parse_hot_symbol_list(raw: str | None, hot: int) -> tuple[str, ...] | None:
 async def _run_stream(args: argparse.Namespace) -> int:
     settings = CollectorSettings()
     hot = int(args.hot_symbols)
-    if hot < 0 or hot * len(settings.streams) > settings.db_capacity_pairs:
+    if hot < 0 or hot * len(settings.db_streams) > settings.db_capacity_pairs:
         raise KrxAlphaError(
-            f"hot-symbols {hot} x streams {len(settings.streams)} exceeds db_capacity_pairs {settings.db_capacity_pairs}"
+            f"hot-symbols {hot} x db_streams {len(settings.db_streams)} exceeds db_capacity_pairs {settings.db_capacity_pairs}"
         )
     static_symbols = _parse_hot_symbol_list(getattr(args, "hot_symbol_list", None), hot)
     profile = RegularStreamProfile(
         vendor=L0_VENDOR_DB,
-        slot_budget=settings.db_capacity_pairs,
+        slot_budget=settings.db_capacity_pairs // len(settings.db_streams),
         # Bootstrap requires a positive limit; a zero-hot standby subscribes nothing statically.
         symbol_limit=max(hot, 1),
         route=StreamRoute(MarketVenue.KRX, MarketSession.REGULAR),

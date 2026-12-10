@@ -381,11 +381,69 @@ def test_q2_fails_planned_day_without_l1(tmp_path: Path) -> None:
 def test_q2_unmapped_group_keeps_calendar_rule(tmp_path: Path) -> None:
     data, env = _eod_fixture(tmp_path)
     _calendar(data, "2026-11-18", {})
+    _l1(data, "xx/krx/regular", "H0STCNT0", "2026-11-18")
+    _l1(data, "xx/krx/regular", "H0STCNT0", "2026-11-20")
+    result = _run_eod(env)
+    assert "Q2 FAIL" in result.stdout
+    assert "xx/krx/regular/H0STCNT0@2026-11-19" in result.stdout
+
+
+def test_q2_skips_unplanned_db_stream(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    _calendar(data, "2026-11-18", {})
     _l1(data, "db/krx/regular", "H0STCNT0", "2026-11-18")
     _l1(data, "db/krx/regular", "H0STCNT0", "2026-11-20")
     result = _run_eod(env)
+    assert "Q2 PASS" in result.stdout
+    assert "db/krx/regular/H0STCNT0@2026-11-19" not in result.stdout
+
+
+def test_q2_requires_planned_db_book_stream(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    _calendar(data, "2026-11-18", {})
+    _l1(data, "db/krx/regular", "H0STASP0", "2026-11-18")
+    _l1(data, "db/krx/regular", "H0STASP0", "2026-11-20")
+    (data / "manifest").mkdir(parents=True)
+    (data / "manifest" / "2026-11-19.db.json").write_text(
+        '{"planned_pairs": [{"symbol": "005930", "tr_id": "H0STASP0"}]}', encoding="utf-8"
+    )
+    result = _run_eod(env)
     assert "Q2 FAIL" in result.stdout
-    assert "db/krx/regular/H0STCNT0@2026-11-19" in result.stdout
+    assert "db/krx/regular/H0STASP0@2026-11-19" in result.stdout
+
+
+def test_c2_skips_unplanned_db_stream(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    (data / "l0/db/krx/regular/H0STCNT0/dt=2026-11-24").mkdir(parents=True)
+    result = _run_eod(env)
+    assert "C2 SKIP(not_planned) stream=db/krx/regular/H0STCNT0" in result.stdout
+    assert "C2 FAIL stream=db/krx/regular/H0STCNT0" not in result.stdout
+
+
+def test_c2_planned_db_book_without_frames_fails(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    (data / "l0/db/krx/regular/H0STASP0/dt=2026-11-24").mkdir(parents=True)
+    (data / "manifest").mkdir(parents=True)
+    (data / "manifest" / "2026-11-24.db.json").write_text(
+        '{"planned_pairs": [{"symbol": "005930", "tr_id": "H0STASP0"}]}', encoding="utf-8"
+    )
+    result = _run_eod(env)
+    assert "C2 FAIL stream=db/krx/regular/H0STASP0" in result.stdout
+
+
+def test_c2_hot_db_manifest_acks_count_as_planned(tmp_path: Path) -> None:
+    # Hot DB children write empty planned_pairs; accepted acks must keep the book stream checked.
+    data, env = _eod_fixture(tmp_path)
+    (data / "l0/db/krx/regular/H0STASP0/dt=2026-11-24").mkdir(parents=True)
+    (data / "manifest").mkdir(parents=True)
+    (data / "manifest" / "2026-11-24.db.json").write_text(
+        '{"planned_pairs": [], "subscription_acks": ['
+        '{"tr_id": "H0STASP0", "symbol": "005930", "accepted": true},'
+        '{"tr_id": "H0STCNT0", "symbol": "005930", "accepted": false}]}',
+        encoding="utf-8",
+    )
+    result = _run_eod(env)
+    assert "C2 FAIL stream=db/krx/regular/H0STASP0" in result.stdout
 
 
 def test_c3_no_premarket_day_skips(tmp_path: Path) -> None:

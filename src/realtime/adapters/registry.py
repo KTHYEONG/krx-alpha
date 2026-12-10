@@ -150,6 +150,7 @@ def _build_db(creds: AppCredentials, ctx: RegularAdapterContext) -> VendorAdapte
         http=ctx.http,
         token_store=store,
         capacity_pairs=ctx.settings.db_capacity_pairs,
+        streams=ctx.settings.db_streams,
         ack_timeout_s=ctx.settings.db_ack_timeout_s,
         subscribe_spacing_s=ctx.settings.db_subscribe_spacing_s,
         connect_gate=ctx.connect_gate,

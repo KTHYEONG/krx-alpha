@@ -81,8 +81,11 @@ def _secondary_routes(
     hot = dict(settings.hot_symbols)
     for index in range(collector.db_max_sessions):
         feed = f"db:{index}"
-        reserved = hot.get(feed, 0) * len(collector.streams)
-        routes[feed] = SecondaryRoute(feed, "db", frozenset({"krx"}), collector.db_capacity_pairs - reserved)
+        # Book-only DB subscribes db_streams per symbol; controller capacity is counted in the primary's logical streams.
+        free_symbols = collector.db_capacity_pairs // len(collector.db_streams) - hot.get(feed, 0)
+        routes[feed] = SecondaryRoute(
+            feed, "db", frozenset({"krx"}), max(0, free_symbols) * len(collector.streams)
+        )
     for index in range(collector.toss_max_sessions):
         feed = f"toss:{index}"
         # Controller capacity is counted in symbols x the primary's logical streams; Toss subscribes only toss_streams per symbol.

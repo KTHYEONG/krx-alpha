@@ -2483,7 +2483,7 @@
     "[DATA] stage=aftermarket_stream status=DEFERRED reason=slot_busy_regular_kis slot=%s",
     "[DATA] stage=collection_tiers date=%s tier_a=%d tier_b_static=%d tier_b_reserve=%d tier_c=%d",
     "[DATA] stage=db_hot_plan session=%d status=SHORT configured=%d symbols=%d",
-    "[DATA] stage=db_hot_plan session=%d symbols=%d excluded_kis=%d first=%s",
+    "[DATA] stage=db_hot_plan session=%d symbols=%d base=%d excluded=%d first=%s",
     "[DATA] stage=db_hot_plan status=FAIL reason=%s",
     "[DATA] stage=ls_shard_plan status=SKIP reason=%s date=%s",
     "[DATA] stage=ls_shard_stream status=FAIL reason=circuit_open shard=%d date=%s",

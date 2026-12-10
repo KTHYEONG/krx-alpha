@@ -90,6 +90,7 @@ class ExecutionMode(StrEnum):
 
 
 TOSS_LOGICAL_STREAMS: Final[frozenset[str]] = frozenset({"H0STCNT0", "H0STASP0"})
+DB_LOGICAL_STREAMS: Final[frozenset[str]] = frozenset({"H0STCNT0", "H0STASP0"})
 
 
 class CollectorSettings(BaseSettings):
@@ -130,7 +131,9 @@ class CollectorSettings(BaseSettings):
     lag_handover_standby_refresh_enabled: bool = True
     lag_handover_refresh_cooldown_s: float = Field(default=30.0, ge=0)
     # Per-session pair cap of one DB connection (probe-verified 50 pairs); raise only with a new probe report.
+    # DB is a book-only secondary (H0STASP0); pairs = symbols x db_streams.
     db_capacity_pairs: int = Field(default=50, ge=1)
+    db_streams: tuple[str, ...] = ("H0STASP0",)
     db_max_sessions: int = Field(default=2, ge=1, le=2)
     db_token_rotation_cooldown_s: float = Field(default=300.0, ge=0)
     db_subscribe_spacing_s: float = Field(default=0.12, ge=0.1)
@@ -203,6 +206,15 @@ class CollectorSettings(BaseSettings):
         """Toss streams are a non-empty subset of the logical trade and book ids."""
         if not self.toss_streams or set(self.toss_streams) - TOSS_LOGICAL_STREAMS or len(set(self.toss_streams)) != len(self.toss_streams):
             raise ValueError(f"toss_streams {self.toss_streams!r} must be unique, non-empty and within {sorted(TOSS_LOGICAL_STREAMS)!r}")
+        return self
+
+    @model_validator(mode="after")
+    def check_db_streams(self) -> CollectorSettings:
+        """DB streams are a non-empty, unique subset of the logical ids and leave at least one symbol per session."""
+        if not self.db_streams or set(self.db_streams) - DB_LOGICAL_STREAMS or len(set(self.db_streams)) != len(self.db_streams):
+            raise ValueError(f"db_streams {self.db_streams!r} must be unique, non-empty and within {sorted(DB_LOGICAL_STREAMS)!r}")
+        if self.db_capacity_pairs // len(self.db_streams) < 1:
+            raise ValueError(f"db_capacity_pairs {self.db_capacity_pairs} must hold at least one symbol across db_streams")
         return self
 
     @model_validator(mode="after")
@@ -1311,7 +1323,7 @@ def resolve_collector_runtime(
     if "kis:5" in resolved_feed_control.secondary_feeds and resolved_intraday.enabled:
         raise ValueError("feed_control secondary kis:5 conflicts with intraday admission on the shared slot 5")
     for hot_feed, hot_count in resolved_feed_control.hot_symbols:
-        if hot_feed.startswith("db:") and hot_count * len(resolved_collector.streams) > resolved_collector.db_capacity_pairs:
+        if hot_feed.startswith("db:") and hot_count * len(resolved_collector.db_streams) > resolved_collector.db_capacity_pairs:
             raise ValueError(
                 f"hot_symbols {hot_feed!r} x streams exceeds db_capacity_pairs {resolved_collector.db_capacity_pairs}"
             )

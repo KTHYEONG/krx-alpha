@@ -129,7 +129,13 @@ def manifests_by_group(day: str) -> dict[str, list[str]]:
             "kis/krx/krx_after": sorted(glob.glob(f"manifest/aftermarket/{day}.krx.shard-*.json")), "kis/nxt/nxt_after": sorted(glob.glob(f"manifest/aftermarket/{day}.nxt.shard-*.json")),
             "kis/nxt/nxt_pre": [f"manifest/premarket/{day}.nxt.shard-00.json"], "kis/nxt/regular": sorted(glob.glob(f"manifest/regular_kis/{day}.nxt.shard-*.json"))}
 groups = manifests_by_group(D)
-def planned(g: str, day: str) -> bool:
+@functools.lru_cache(maxsize=None)
+def db_planned_trs(day: str) -> frozenset[str]:
+    # Hot DB children carry no planned_pairs; accepted subscription acks are the authoritative stream set.
+    ms = [jl(p) or {} for p in glob.glob(f"manifest/{day}.db*.json")]
+    return frozenset(x["tr_id"] for m in ms for x in (m.get("planned_pairs") or []) + [a for a in m.get("subscription_acks") or [] if a.get("accepted")])
+def planned(g: str, day: str, tr: str | None = None) -> bool:
+    if g == "db/krx/regular" and tr is not None: return tr in db_planned_trs(day)
     ms = manifests_by_group(day)
     return g not in ms or any(os.path.exists(p) for p in ms[g])
 syms = {}
@@ -173,7 +179,8 @@ for sdir in sorted(glob.glob("l0/*/*/*/*")):
     hrs = {int(os.path.basename(x)[:2]) for x in fs}; miss = sorted(set(H.get(g, [])) - hrs); zero = sum(os.path.getsize(x) == 0 for x in fs)
     mb = sum(map(os.path.getsize, fs)) / 1e6
     sk = skip_reason(g)
-    v = f"SKIP({sk})" if not fs and sk else "FAIL" if not fs or miss or zero else "PASS"
+    tr = sdir.rsplit("/", 1)[1]
+    v = "SKIP(not_planned)" if g == "db/krx/regular" and tr not in db_planned_trs(D) else f"SKIP({sk})" if not fs and sk else "FAIL" if not fs or miss or zero else "PASS"
     print(f"C2 {v} stream={sdir[3:]} files={len(fs)} missing_hours={miss or '-'} zero={zero} mb={mb:.1f} acked={nsym(g, D) or 0}")
 # C5 snapshot presence + run summary (row thresholds in Q container part)
 kinds = sorted(os.path.basename(k) for k in glob.glob("l1/snapshot/*"))
@@ -206,7 +213,8 @@ for l1dir in sorted(glob.glob("l1/*/*/*/H0*")):
     have = sorted({x[-18:-8] for x in glob.glob(f"{l1dir}/dt=*.parquet")} | {x[-18:-8] for z in sec for x in glob.glob(f"{z}/dt=*.parquet")})
     if not have: continue
     l0dir = "l0/" + l1dir[3:]; g = "/".join(l1dir.split("/")[1:4])
-    exp = [d for d in cal if have[0] <= d < cut and d < D and planned(g, d)]
+    tr = l1dir.rsplit("/", 1)[1]
+    exp = [d for d in cal if have[0] <= d < cut and d < D and planned(g, d, tr)]
     miss += [f"{l1dir[3:]}@{d}" for d in exp if d not in have and not os.path.isdir(f"{l0dir}/dt={d}")]
 print(f"Q2 {'PASS' if not miss else 'FAIL'} rule=L1_exists_for_every_planned_day_lt_cut missing={miss[:6] or '-'} (held L0 days are exempt until merged)")
 # B4 offload parity of l1/ and manifest/ trees; B5 remote L0 vs local L0/L1

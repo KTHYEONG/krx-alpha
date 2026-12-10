@@ -45,7 +45,7 @@ def test_collect_stream_db_subcommand_takes_warm_standby_arguments() -> None:
 
 def test_collect_stream_db_rejects_hot_symbols_beyond_pair_capacity(tmp_path) -> None:
     settings = CollectorSettings()
-    too_many = settings.db_capacity_pairs // len(settings.streams) + 1
+    too_many = settings.db_capacity_pairs // len(settings.db_streams) + 1
     args = argparse.Namespace(
         session_date="2026-09-08", journal_root=str(tmp_path / "l0"), manifest_path=str(tmp_path / "s.json"),
         candidates_path=str(tmp_path / "c.json"), dynamic_plan_path=str(tmp_path / "d.json"),
@@ -110,9 +110,9 @@ def test_warm_child_starts_idle_and_subscribes_admitted_pairs_from_plan(tmp_path
     assert live.calls == []
 
     _publish(plan_path, ("005930", "db:0"), ("000660", "db:1"))
-    assert asyncio.run(watch.tick(live)) == 2  # type: ignore[arg-type]
-    assert live.calls == [[("005930", _CNT), ("005930", _ASP)]]
-    assert watch.pairs() == [("005930", _CNT), ("005930", _ASP)]
+    assert asyncio.run(watch.tick(live)) == 1  # type: ignore[arg-type]
+    assert live.calls == [[("005930", _ASP)]]
+    assert watch.pairs() == [("005930", _ASP)]
 
 
 def test_warm_watch_feed_identity_is_db_session_feed() -> None:
@@ -182,7 +182,7 @@ def test_dynamic_feed_for_warm_child_is_db_vendor(tmp_path) -> None:
     assert watch._feed == DynamicFeed(  # noqa: SLF001 - identity of the admissions this child consumes
         vendor="db",
         feed="db:1",
-        streams=(_CNT, _ASP),
+        streams=(_ASP,),
         ipc_path=tmp_path / "dynamic.json",
         membership_path=DataPaths(tmp_path / "data").membership_path(DAY),
     )
@@ -348,7 +348,7 @@ def test_warm_child_arms_silence_watchdog_only_after_a_pair_is_subscribed(tmp_pa
             _warm_args(tmp_path, hot=1), settings, _profile(1), bootstrap=bootstrap, streamer_factory=None  # type: ignore[arg-type]
         )
     )
-    assert seen["replay_pairs"] == [("005930", _CNT), ("005930", _ASP)]
+    assert seen["replay_pairs"] == [("005930", _ASP)]
     assert collect_stream._armed_when_subscribed(lambda: 5.0, lambda: True)() == 5.0
     assert collect_stream._armed_when_subscribed(lambda: 5.0, lambda: False)() is None
 
@@ -393,3 +393,31 @@ def test_hot_symbol_list_rejects_mismatch_duplicate_or_empty(monkeypatch, hot, r
     args = argparse.Namespace(db_session_index=0, hot_symbols=hot, hot_symbol_list=raw)
     with pytest.raises(KrxAlphaError):
         asyncio.run(collect_stream_db._run_stream(args))
+
+
+def test_vendor_streams_db_is_book_only() -> None:
+    settings = CollectorSettings()
+    streams = collect_stream.vendor_streams(settings, "db")
+    assert streams == (_ASP,)
+    assert collect_stream._warm_static_pairs([("005930", _CNT), ("005930", _ASP)], streams, 1) == [("005930", _ASP)]
+
+
+def test_db_open_watch_ends_on_book_frame(caplog) -> None:
+    from src.core.session_anchors import standard_session_anchors
+    from src.realtime.contracts import L0Frame
+    from src.realtime.regular_open_watch import RegularOpenWatch
+
+    kst = dt.timezone(dt.timedelta(hours=9))
+    day = dt.date(2026, 10, 21)
+    at = [dt.datetime(2026, 10, 21, 9, 0, 10, tzinfo=kst)]
+    watch = RegularOpenWatch(
+        anchors=standard_session_anchors(day), silence_limit_s=30.0, open_grace_s=600.0, alert_after_s=30.0,
+        standby_lead_s=120.0, standby_hold_s=300.0, now=lambda: at[0],
+        trade_stream=collect_stream.vendor_streams(CollectorSettings(), "db")[0],
+    )
+    with caplog.at_level(logging.CRITICAL):
+        assert watch.silence_limit() == 590.0
+        at[0] += dt.timedelta(seconds=60)
+        watch.observe(L0Frame("db", _ASP, "005930", "{}", 1, int(at[0].timestamp() * 1_000_000_000), 1, "c"))
+        assert watch.silence_limit() == 30.0
+    assert "open_delay" not in caplog.text

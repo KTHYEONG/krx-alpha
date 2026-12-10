@@ -87,13 +87,15 @@ def test_hot_symbols_must_name_a_configured_secondary_feed() -> None:
         )
 
 
-def test_hot_pairs_cannot_exceed_db_pair_capacity() -> None:
+def test_db_hot_symbols_cap_uses_db_streams() -> None:
     import pytest
 
     from src.core.config import CollectorSettings, FeedControlSettings, resolve_collector_runtime
 
     collector = CollectorSettings()
-    per_stream_cap = collector.db_capacity_pairs // len(collector.streams)
+    assert collector.db_streams == ("H0STASP0",)
+    per_stream_cap = collector.db_capacity_pairs // len(collector.db_streams)
+    assert per_stream_cap == 50
     feed_ok = FeedControlSettings(
         watch_groups=("ls:0",), secondary_feeds=("db:0",), hot_symbols=(("db:0", per_stream_cap),)
     )
@@ -103,6 +105,25 @@ def test_hot_pairs_cannot_exceed_db_pair_capacity() -> None:
     )
     with pytest.raises(ValueError, match="db_capacity_pairs"):
         resolve_collector_runtime(collector=collector, feed_control=feed_over)
+
+
+@pytest.mark.parametrize("streams", [(), ("H0STASP0", "H0STASP0"), ("H0STCNT0", "H0NXCNT0")])
+def test_db_streams_validator_rejects_invalid(streams: tuple[str, ...]) -> None:
+    from pydantic import ValidationError
+
+    from src.core.config import CollectorSettings
+
+    with pytest.raises(ValidationError):
+        CollectorSettings(db_streams=streams)
+
+
+def test_db_streams_must_leave_one_symbol_per_session() -> None:
+    from pydantic import ValidationError
+
+    from src.core.config import CollectorSettings
+
+    with pytest.raises(ValidationError):
+        CollectorSettings(db_capacity_pairs=1, db_streams=("H0STCNT0", "H0STASP0"))
 
 
 def test_db_max_sessions_is_bounded_to_two_connections() -> None:

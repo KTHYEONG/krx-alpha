@@ -755,3 +755,9 @@ def test_large_health_file_readable(paths) -> None:
     assert path.stat().st_size > 100 * 1024
     assert ff.read_feed_health(path, DAY) is not None
 
+
+def test_db_route_capacity_is_symbol_based() -> None:
+    default = ff._secondary_routes(RegularKisSettings(), CollectorSettings(), FeedControlSettings())
+    assert default["db:0"].pair_capacity == 50 * 2  # 50 book-only symbols, counted at the primary's 2 streams each
+    hot = FeedControlSettings(watch_groups=("ls:0",), secondary_feeds=("db:0",), hot_symbols=(("db:0", 10),))
+    assert ff._secondary_routes(RegularKisSettings(), CollectorSettings(), hot)["db:0"].pair_capacity == 40 * 2

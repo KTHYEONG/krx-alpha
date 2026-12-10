@@ -4229,7 +4229,7 @@ class DaemonRunner:
             )
 
     def _ensure_db_hot_plan(self, today: dt.date) -> None:
-        """Assign each DB session a disjoint hot symbol list outside the KIS regular plan; falls back to warm standby on failure."""
+        """Assign each DB session a disjoint hot symbol list, LS-planned symbols first, outside the KIS regular plan; falls back to warm standby on failure."""
         st = self._state
         if st.db_hot_plan_day == today:
             return
@@ -4247,7 +4247,9 @@ class DaemonRunner:
                 self._ensure_regular_kis_plan(today)
                 excluded = frozenset(symbol for shard in st.regular_kis_plan for symbol in shard.symbols)
             priority, _ = candidate_symbols_and_tiers(self._paths.candidates)
-            sets = disjoint_hot_symbol_sets(priority, excluded, counts)
+            ls_symbols = frozenset(symbol for shard in st.ls_shard_plan for symbol in shard.symbols)
+            base = tuple(symbol for symbol in priority if symbol in ls_symbols) if ls_symbols else priority
+            sets = disjoint_hot_symbol_sets(base, excluded, counts)
         except (KrxAlphaError, OSError, ValueError) as exc:
             logger.warning("[DATA] stage=db_hot_plan status=FAIL reason=%s", exc, extra=EVENT)
             st.db_hot_symbol_sets = {}
@@ -4257,9 +4259,10 @@ class DaemonRunner:
         st.db_hot_plan_day = today
         for index, count, chunk in zip(indices, counts, sets, strict=True):
             logger.info(
-                "[DATA] stage=db_hot_plan session=%d symbols=%d excluded_kis=%d first=%s",
+                "[DATA] stage=db_hot_plan session=%d symbols=%d base=%d excluded=%d first=%s",
                 index,
                 len(chunk),
+                len(base),
                 len(excluded),
                 chunk[0] if chunk else "-",
                 extra=EVENT,

@@ -88,7 +88,7 @@ def test_child_runs_a_warm_unified_profile(monkeypatch: pytest.MonkeyPatch) -> N
 def test_toss_default_streams_are_trade_only_and_book_is_configurable() -> None:
     assert collect_stream.vendor_streams(CollectorSettings(), "toss") == (_CNT,)
     assert collect_stream.vendor_streams(CollectorSettings(toss_streams=(_CNT, _ASP)), "toss") == (_CNT, _ASP)
-    assert collect_stream.vendor_streams(CollectorSettings(), "db") == (_CNT, _ASP)
+    assert collect_stream.vendor_streams(CollectorSettings(), "db") == (_ASP,)
     replay = [("005930", _CNT), ("000660", _CNT)]
     assert collect_stream._warm_static_pairs(replay, (_CNT,), 2) == replay
 
