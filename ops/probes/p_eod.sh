@@ -316,10 +316,16 @@ for f in sorted(glob.glob("/app/data/l1/*/krx/regular/H0STCNT0/dt=*.parquet")):
     except (OSError, KeyError, ValueError): rec = None
     print(f"Q3 {'UNKNOWN' if rec is None else ('PASS' if n == rec else 'FAIL')} part={v}/{d} l1_rows={n} audit_trades_received={rec}")
 # Q4 DQ footer of partitions written in the last 26 h
+# Older partitions rewritten in the window were judged on their own day; only their row counts are re-checked here.
+rewritten_older = rows_mismatch = 0
 for f in sorted(glob.glob("/app/data/l1/*/*/*/H0*/dt=*.parquet")):
     if os.path.getmtime(f) < t0: continue
     n, dq = footer(f); t = dq.get("tick") or dq.get("quote") or {}
+    if not f.endswith(f"dt={D}.parquet"):
+        rewritten_older += 1; rows_mismatch += int(t.get("rows") != n)
+        continue
     print(f"Q4 {dq.get('status', 'NONE') if dq.get('status') in ('PASS', 'WARN', 'FAIL') else 'UNKNOWN'} part={f.split('/l1/')[1]} rows={n} footer_rows={t.get('rows')} nonzero={ {k: x for k, x in t.items() if x and k != 'rows'} } reasons={dq.get('reasons') or '-'}")
+print(f"Q4 {'WARN' if rows_mismatch else 'INFO'} rewritten_older={rewritten_older} rows_mismatch={rows_mismatch}")
 # C5 snapshot rows vs expectation for D
 PER = {"security_status": (1, 1.0), "auction_book": (9, 1.0), "program_trade": (14, 0.99), "investor_estimate": (20, 0.95)}
 FIX = {"stock_minute_bar": (23460, 1.0), "index_minute_bar": (1173, 1.0), "index_snapshot": (234, 0.99), "ranking": (23400, 0.96)}
@@ -328,7 +334,7 @@ for mf in [f"/app/data/manifest/{D}.json", *sorted(glob.glob(f"/app/data/manifes
     try: plan |= {a["symbol"] for a in json.load(open(mf))["subscription_acks"] if a.get("accepted")}
     except OSError: pass
 for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
-    kind = os.path.basename(k); f = f"{k}/dt={D}.parquet"
+    kind = os.path.basename(k); f = f"{k}/dt={D}.parquet"; baseline = "last5"
     if not os.path.exists(f):
         if kind == "investor_estimate" and os.path.exists(f"/app/data/l1/snapshot/investor_estimate_market/dt={D}.parquet"): continue  # c080e73: per-symbol file retired, market sweep owns it
         print(f"C5 FAIL kind={kind} MISSING"); continue
@@ -338,6 +344,10 @@ for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
     elif kind in FIX: exp, lo = FIX[kind]
     else:
         prev = sorted(x for x in glob.glob(f"{k}/dt=*.parquet") if x < f)[-5:]; exp = statistics.median([pq.read_metadata(x).num_rows for x in prev]) if prev else n; lo = 0.90
+        # Friday news runs ~10% below the Mon-Thu median (11-27 4879, 12-04 4640, 12-11 4694 vs 5240-5909): compare same weekdays.
+        if kind == "news_title":
+            same = [x for x in sorted(glob.glob(f"{k}/dt=*.parquet")) if x < f and dt.date.fromisoformat(x[-18:-8]).weekday() == dt.date.fromisoformat(D).weekday()][-4:]
+            if len(same) >= 2: exp = statistics.median([pq.read_metadata(x).num_rows for x in same]); baseline = "weekday"
     extra = set()
     if kind == "security_status":
         from src.universe.status_policy import EXCLUSION_FLAG_SOURCES
@@ -349,7 +359,7 @@ for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
     sd = int((df["session_date"].cast(pl.String) != D).sum()) if "session_date" in df.columns else 0
     nul = sum(int(df[x].null_count()) for x in df.columns); symd = len((set(df["symbol"].unique().to_list()) ^ plan) - extra) if kind in PER and PER[kind][1] == 1.0 else 0
     r = n / exp if exp else 0; ok = lo <= r <= (1.10 if kind == "news_title" else 1.0 + 1e-9 if kind in FIX and FIX[kind][1] == 1.0 else 10) and not sd and not nul and not symd
-    print(f"C5 {'PASS' if ok else 'FAIL'} kind={kind} rows={n} expected={exp:.0f} ratio={r:.3f} bad_date={sd} nulls={nul} symdiff={symd}" + (f" status_excluded={len(extra)}" if kind == "security_status" else ""))
+    print(f"C5 {'PASS' if ok else 'FAIL'} kind={kind} rows={n} expected={exp:.0f} ratio={r:.3f} bad_date={sd} nulls={nul} symdiff={symd}" + (f" status_excluded={len(extra)}" if kind == "security_status" else "") + (f" baseline={baseline}" if kind == "news_title" else ""))
 # Q5 snapshot content invariants (newest partitions)
 def last(kind): return sorted(glob.glob(f"/app/data/l1/snapshot/{kind}/dt=*.parquet"))[-1]
 def cnt(df, e): return int(df.select(e.sum()).item())

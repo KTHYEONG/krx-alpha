@@ -201,3 +201,36 @@ def test_uniform_backlog_still_alerts_when_stamps_trail_together(caplog: pytest.
     with caplog.at_level(logging.CRITICAL):
         _feed(monitor, 9 * 3600, 30, lag_s=40)
     assert monitor.alerted is True
+
+
+_CLOSE_1530_S = 15 * 3600 + 30 * 60
+
+
+def _alert_after(monitor: LagMonitor, frames: list[tuple[float, int]]) -> None:
+    for recv_s, event_s in frames:
+        monitor.observe(_frame(recv_s, event_s, field=True))
+    monitor.observe(_frame(frames[-1][0] + 60.0, frames[-1][1] + 60, field=True))
+
+
+def test_closed_book_resend_after_close_does_not_alert() -> None:
+    monitor = LagMonitor(threshold_s=10.0, window_s=5.0, sample_every=1, session_close_ns=_ns(_CLOSE_1530_S))
+    _alert_after(monitor, [(15 * 3600 + 40 * 60 + 12 + i * 0.1, _CLOSE_1530_S + 30 + i % 4) for i in range(20)])
+    assert not monitor.alerted
+
+
+def test_closed_book_resend_alerts_without_session_close() -> None:
+    monitor = LagMonitor(threshold_s=10.0, window_s=5.0, sample_every=1)
+    _alert_after(monitor, [(15 * 3600 + 40 * 60 + 12 + i * 0.1, _CLOSE_1530_S + 30 + i % 4) for i in range(20)])
+    assert monitor.alerted
+
+
+def test_closing_auction_backlog_inside_grace_still_alerts() -> None:
+    monitor = LagMonitor(threshold_s=10.0, window_s=5.0, sample_every=1, session_close_ns=_ns(_CLOSE_1530_S))
+    _alert_after(monitor, [(_CLOSE_1530_S + 45 + i * 0.1, _CLOSE_1530_S + 20 + i % 4) for i in range(20)])
+    assert monitor.alerted
+
+
+def test_pre_close_backlog_still_alerts_with_session_close() -> None:
+    monitor = LagMonitor(threshold_s=10.0, window_s=5.0, sample_every=1, session_close_ns=_ns(_CLOSE_1530_S))
+    _alert_after(monitor, [(15 * 3600 + 20 * 60 + 20 + i * 0.1, 15 * 3600 + 20 * 60 + i % 4) for i in range(20)])
+    assert monitor.alerted

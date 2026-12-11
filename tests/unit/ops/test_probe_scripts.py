@@ -767,3 +767,67 @@ def test_p_eod_c5_security_status_allows_only_excluded_extras() -> None:
     assert status_excluded(frame.select("symbol"), {"000001"}, EXCLUSION_FLAG_SOURCES) == set()
     body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
     assert "(set(df[\"symbol\"].unique().to_list()) ^ plan) - extra" in body
+
+
+def _p_eod_q4_c5_source(data: Path, day: str) -> str:
+    # Extracts the Q4 and C5 blocks of the EOD PQ program and points them at a temp data root.
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8").split("PQ=$(cat <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
+    head = body.split("import datetime as dt, glob, json, os, statistics, time", 1)[1].split("# Q3 conservation", 1)[0]
+    block = body.split("# Q4 DQ footer", 1)[1].split("# Q5 snapshot content invariants", 1)[0]
+    code = "import datetime as dt, glob, json, os, statistics, time" + head + "# Q4 DQ footer" + block
+    return code.replace("/app/data", str(data)).replace('os.environ["D"]', repr(day))
+
+
+def _write_parquet(path: Path, rows: int, *, footer_rows: int, status: str = "PASS") -> None:
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.table({"symbol": ["005930"] * rows})
+    meta = {b"krx_alpha.dq": json.dumps({"status": status, "tick": {"rows": footer_rows}}).encode()}
+    pq.write_table(table.replace_schema_metadata(meta), path)
+
+
+def _run_q4_c5(tmp_path: Path, day: str) -> str:
+    import sys
+
+    code = _p_eod_q4_c5_source(tmp_path / "app" / "data", day)
+    result = subprocess.run(  # noqa: S603 - repository-owned probe code, fixed argv
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, env={"D": day}, timeout=60, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+def test_q4_rewritten_older_partition_is_summarized_not_judged(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-04.parquet", 3, footer_rows=3)
+    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-11.parquet", 3, footer_rows=3)
+    out = _run_q4_c5(tmp_path, "2026-12-11")
+    q4 = [line for line in out.splitlines() if line.startswith("Q4 ")]
+    assert [line for line in q4 if "part=" in line and "dt=2026-12-04" in line] == []
+    assert any("part=" in line and "dt=2026-12-11" in line for line in q4)
+    assert "Q4 INFO rewritten_older=1 rows_mismatch=0" in q4
+
+
+def test_q4_older_row_mismatch_warns(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-07.parquet", 3, footer_rows=5)
+    out = _run_q4_c5(tmp_path, "2026-12-11")
+    assert "Q4 WARN rewritten_older=1 rows_mismatch=1" in out.splitlines()
+
+
+def test_c5_news_title_uses_same_weekday_baseline(tmp_path: Path) -> None:
+    # 2026-12-11 is a Friday; Mon-Thu priors (5500) would read 4694 as 0.85 and FAIL, Friday priors give 0.99.
+    news = tmp_path / "app" / "data" / "l1" / "snapshot" / "news_title"
+    for day, rows in (("2026-11-27", 4879), ("2026-12-04", 4640), ("2026-12-11", 4694)):
+        _write_parquet(news / f"dt={day}.parquet", rows, footer_rows=rows)
+    for day, rows in (("2026-12-03", 5300), ("2026-12-07", 5900), ("2026-12-08", 5600), ("2026-12-09", 5500), ("2026-12-10", 5300)):
+        _write_parquet(news / f"dt={day}.parquet", rows, footer_rows=rows)
+    out = _run_q4_c5(tmp_path, "2026-12-11")
+    c5 = [line for line in out.splitlines() if line.startswith("C5 ") and "kind=news_title" in line]
+    assert len(c5) == 1
+    assert c5[0].startswith("C5 PASS ")
+    assert "baseline=weekday" in c5[0]

@@ -551,6 +551,7 @@ async def run_regular_stream(
                 threshold_s=AuditSettings().latency_alert_threshold_s,
                 # Only shard 0 may open standbys: the spare LS session is then never contended across shards.
                 on_exceeded=swap_request.request if profile.proactive_handover and shard_index == 0 else None,
+                session_close_ns=getattr(session.manifest, "expected_close_ns", 0) or None,
             ),
             frame_observers=(open_watch,),
             feed_health=FeedHealthConfig(

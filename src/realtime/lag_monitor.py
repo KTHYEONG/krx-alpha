@@ -8,6 +8,7 @@ import re
 import statistics
 import time
 from collections.abc import Callable
+from typing import Final
 from zoneinfo import ZoneInfo
 
 from src.realtime.contracts import L0Frame
@@ -20,6 +21,9 @@ _NS = 1_000_000_000
 LAG_DISCARD_BELOW_S = -60.0
 # DB stamps every pre-open book frame (08:30-08:50) with 000000; no KRX or NXT session trades at midnight.
 PLACEHOLDER_EVENT_TIME = "000000"
+# The random-end closing auction finishes within ~30 s of the close, so a backlog there still alerts for the first
+# 120 s; the DB closing-book resend arrives ~10 min after the close (15:40 on 11-23 and 12-11).
+LAG_POST_CLOSE_GRACE_S: Final = 120.0
 
 
 def _event_stamp(frame: L0Frame) -> str | None:
@@ -78,6 +82,7 @@ class LagMonitor:
         min_samples: int = 5,
         wall_ns: Callable[[], int] = time.time_ns,
         on_exceeded: Callable[[], None] | None = None,
+        session_close_ns: int | None = None,
     ) -> None:
         if threshold_s <= 0 or window_s <= 0:
             raise ValueError("threshold_s and window_s must be positive")
@@ -89,10 +94,12 @@ class LagMonitor:
         self._min_samples = min_samples
         self._wall_ns = wall_ns
         self._on_exceeded = on_exceeded
+        self._session_close_s = None if session_close_ns is None else session_close_ns / _NS
         self._seen = 0
         self._window_id: int | None = None
         self._lags: list[float] = []
         self._events_s: list[float] = []
+        self._recv_s: list[float] = []
         self._lag_conns: list[str] = []
         self._lag_symbols: list[str] = []
         self._alerted = False
@@ -116,6 +123,7 @@ class LagMonitor:
             self._window_id = window_id
             self._lags.append(lag_s)
             self._events_s.append(frame.recv_wall_ns / _NS - lag_s)
+            self._recv_s.append(frame.recv_wall_ns / _NS)
             self._lag_conns.append(frame.conn_id)
             self._lag_symbols.append(frame.symbol)
         except Exception:  # noqa: BLE001 - monitoring must never break the receive loop
@@ -125,9 +133,15 @@ class LagMonitor:
     def _lag_s(frame: L0Frame) -> float | None:
         return delivery_lag_s(frame)
 
+    def _is_close_resend(self, event_s: float, recv_s: float) -> bool:
+        if self._session_close_s is None:
+            return False
+        return event_s >= self._session_close_s and recv_s >= self._session_close_s + LAG_POST_CLOSE_GRACE_S
+
     def _close_window(self, stream: str) -> None:
         all_lags, self._lags = self._lags, []
         events, self._events_s = self._events_s, []
+        recvs, self._recv_s = self._recv_s, []
         conns, self._lag_conns = self._lag_conns, []
         symbols, self._lag_symbols = self._lag_symbols, []
         dominant = max(set(conns), key=lambda conn: (conns.count(conn), conn))
@@ -138,13 +152,14 @@ class LagMonitor:
         # A frame stamped far behind its connection's newest stamp in the window carries a frozen time, not its
         # delivery time (DB re-sends the closing book stamped 1530xx after 15:30; 11-23 15:40 read as 577 s lag).
         # A real backlog delays one connection's frames together, so their stamps stay close to each other.
+        # Frames stamped at or after the session close and received past the grace are the closed book re-sent.
         newest: dict[str, float] = {}
         for conn, event in zip(conns, events, strict=True):
             newest[conn] = max(event, newest.get(conn, event))
         lags = [
             lag
-            for lag, conn, event in zip(all_lags, conns, events, strict=True)
-            if conn in judged and event >= newest[conn] - self._threshold_s
+            for lag, conn, event, recv in zip(all_lags, conns, events, recvs, strict=True)
+            if conn in judged and event >= newest[conn] - self._threshold_s and not self._is_close_resend(event, recv)
         ]
         if len(lags) < self._min_samples:
             return
