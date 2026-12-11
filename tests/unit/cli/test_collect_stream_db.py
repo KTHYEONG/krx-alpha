@@ -232,6 +232,11 @@ class _FakeLedger:
 
 class _Lease:
     owner = "db-shard-0"
+    role = LeaseRole.PRIMARY
+
+
+class _SpareLease(_Lease):
+    role = LeaseRole.SPARE
 
 
 def test_lease_guard_returns_true_when_stream_ends_first() -> None:
@@ -262,6 +267,42 @@ def test_lease_guard_cancels_stream_when_lease_is_lost(outcome) -> None:
 
     assert asyncio.run(scenario()) is False
     assert cancelled == [True]
+
+
+def test_lease_guard_logs_preempted_spare_as_warning(caplog) -> None:
+    async def scenario() -> bool:
+        async def stream() -> None:
+            await asyncio.sleep(60)
+
+        return await collect_stream._run_lease_guarded(
+            stream(), _FakeLedger([False]), _SpareLease(), every_s=0.01  # type: ignore[arg-type]
+        )
+
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(scenario()) is False
+    lost = [r for r in caplog.records if "stage=ws_lease status=LOST" in r.getMessage()]
+    assert len(lost) == 1
+    assert lost[0].levelno == logging.WARNING
+    assert "status=LOST role=spare" in lost[0].getMessage()
+    assert "reason=preempted_spare" in lost[0].getMessage()
+    assert not [r for r in caplog.records if r.levelno >= logging.CRITICAL]
+
+
+def test_lease_guard_logs_lost_primary_as_critical(caplog) -> None:
+    async def scenario() -> bool:
+        async def stream() -> None:
+            await asyncio.sleep(60)
+
+        return await collect_stream._run_lease_guarded(
+            stream(), _FakeLedger([LeaseUnavailable("ledger unreadable")]), _Lease(), every_s=0.01  # type: ignore[arg-type]
+        )
+
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(scenario()) is False
+    lost = [r for r in caplog.records if "stage=ws_lease status=LOST" in r.getMessage()]
+    assert len(lost) == 1
+    assert lost[0].levelno == logging.CRITICAL
+    assert "status=LOST role=primary" in lost[0].getMessage()
 
 
 class _WarmSession:

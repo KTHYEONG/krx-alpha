@@ -1084,6 +1084,21 @@ def _clear_audit_env(monkeypatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+def test_audit_settings_open_burst_defaults_and_positive_bounds(monkeypatch) -> None:
+    from pydantic import ValidationError
+
+    from src.core.config import AuditSettings
+
+    _clear_audit_env(monkeypatch)
+    settings = AuditSettings()
+    assert settings.latency_open_burst_minutes == 5
+    assert settings.latency_open_burst_max_s == 90.0
+    with pytest.raises(ValidationError):
+        AuditSettings(latency_open_burst_minutes=0)
+    with pytest.raises(ValidationError):
+        AuditSettings(latency_open_burst_max_s=-1.0)
+
+
 def test_audit_settings_default_shadow_and_budgets(monkeypatch) -> None:
     from src.core.config import AuditMode, AuditSettings
 

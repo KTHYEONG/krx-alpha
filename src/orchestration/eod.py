@@ -502,8 +502,27 @@ def log_session_audit(
     grouped: dict[str, list[LatencyBreach]] = {}
     for breach in breaches:
         grouped.setdefault(breach.stream, []).append(breach)
+    burst_end = (
+        dt.datetime.combine(date, anchors.regular_open) + dt.timedelta(minutes=settings.latency_open_burst_minutes)
+    ).time()
     for stream, items in grouped.items():
         worst = max(items, key=lambda b: (b.max_s, b.minute_kst))
+        in_burst = all(
+            anchors.regular_open <= dt.time(int(b.minute_kst[0:2]), int(b.minute_kst[3:5])) < burst_end for b in items
+        )
+        if in_burst and worst.max_s <= settings.latency_open_burst_max_s:
+            logger.warning(
+                "[DATA] stage=ingest_latency status=OPEN_BURST reason=vendor_open_lag date=%s stream=%s minute=%s max_s=%.1f p50_s=%.1f threshold_s=%.1f breach_minutes=%d burst_window_min=%d",
+                date.isoformat(),
+                stream,
+                worst.minute_kst,
+                worst.max_s,
+                worst.p50_s,
+                settings.latency_alert_threshold_s,
+                len(items),
+                settings.latency_open_burst_minutes,
+            )
+            continue
         logger.critical(
             "[DATA] stage=ingest_latency status=FAIL reason=latency_exceeded date=%s stream=%s minute=%s max_s=%.1f p50_s=%.1f threshold_s=%.1f breach_minutes=%d",
             date.isoformat(),

@@ -178,7 +178,20 @@ async def _run_lease_guarded(stream: Awaitable[None], ledger: WsLeaseLedger, lea
         except LeaseUnavailable:
             renewed = False
         if not renewed:
-            logger.critical("[SYS] stage=ws_lease status=LOST owner=%s", lease.owner, extra=EVENT)
+            if lease.role is LeaseRole.SPARE:
+                logger.warning(
+                    "[SYS] stage=ws_lease status=LOST role=%s owner=%s reason=preempted_spare",
+                    lease.role.value,
+                    lease.owner,
+                    extra=EVENT,
+                )
+            else:
+                logger.critical(
+                    "[SYS] stage=ws_lease status=LOST role=%s owner=%s",
+                    lease.role.value,
+                    lease.owner,
+                    extra=EVENT,
+                )
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task

@@ -2920,10 +2920,13 @@ def test_log_session_audit_emits_summary_latency_and_breach(caplog) -> None:
     infos = [r for r in caplog.records if "stage=ingest_latency status=OK" in r.getMessage()]
     assert len(infos) == 2
     breach = [r for r in caplog.records if "stage=ingest_latency status=FAIL" in r.getMessage()]
-    assert len(breach) == 1
-    assert breach[0].levelno == logging.CRITICAL
-    assert "reason=latency_exceeded" in breach[0].getMessage()
-    assert "stream=H0STCNT0 minute=09:01 max_s=32.0" in breach[0].getMessage()
+    assert breach == []
+    burst = [r for r in caplog.records if "stage=ingest_latency status=OPEN_BURST" in r.getMessage()]
+    assert len(burst) == 1
+    assert burst[0].levelno == logging.WARNING
+    assert "reason=vendor_open_lag" in burst[0].getMessage()
+    assert "stream=H0STCNT0 minute=09:01 max_s=32.0" in burst[0].getMessage()
+    assert "burst_window_min=5" in burst[0].getMessage()
 
 
 def test_log_session_audit_counts_breach_minutes_once_per_stream(caplog) -> None:
@@ -2938,7 +2941,7 @@ def test_log_session_audit_counts_breach_minutes_once_per_stream(caplog) -> None
     audit = _ledger_audit(
         day,
         symbols=(_ledger_symbol(missing=0),),
-        latency=(_ledger_latency("H0STCNT0", (("09:01", 32.0, 20.0), ("09:03", 15.0, 9.0))),),
+        latency=(_ledger_latency("H0STCNT0", (("09:11", 32.0, 20.0), ("09:13", 15.0, 9.0))),),
     )
 
     # When
@@ -2948,7 +2951,7 @@ def test_log_session_audit_counts_breach_minutes_once_per_stream(caplog) -> None
     # Then: CRITICAL은 최악 분 하나, breach_minutes=2
     breach = [r for r in caplog.records if "stage=ingest_latency status=FAIL" in r.getMessage()]
     assert len(breach) == 1
-    assert "minute=09:01" in breach[0].getMessage()
+    assert "minute=09:11" in breach[0].getMessage()
     assert "breach_minutes=2" in breach[0].getMessage()
 
 
@@ -3125,6 +3128,108 @@ def test_nonobject_manifest_is_contained_with_audit_only(tmp_path, caplog) -> No
         **args, audit=_ledger_audit(day, symbols=(_ledger_symbol(),)), audit_settings=_enforce_settings(),
     ) is False
     assert "reasons=manifest_unreadable" in caplog.text
+
+
+def _breach_records(caplog, status: str) -> list:
+    return [r for r in caplog.records if f"stage=ingest_latency status={status}" in r.getMessage()]
+
+
+def _run_latency_audit(caplog, latency_rows, **settings_overrides):
+    import datetime as dt
+    import logging
+
+    from src.core.session_anchors import standard_session_anchors
+    from src.orchestration.eod import log_session_audit
+
+    day = dt.date(2026, 10, 15)
+    audit = _ledger_audit(day, symbols=(_ledger_symbol(missing=0),), latency=tuple(latency_rows))
+    with caplog.at_level(logging.INFO):
+        log_session_audit(
+            audit, settings=_enforce_settings(**settings_overrides),
+            anchors=standard_session_anchors(day), date=day,
+        )
+
+
+def test_open_burst_breach_at_window_end_minute_is_critical(caplog) -> None:
+    import logging
+
+    # Given: 09:05 is the first minute outside a 5-minute burst window
+    _run_latency_audit(caplog, [_ledger_latency("H0STCNT0", (("09:05", 30.0, 10.0),))])
+
+    # Then
+    assert _breach_records(caplog, "OPEN_BURST") == []
+    (breach,) = _breach_records(caplog, "FAIL")
+    assert breach.levelno == logging.CRITICAL
+    assert "minute=09:05" in breach.getMessage()
+
+
+def test_open_burst_breach_inside_window_minute_is_warning(caplog) -> None:
+    # Given: 09:04 is the last minute inside a 5-minute burst window
+    _run_latency_audit(caplog, [_ledger_latency("H0STCNT0", (("09:04", 30.0, 10.0),))])
+
+    # Then
+    assert _breach_records(caplog, "FAIL") == []
+    (burst,) = _breach_records(caplog, "OPEN_BURST")
+    assert "minute=09:04" in burst.getMessage()
+
+
+def test_open_burst_mixed_window_breaches_stay_critical(caplog) -> None:
+    # Given: one breach inside the window and one at 09:10 outside it
+    _run_latency_audit(
+        caplog,
+        [_ledger_latency("H0STCNT0", (("09:01", 30.0, 10.0), ("09:10", 12.0, 6.0)))],
+    )
+
+    # Then
+    assert _breach_records(caplog, "OPEN_BURST") == []
+    (breach,) = _breach_records(caplog, "FAIL")
+    assert "breach_minutes=2" in breach.getMessage()
+    assert "minute=09:01" in breach.getMessage()
+
+
+def test_open_burst_over_max_seconds_stays_critical(caplog) -> None:
+    # Given: an opening minute whose worst latency exceeds latency_open_burst_max_s
+    _run_latency_audit(caplog, [_ledger_latency("H0STCNT0", (("09:01", 95.0, 40.0),))])
+
+    # Then
+    assert _breach_records(caplog, "OPEN_BURST") == []
+    (breach,) = _breach_records(caplog, "FAIL")
+    assert "max_s=95.0" in breach.getMessage()
+
+
+def test_open_burst_shifted_open_uses_vendor_anchors(caplog) -> None:
+    import datetime as dt
+    import logging
+
+    from src.core.session_anchors import AnchorSource, SessionAnchors
+    from src.orchestration.eod import log_session_audit
+
+    # Given: CSAT-style day with regular_open 10:00; 09:59 is before the window and never logged
+    day = dt.date(2026, 11, 19)
+    anchors = SessionAnchors(
+        date=day,
+        regular_open=dt.time(10, 0),
+        closing_auction_start=dt.time(16, 20),
+        regular_close=dt.time(16, 30),
+        after_market_end=dt.time(20, 0),
+        source=AnchorSource.VENDOR,
+    )
+    audit = _ledger_audit(
+        day,
+        symbols=(_ledger_symbol(missing=0),),
+        latency=(_ledger_latency("H0STCNT0", (("09:59", 40.0, 20.0), ("10:01", 32.0, 20.0))),),
+    )
+
+    # When
+    with caplog.at_level(logging.INFO):
+        log_session_audit(audit, settings=_enforce_settings(), anchors=anchors, date=day)
+
+    # Then
+    assert _breach_records(caplog, "FAIL") == []
+    (burst,) = _breach_records(caplog, "OPEN_BURST")
+    assert burst.levelno == logging.WARNING
+    assert "minute=10:01" in burst.getMessage()
+    assert "breach_minutes=1" in burst.getMessage()
 
 
 def test_log_session_audit_reports_event_holes_and_truncated_intervals(caplog) -> None:

@@ -1163,6 +1163,9 @@ class AuditSettings(BaseSettings):
 
     mode: AuditMode = AuditMode.ENFORCE
     latency_alert_threshold_s: float = Field(default=10.0, gt=0)
+    # LS opening-burst lag observed 11-18..12-11: worst minutes 09:00-09:01, max 14.7..50.5 s.
+    latency_open_burst_minutes: int = Field(default=5, gt=0)
+    latency_open_burst_max_s: float = Field(default=90.0, gt=0)
     latency_streams: tuple[str, ...] = ("H0STCNT0", "H0STASP0")
     loss_warn_ratio: float = Field(default=1e-4, gt=0, lt=1)
     loss_fail_ratio: float = Field(default=5e-3, gt=0, lt=1)
