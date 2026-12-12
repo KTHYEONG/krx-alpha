@@ -325,6 +325,8 @@ def test_multibatch_output_matches_legacy_oracle(tmp_path, monkeypatch) -> None:
 def test_l1_v2_writer_options_applied(tmp_path) -> None:
     import pyarrow.parquet as pq
 
+    from src.storage.parquet_options import has_l1_v2_encoding
+
     from src.storage.normalization import normalize_l0_partition
 
     part = _write_records(tmp_path / "l0" / "kis" / "H0STCNT0" / "dt=2026-09-01", [_rec("a", 1, "aa", 1), _rec("b", 2, "aa", 2)])
@@ -334,6 +336,7 @@ def test_l1_v2_writer_options_applied(tmp_path) -> None:
     parquet = pq.ParquetFile(out)
     meta = parquet.metadata
     assert meta.metadata[b"krx_l1_encoding"] == b"v2"
+    assert has_l1_v2_encoding(meta.metadata)
     int_columns = {field.name for field in parquet.schema_arrow if str(field.type).startswith("int")}
     assert int_columns
     for index in range(meta.num_columns):

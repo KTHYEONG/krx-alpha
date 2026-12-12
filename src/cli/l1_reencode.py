@@ -6,27 +6,43 @@ import argparse
 import datetime as dt
 import logging
 import time
+from typing import Final
 from zoneinfo import ZoneInfo
 
 from src.core.config import CollectorSettings
 from src.marketdata.toss_calendar import load_trading_day_cache, trading_day_from_cache
-from src.storage.l1_reencode import run_backlog
+from src.storage.l1_reencode import run_backlog, scan_backlog
 from src.storage.remote import GDriveArchiver
 
 logger = logging.getLogger(__name__)
 
 _KST = ZoneInfo("Asia/Seoul")
+# --scan-only exit code telling the host wrapper to take the heavy-I/O lock and rewrite.
+EXIT_REWRITE_PENDING: Final[int] = 10
+_EXIT_USAGE: Final[int] = 2
 
 
 def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """'l1-reencode' 서브커맨드를 등록한다."""
     parser = subparsers.add_parser("l1-reencode")
-    parser.add_argument("--budget-minutes", type=int, required=True)
+    parser.add_argument("--budget-minutes", type=int, default=None)
+    parser.add_argument(
+        "--scan-only",
+        action="store_true",
+        help=f"classify by footers only; exit {EXIT_REWRITE_PENDING} when a rewrite is pending, 0 otherwise",
+    )
     parser.set_defaults(handler=run)
 
 
 def run(args: argparse.Namespace) -> int:
-    """Re-encode the L1 backlog on non-business days only; returns 0 on skip, 1 when the archiver is unavailable."""
+    """Re-encode the L1 backlog on non-business days only; returns 0 on skip, 1 when the archiver is unavailable.
+
+    ``--scan-only`` reads footers without rewriting and returns ``EXIT_REWRITE_PENDING`` when work remains.
+    """
+    scan_only = bool(getattr(args, "scan_only", False))
+    if not scan_only and args.budget_minutes is None:
+        logger.error("[DATA] stage=l1_reencode status=FAIL reason=budget_minutes_required")
+        return _EXIT_USAGE
     paths = CollectorSettings().paths
     today = dt.datetime.now(_KST).date()
     cached = load_trading_day_cache(paths.calendar_cache)
@@ -41,13 +57,17 @@ def run(args: argparse.Namespace) -> int:
     if archiver is None:
         logger.error("[DATA] stage=l1_reencode status=FAIL reason=rclone_unavailable")
         return 1
+    ledger_path = paths.root / "work" / "l1_reencode_done.jsonl"
+    if scan_only:
+        scan = scan_backlog(archiver, l1_root=paths.archive_root, ledger_path=ledger_path)
+        return EXIT_REWRITE_PENDING if scan.pending else 0
     deadline = time.monotonic() + int(args.budget_minutes) * 60
     results = run_backlog(
         archiver,
         l1_root=paths.archive_root,
         work_dir=paths.root / "l1_reencode_tmp",
         deadline_monotonic=deadline,
-        ledger_path=paths.root / "work" / "l1_reencode_done.jsonl",
+        ledger_path=ledger_path,
     )
     counts: dict[str, int] = {}
     for result in results:

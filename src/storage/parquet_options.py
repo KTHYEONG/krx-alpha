@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Final
 
 import pyarrow as pa
@@ -33,3 +34,14 @@ def l1_parquet_writer_kwargs(schema: pa.Schema) -> dict[str, object]:
 
 def l1_encoding_metadata() -> dict[str, str]:
     return {L1_ENCODING_METADATA_KEY: L1_ENCODING_VERSION}
+
+
+def has_l1_v2_encoding(footer_metadata: Mapping[bytes, bytes] | None) -> bool:
+    """True when parquet footer key-value metadata (``FileMetaData.metadata``) carries the v2 marker.
+
+    Writers add the marker with ``ParquetWriter.add_key_value_metadata``, which lands in the footer
+    only; ``ParquetFile.schema_arrow.metadata`` does not expose it, so callers must pass the footer.
+    """
+    if footer_metadata is None:
+        return False
+    return footer_metadata.get(L1_ENCODING_METADATA_KEY.encode()) == L1_ENCODING_VERSION.encode()

@@ -192,7 +192,7 @@ jobs:
           scp $SSH_OPTS deploy/host/vps-image-gc.service deploy/host/vps-image-gc.timer "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
           scp $SSH_OPTS deploy/host/vps_disk_watch.py "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/vps_disk_watch.py"
           scp $SSH_OPTS deploy/host/vps-disk-watch.service deploy/host/vps-disk-watch.timer "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
-          scp $SSH_OPTS deploy/host/krx-l1-reencode.service deploy/host/krx-l1-reencode.timer "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
+          scp $SSH_OPTS deploy/host/krx-l1-reencode.service deploy/host/krx-l1-reencode.timer deploy/host/krx-l1-reencode.sh "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
           # 공용 호스트 계약 (C2 heavy-I/O 락 래퍼, C3 배포 창 게이트와 krx 창 파일)
           scp $SSH_OPTS deploy/host/vps-heavy-io.sh deploy/host/vps_window_gate.py deploy/host/vps-windows/krx-alpha.json "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
 
@@ -340,6 +340,7 @@ jobs:
           install -m 755 "\$STAGING_DIR/vps_disk_watch.py" ~/krx-alpha/deploy/host/vps_disk_watch.py.new && mv -f ~/krx-alpha/deploy/host/vps_disk_watch.py.new ~/krx-alpha/deploy/host/vps_disk_watch.py
           install -m 644 "\$STAGING_DIR/vps-disk-watch.service" ~/.config/systemd/user/vps-disk-watch.service.new && mv -f ~/.config/systemd/user/vps-disk-watch.service.new ~/.config/systemd/user/vps-disk-watch.service
           install -m 644 "\$STAGING_DIR/vps-disk-watch.timer" ~/.config/systemd/user/vps-disk-watch.timer.new && mv -f ~/.config/systemd/user/vps-disk-watch.timer.new ~/.config/systemd/user/vps-disk-watch.timer
+          install -m 755 "\$STAGING_DIR/krx-l1-reencode.sh" ~/krx-alpha/deploy/host/krx-l1-reencode.sh.new && mv -f ~/krx-alpha/deploy/host/krx-l1-reencode.sh.new ~/krx-alpha/deploy/host/krx-l1-reencode.sh
           install -m 644 "\$STAGING_DIR/krx-l1-reencode.service" ~/.config/systemd/user/krx-l1-reencode.service.new && mv -f ~/.config/systemd/user/krx-l1-reencode.service.new ~/.config/systemd/user/krx-l1-reencode.service
           install -m 644 "\$STAGING_DIR/krx-l1-reencode.timer" ~/.config/systemd/user/krx-l1-reencode.timer.new && mv -f ~/.config/systemd/user/krx-l1-reencode.timer.new ~/.config/systemd/user/krx-l1-reencode.timer
           mkdir -p ~/krx-alpha/ops/probes

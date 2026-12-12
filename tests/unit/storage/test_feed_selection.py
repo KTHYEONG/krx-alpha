@@ -15,6 +15,7 @@ import pytest
 from src.core.paths import DataPaths
 from src.storage import feed_selection as fs
 from src.storage.feed_selection import SelectionSpec, build_feed_selection, select_minutes
+from src.storage.parquet_options import has_l1_v2_encoding
 
 KST = ZoneInfo("Asia/Seoul")
 DAY = dt.date(2026, 11, 16)
@@ -163,6 +164,7 @@ def test_selection_builder_is_idempotent_and_never_touches_vendor_partitions(pat
     assert first == second
     assert first.status == "OK"
     assert {p: _digest(p) for p in (ls_path, kis_path)} == before
+    assert has_l1_v2_encoding(pq.read_metadata(out).metadata)
     table = pq.read_table(out).to_pylist()
     by_minute = {row["minute_kst"]: row for row in table if row["kind"] == "tick"}
     assert by_minute["2026-11-16T09:10"]["selected_vendor"] == "kis"

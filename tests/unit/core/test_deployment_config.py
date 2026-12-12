@@ -1094,7 +1094,11 @@ def test_heavy_io_wrapper_staged_and_units_accept_deferred_exit() -> None:
     backup = Path("deploy/host/krx-host-backup.service").read_text(encoding="utf-8")
 
     assert "~/krx-alpha/deploy/host/vps-heavy-io.sh.new" in workflow
-    assert "ExecStart=%h/krx-alpha/deploy/host/vps-heavy-io.sh l1_reencode /usr/bin/docker exec" in reencode
+    assert "ExecStart=%h/krx-alpha/deploy/host/krx-l1-reencode.sh 90" in reencode
+    wrapper = Path("deploy/host/krx-l1-reencode.sh").read_text(encoding="utf-8")
+    assert 'exec "$here/vps-heavy-io.sh" l1_reencode "$docker_bin"' in wrapper
+    assert "deploy/host/krx-l1-reencode.sh \"$REMOTE_USER@$HOST" in workflow
+    assert "~/krx-alpha/deploy/host/krx-l1-reencode.sh.new" in workflow
     assert "SuccessExitStatus=75" in reencode
     assert "SuccessExitStatus=75" in backup
     assert "RestartForceExitStatus=75" in backup

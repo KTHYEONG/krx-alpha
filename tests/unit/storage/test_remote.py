@@ -1637,3 +1637,30 @@ def test_batch_failure_warns_once_per_failed_chunk_and_removes_lists(tmp_path, c
     assert len(lists) == 3
     assert not any(pathlib.Path(path).exists() for path in lists)
     assert caplog.text.count("status=BATCH_FAIL rc=1 detail=quota exceeded") == 3
+
+
+def test_read_tail_returns_exact_bytes_or_none() -> None:
+    from types import SimpleNamespace
+
+    from src.storage.remote import RcloneArchiver
+
+    calls: list[tuple[list[str], dict]] = []
+    replies = iter(
+        [
+            SimpleNamespace(returncode=0, stdout=b"PAR1\x00\x01", stderr=b""),
+            SimpleNamespace(returncode=0, stdout=b"PA", stderr=b""),
+            SimpleNamespace(returncode=3, stdout=b"", stderr=b"not found"),
+        ]
+    )
+
+    def _runner(args, **kwargs):
+        calls.append((args, kwargs))
+        return next(replies)
+
+    arc = RcloneArchiver(remote_name="gdrive", remote_path="root", runner=_runner)
+
+    assert arc.read_tail("l1/a/dt=2026-01-05.parquet", 6) == b"PAR1\x00\x01"
+    assert arc.read_tail("l1/a/dt=2026-01-05.parquet", 6) is None
+    assert arc.read_tail("l1/a/dt=2026-01-05.parquet", 6) is None
+    assert calls[0][0] == ["rclone", "cat", "--tail", "6", "gdrive:root/l1/a/dt=2026-01-05.parquet"]
+    assert calls[0][1]["text"] is False

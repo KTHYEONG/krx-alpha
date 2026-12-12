@@ -126,14 +126,15 @@ class GDriveArchiver:
             transfers=settings.rclone_transfers,
         )
 
-    def _run(self, cmd: list[str], *, timeout_s: float | None = None) -> Any:
-        """Run one rclone call; a timeout surfaces as a non-zero result."""
+    def _run(self, cmd: list[str], *, timeout_s: float | None = None, text: bool = True) -> Any:
+        """Run one rclone call; a timeout surfaces as a non-zero result. ``text=False`` keeps stdout as bytes."""
         cmd = [*cmd, *self._idle_flags]
         timeout = self._timeout_s if timeout_s is None else timeout_s
         try:
-            return self._runner(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+            return self._runner(cmd, capture_output=True, text=text, check=False, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            return subprocess.CompletedProcess(cmd, 124, stdout="", stderr=f"rclone timed out after {exc.timeout}s")
+            empty: str | bytes = "" if text else b""
+            return subprocess.CompletedProcess(cmd, 124, stdout=empty, stderr=f"rclone timed out after {exc.timeout}s")
         finally:
             if self._progress is not None:
                 self._progress()
@@ -176,6 +177,15 @@ class GDriveArchiver:
             raise RemoteArchiveError(f"verify failed: {repo_path}")
         objects = _objects_by_path([{**entry, "Path": repo_path} for entry in entries], repo_path)
         return objects[repo_path]
+
+    def read_tail(self, repo_path: str, nbytes: int) -> bytes | None:
+        """Last ``nbytes`` of one remote object via a ranged read; None unless exactly ``nbytes`` arrived."""
+        remote = f"{self._remote_name}:{self._remote_path}/{repo_path}"
+        result = self._run(["rclone", "cat", "--tail", str(nbytes), remote], text=False)
+        data = result.stdout
+        if result.returncode != 0 or not isinstance(data, bytes) or len(data) != nbytes:
+            return None
+        return data
 
     def upload_and_verify(self, local_parquet: pathlib.Path, repo_path: str) -> bool:
         local = pathlib.Path(local_parquet)

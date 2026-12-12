@@ -13,6 +13,7 @@ import pytest
 from src.core.config import SecondaryPatchSettings
 from src.core.paths import DataPaths
 from src.realtime.manifest import SessionManifest
+from src.storage.parquet_options import has_l1_v2_encoding
 from src.storage.secondary_patch import (
     is_secondary_partition,
     patch_windows,
@@ -134,6 +135,7 @@ def test_patch_keeps_only_window_rows(tmp_path) -> None:
     assert written == 1
     assert patch.column("raw").to_pylist() == ["a1"]
     assert patch.schema.equals(pq.read_schema(full).remove_metadata(), check_metadata=False)
+    assert has_l1_v2_encoding(pq.read_metadata(out).metadata)
 
 
 def test_global_windows_apply_to_every_symbol(tmp_path) -> None:

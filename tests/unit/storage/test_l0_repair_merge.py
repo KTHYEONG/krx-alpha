@@ -14,6 +14,7 @@ import zstandard as zstd
 
 from src.core.config import RepairSettings
 from src.core.paths import DataPaths
+from src.storage.parquet_options import has_l1_v2_encoding
 
 DAY = dt.date(2026, 10, 23)
 KST = dt.timezone(dt.timedelta(hours=9))
@@ -632,6 +633,7 @@ def test_clean_day_has_no_filled_rows(tmp_path) -> None:
     assert summary.status == "OK"
     assert summary.filled_rows == 0
     assert summary.residual == 0
+    assert has_l1_v2_encoding(pq.read_metadata(paths.repaired_ticks_path(DAY, "ls")).metadata)
 
 
 def test_deterministic_output(tmp_path) -> None:
@@ -1512,6 +1514,7 @@ def test_tape_trades_absent_from_table_take_free_slots(tmp_path) -> None:
     frame = pl.read_parquet(paths.repaired_ticks_path(DAY, "ls")).filter(pl.col("source") == "tape_topup")
     assert sorted(frame["cum"].to_list()) == [11, 12, 13]
     assert set(frame["chetime"].to_list()) == {"090001"}
+    assert has_l1_v2_encoding(pq.read_metadata(paths.repaired_ticks_path(DAY, "ls")).metadata)
     assert repaired_ticks_valid(paths, DAY, "ls")
 
 

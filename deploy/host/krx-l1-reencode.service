@@ -4,11 +4,12 @@ OnFailure=kca-alert@%n.service
 
 [Service]
 Type=oneshot
-# C2: heavy-I/O lock around the rewrite; C1: 75 = lock busy, no alert.
-ExecStart=%h/krx-alpha/deploy/host/vps-heavy-io.sh l1_reencode /usr/bin/docker exec krx-collector nice -n 10 ionice -c3 /app/.venv/bin/python -m src.cli.main l1-reencode --budget-minutes 420
+# Footer scan runs unlocked; C2 heavy-I/O lock only when a rewrite is pending; C1: 75 = lock busy, no alert.
+# Budget 90 min: a rewrite measured ~31-33 s/file (417 files 3.6 h; 85 files 47 min), so ~165 files per run.
+ExecStart=%h/krx-alpha/deploy/host/krx-l1-reencode.sh 90
 Nice=19
 IOSchedulingClass=idle
-TimeoutStartSec=8h
+TimeoutStartSec=4h
 SuccessExitStatus=75
 
 [Install]

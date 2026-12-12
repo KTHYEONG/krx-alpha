@@ -96,3 +96,47 @@ def test_unknown_calendar_skips(tmp_path, monkeypatch, caplog) -> None:
         assert cli_mod.run(argparse.Namespace(budget_minutes=2)) == 0
 
     assert "reason=calendar_unknown" in caplog.text
+
+
+def _scan_with(tmp_path, monkeypatch, pending):
+    from src.storage.l1_reencode import BacklogScan
+
+    _, settings = _paths_with_cache(tmp_path, is_business_day=False)
+    monkeypatch.setattr(cli_mod, "CollectorSettings", settings)
+    monkeypatch.setattr(cli_mod.GDriveArchiver, "try_from_env", staticmethod(lambda: object()))
+    monkeypatch.setattr(cli_mod, "scan_backlog", lambda arc, *, l1_root, ledger_path: BacklogScan((), pending))
+
+    def _forbidden(*_args, **_kwargs):
+        raise AssertionError("scan-only must never rewrite")
+
+    monkeypatch.setattr(cli_mod, "run_backlog", _forbidden)
+    return cli_mod.run(argparse.Namespace(budget_minutes=None, scan_only=True))
+
+
+def test_scan_only_reports_pending_rewrite(tmp_path, monkeypatch) -> None:
+    from src.storage.remote import RemoteObject
+
+    pending = (("l1/ls/krx/regular/H0STCNT0/dt=2026-01-05.parquet", RemoteObject(size=1, md5="x")),)
+    assert _scan_with(tmp_path, monkeypatch, pending) == cli_mod.EXIT_REWRITE_PENDING
+
+
+def test_scan_only_with_empty_backlog_exits_zero(tmp_path, monkeypatch) -> None:
+    assert _scan_with(tmp_path, monkeypatch, ()) == 0
+
+
+def test_rewrite_without_budget_is_refused(tmp_path, monkeypatch) -> None:
+    _, settings = _paths_with_cache(tmp_path, is_business_day=False)
+    monkeypatch.setattr(cli_mod, "CollectorSettings", settings)
+
+    assert cli_mod.run(argparse.Namespace(budget_minutes=None, scan_only=False)) == 2
+
+
+def test_parser_registers_scan_only_and_optional_budget() -> None:
+    parser = argparse.ArgumentParser()
+    cli_mod.add_parser(parser.add_subparsers())
+
+    scan = parser.parse_args(["l1-reencode", "--scan-only"])
+    rewrite = parser.parse_args(["l1-reencode", "--budget-minutes", "90"])
+
+    assert (scan.scan_only, scan.budget_minutes, scan.handler) == (True, None, cli_mod.run)
+    assert (rewrite.scan_only, rewrite.budget_minutes) == (False, 90)

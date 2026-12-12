@@ -17,8 +17,8 @@ import pyarrow.parquet as pq
 import pytest
 
 import src.storage.l1_reencode as l1_mod
-from src.storage.l1_reencode import reencode_l1_file, run_backlog
-from src.storage.parquet_options import L1_ENCODING_METADATA_KEY, l1_encoding_metadata
+from src.storage.l1_reencode import reencode_l1_file, run_backlog, scan_backlog
+from src.storage.parquet_options import L1_ENCODING_METADATA_KEY, has_l1_v2_encoding, l1_encoding_metadata
 from src.storage.remote import GDriveArchiver, RemoteObject
 
 _PREFIX = "l1/"
@@ -31,6 +31,12 @@ class FakeRemote(GDriveArchiver):
         self.files = files
         self.uploads: list[str] = []
         self.downloads: list[str] = []
+        self.tail_reads: list[tuple[str, int]] = []
+
+    def read_tail(self, repo_path, nbytes):
+        self.tail_reads.append((repo_path, nbytes))
+        data = self.files[repo_path]
+        return data[-nbytes:] if nbytes <= len(data) else None
 
     def _run(self, cmd, *, timeout_s=None):
         if cmd[:2] == ["rclone", "copyto"] and cmd[2].startswith("gdrive:root/"):
@@ -75,6 +81,24 @@ def _v1_bytes(tmp_path: pathlib.Path, name: str = "v1.parquet") -> bytes:
     return _write_v1(tmp_path / name)
 
 
+_FOOTER_ONLY_KV = {"krx_alpha.dq": '{"status":"OK"}', "krx_alpha.market_phase": '{"regular":600}'}
+
+
+def _write_like_writers(path: pathlib.Path, *, marker: bool) -> bytes:
+    """Write the way the L1 writers do: footer-only key-value metadata via add_key_value_metadata."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = _table().replace_schema_metadata(None)
+    with pq.ParquetWriter(path, table.schema) as writer:
+        writer.write_table(table, row_group_size=200)
+        writer.add_key_value_metadata({**_FOOTER_ONLY_KV, **(l1_encoding_metadata() if marker else {})})
+    return path.read_bytes()
+
+
+def _footer(data_or_path) -> dict[bytes, bytes]:
+    source = io.BytesIO(data_or_path) if isinstance(data_or_path, bytes) else data_or_path
+    return dict(pq.read_metadata(source).metadata)
+
+
 def test_reencode_preserves_table_and_metadata(tmp_path) -> None:
     src = tmp_path / "dt=2026-01-05.parquet"
     _write_v1(src)
@@ -88,7 +112,7 @@ def test_reencode_preserves_table_and_metadata(tmp_path) -> None:
     after = pq.ParquetFile(dst)
     assert after.read().equals(before.read())
     assert after.num_row_groups == before.num_row_groups
-    meta = after.schema_arrow.metadata
+    meta = _footer(dst)
     assert meta[b"dq"] == b"ok"
     assert meta[L1_ENCODING_METADATA_KEY.encode()] == b"v2"
 
@@ -152,7 +176,7 @@ def test_remote_only_object_downloaded_reencoded_and_uploaded(tmp_path) -> None:
     assert [r.status for r in results] == ["reencoded"]
     assert archiver.uploads == [path]
     assert (
-        pq.ParquetFile(io.BytesIO(archiver.files[path])).schema_arrow.metadata[L1_ENCODING_METADATA_KEY.encode()]
+        _footer(archiver.files[path])[L1_ENCODING_METADATA_KEY.encode()]
         == b"v2"
     )
     assert not (l1_root / path[len(_PREFIX) :]).exists()
@@ -180,6 +204,7 @@ def test_already_v2_remote_is_not_uploaded(tmp_path) -> None:
 
     assert [r.status for r in results] == ["already_v2"]
     assert archiver.uploads == []
+    assert archiver.downloads == []
 
     # Then: the v2 object is ledgered, so the next run neither downloads nor uploads it
     archiver.downloads.clear()
@@ -214,7 +239,7 @@ def test_deadline_stops_between_files(tmp_path, monkeypatch) -> None:
     assert archiver.uploads == [first]
     assert archiver.files[second] == v1
     assert (
-        pq.ParquetFile(io.BytesIO(archiver.files[first])).schema_arrow.metadata[L1_ENCODING_METADATA_KEY.encode()]
+        _footer(archiver.files[first])[L1_ENCODING_METADATA_KEY.encode()]
         == b"v2"
     )
 
@@ -276,7 +301,7 @@ def test_local_copy_reencoded_in_place_and_uploaded(tmp_path) -> None:
 
     assert [r.status for r in results] == ["reencoded"]
     assert archiver.uploads == [path]
-    assert pq.ParquetFile(local).schema_arrow.metadata[L1_ENCODING_METADATA_KEY.encode()] == b"v2"
+    assert _footer(local)[L1_ENCODING_METADATA_KEY.encode()] == b"v2"
     assert not local.with_name(local.name + ".v2.tmp").exists()
 
 
@@ -419,3 +444,123 @@ def test_local_size_mismatch_is_left_untouched(tmp_path, caplog) -> None:
     assert local.read_bytes() == b"stale"
     assert archiver.files[path] == v1
     assert any(rec.levelno == logging.WARNING and "local_mismatch" in rec.getMessage() for rec in caplog.records)
+
+
+def test_writer_marker_in_footer_counts_as_v2(tmp_path) -> None:
+    # Regression: writers put the marker in the footer only; schema_arrow.metadata never shows it.
+    src = tmp_path / "dt=2026-01-05.parquet"
+    _write_like_writers(src, marker=True)
+    assert pq.ParquetFile(src).schema_arrow.metadata is None
+
+    result = reencode_l1_file(src, tmp_path / "out.parquet")
+
+    assert result.status == "already_v2"
+    assert not (tmp_path / "out.parquet").exists()
+
+
+def test_reencode_keeps_footer_only_metadata(tmp_path) -> None:
+    # Regression: footer-only keys (dq verdict, market phases, L0 counters) survive the rewrite.
+    src = tmp_path / "dt=2026-01-05.parquet"
+    _write_like_writers(src, marker=False)
+    dst = tmp_path / "out.parquet"
+
+    result = reencode_l1_file(src, dst)
+
+    assert result.status == "reencoded"
+    meta = _footer(dst)
+    for key, value in _FOOTER_ONLY_KV.items():
+        assert meta[key.encode()] == value.encode()
+    assert has_l1_v2_encoding(meta)
+    assert pq.read_table(dst).equals(pq.read_table(src))
+
+
+def test_reencode_losing_footer_metadata_fails_verification(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(l1_mod.pq.ParquetWriter, "add_key_value_metadata", lambda self, metadata: None)
+    src = tmp_path / "dt=2026-01-05.parquet"
+    _write_like_writers(src, marker=False)
+    dst = tmp_path / "out.parquet"
+
+    result = reencode_l1_file(src, dst)
+
+    assert result.status == "verify_failed"
+    assert not dst.exists()
+
+
+def test_remote_footer_v2_is_ledgered_without_download(tmp_path) -> None:
+    path = "l1/ls/krx/regular/H0STCNT0/dt=2026-01-05.parquet"
+    data = _write_like_writers(tmp_path / "remote" / "v2.parquet", marker=True)
+    archiver = FakeRemote({path: data})
+    ledger = tmp_path / "done.jsonl"
+
+    results = run_backlog(
+        archiver, l1_root=tmp_path / "local", work_dir=tmp_path / "work", deadline_monotonic=1e18, ledger_path=ledger
+    )
+
+    assert [r.status for r in results] == ["already_v2"]
+    assert archiver.downloads == []
+    assert archiver.uploads == []
+    assert archiver.files[path] == data
+    entry = json.loads(ledger.read_text(encoding="utf-8").splitlines()[-1])
+    assert entry == {"repo_path": path, "size": len(data), "md5": hashlib.md5(data, usedforsecurity=False).hexdigest()}
+
+    archiver.tail_reads.clear()
+    again = scan_backlog(archiver, l1_root=tmp_path / "local", ledger_path=ledger)
+    assert [r.status for r in again.done] == ["already_v2"]
+    assert again.pending == ()
+    assert archiver.tail_reads == []
+
+
+def test_local_footer_v2_skips_remote_reads(tmp_path) -> None:
+    path = "l1/ls/krx/regular/H0STCNT0/dt=2026-01-05.parquet"
+    l1_root = tmp_path / "local"
+    local = l1_root / path[len(_PREFIX) :]
+    data = _write_like_writers(local, marker=True)
+    archiver = FakeRemote({path: data})
+
+    scan = scan_backlog(archiver, l1_root=l1_root, ledger_path=tmp_path / "done.jsonl")
+
+    assert [r.status for r in scan.done] == ["already_v2"]
+    assert scan.pending == ()
+    assert archiver.tail_reads == []
+    assert local.read_bytes() == data
+
+
+_DAMAGED_TAILS = {
+    "not_parquet": b"not a parquet file at all",
+    "tiny": b"PAR1",
+    "oversized_footer_length": b"x" * 20 + (10**6).to_bytes(4, "little") + b"PAR1",
+    "garbage_footer": b"x" * 20 + (10).to_bytes(4, "little") + b"PAR1",
+}
+
+
+@pytest.mark.parametrize("damage", [*_DAMAGED_TAILS, "truncated_tail", "unmarked"])
+def test_unreadable_or_unmarked_remote_footer_is_pending(tmp_path, damage) -> None:
+    path = "l1/ls/krx/regular/H0STCNT0/dt=2026-01-05.parquet"
+    data = _write_like_writers(tmp_path / "remote" / "x.parquet", marker=damage != "unmarked")
+    data = _DAMAGED_TAILS.get(damage, data)
+    archiver = FakeRemote({path: data})
+    if damage == "truncated_tail":
+        archiver.read_tail = lambda repo_path, nbytes: data[-nbytes:] if nbytes <= 8 else None
+
+    scan = scan_backlog(archiver, l1_root=tmp_path / "local", ledger_path=tmp_path / "done.jsonl")
+
+    assert scan.done == ()
+    assert [p for p, _ in scan.pending] == [path]
+    assert not (tmp_path / "done.jsonl").exists()
+    assert archiver.downloads == []
+
+
+def test_unreadable_local_footer_is_pending(tmp_path) -> None:
+    path = "l1/ls/krx/regular/H0STCNT0/dt=2026-01-05.parquet"
+    data = _write_like_writers(tmp_path / "remote" / "v2.parquet", marker=True)
+    archiver = FakeRemote({path: data})
+    l1_root = tmp_path / "local"
+    local = l1_root / path[len(_PREFIX) :]
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"\0" * len(data))
+
+    scan = scan_backlog(archiver, l1_root=l1_root, ledger_path=tmp_path / "done.jsonl")
+
+    assert scan.done == ()
+    assert [p for p, _ in scan.pending] == [path]
+    assert archiver.tail_reads == []

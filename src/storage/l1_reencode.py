@@ -19,12 +19,7 @@ import pyarrow.parquet as pq
 from src.core.config import CollectorSettings
 from src.core.errors import KrxAlphaError
 from src.storage.layout import L1_REPO_PREFIX
-from src.storage.parquet_options import (
-    L1_ENCODING_METADATA_KEY,
-    L1_ENCODING_VERSION,
-    l1_encoding_metadata,
-    l1_parquet_writer_kwargs,
-)
+from src.storage.parquet_options import has_l1_v2_encoding, l1_encoding_metadata, l1_parquet_writer_kwargs
 from src.storage.remote import RemoteArchiveError, RemoteObject
 
 if TYPE_CHECKING:
@@ -36,8 +31,11 @@ _KST: Final = ZoneInfo("Asia/Seoul")
 _PARTITION_NAME: Final[re.Pattern[str]] = re.compile(r"dt=(\d{4}-\d{2}-\d{2})\.parquet")
 _NON_JOURNAL_TOP_LEVEL: Final[frozenset[str]] = frozenset({"snapshot", "history"})
 _REPAIRED_DERIVED: Final[str] = "ticks_repaired"
-_ENCODING_KEY: Final[bytes] = L1_ENCODING_METADATA_KEY.encode()
-_ENCODING_VALUE: Final[bytes] = L1_ENCODING_VERSION.encode()
+_ARROW_SCHEMA_KEY: Final[bytes] = b"ARROW:schema"
+_PARQUET_MAGIC: Final[bytes] = b"PAR1"
+# Parquet trailer: 4-byte little-endian footer length followed by the magic.
+_TRAILER_BYTES: Final[int] = 8
+_MIN_PARQUET_BYTES: Final[int] = len(_PARQUET_MAGIC) + _TRAILER_BYTES
 
 
 @dataclass(frozen=True)
@@ -49,8 +47,17 @@ class ReencodeResult:
     status: str
 
 
-def _has_v2_encoding(metadata: dict[bytes, bytes] | None) -> bool:
-    return metadata is not None and metadata.get(_ENCODING_KEY) == _ENCODING_VALUE
+@dataclass(frozen=True)
+class BacklogScan:
+    """Backlog classification: objects already v2 (ledger or footer) and objects still needing a rewrite."""
+
+    done: tuple[ReencodeResult, ...]
+    pending: tuple[tuple[str, RemoteObject], ...]
+
+
+def _footer_kv(metadata: pq.FileMetaData) -> dict[bytes, bytes]:
+    """Footer key-value metadata minus the serialized Arrow schema, which pyarrow regenerates on write."""
+    return {key: value for key, value in (metadata.metadata or {}).items() if key != _ARROW_SCHEMA_KEY}
 
 
 def _row_groups_equal(source: pathlib.Path, written: pathlib.Path) -> bool:
@@ -68,9 +75,11 @@ def reencode_l1_file(src: pathlib.Path, dst_tmp: pathlib.Path) -> ReencodeResult
     """Rewrite one L1 parquet with the v2 writer settings, keeping rows, row groups and metadata.
 
     Writes ``dst_tmp`` only; the caller decides whether it replaces anything. A file whose
-    metadata already carries the v2 key is skipped without writing. The rewrite is verified
-    by re-reading ``dst_tmp`` row group by row group; a mismatch deletes ``dst_tmp`` and
-    reports ``verify_failed``.
+    footer key-value metadata already carries the v2 key is skipped without writing. Every
+    footer key (quality verdict, market phases, L0 counters) is carried over and the marker
+    is added the same way the writers add it. The rewrite is verified by re-reading
+    ``dst_tmp`` row group by row group and comparing footer metadata; a mismatch deletes
+    ``dst_tmp`` and reports ``verify_failed``.
     """
     source = pathlib.Path(src)
     target = pathlib.Path(dst_tmp)
@@ -78,14 +87,20 @@ def reencode_l1_file(src: pathlib.Path, dst_tmp: pathlib.Path) -> ReencodeResult
     with pq.ParquetFile(source) as parquet:
         schema = parquet.schema_arrow
         rows = parquet.metadata.num_rows
-        if _has_v2_encoding(schema.metadata):
+        source_kv = _footer_kv(parquet.metadata)
+        if has_l1_v2_encoding(source_kv):
             return ReencodeResult(str(source), rows, bytes_before, bytes_before, "already_v2")
-        metadata = {**(schema.metadata or {}), **{k.encode(): v.encode() for k, v in l1_encoding_metadata().items()}}
-        with pq.ParquetWriter(target, schema.with_metadata(metadata), **l1_parquet_writer_kwargs(schema)) as writer:
+        expected_kv = {**source_kv, **{k.encode(): v.encode() for k, v in l1_encoding_metadata().items()}}
+        # Schema metadata is re-emitted into the footer by the writer; add only the remaining keys.
+        schema_kv = schema.metadata or {}
+        extra_kv = {key: value for key, value in expected_kv.items() if schema_kv.get(key) != value}
+        with pq.ParquetWriter(target, schema, **l1_parquet_writer_kwargs(schema)) as writer:
             for index in range(parquet.num_row_groups):
                 table = parquet.read_row_group(index)
                 writer.write_table(table, row_group_size=max(table.num_rows, 1))
-    if not _row_groups_equal(source, target):
+            if extra_kv:
+                writer.add_key_value_metadata(extra_kv)
+    if _footer_kv(pq.read_metadata(target)) != expected_kv or not _row_groups_equal(source, target):
         target.unlink(missing_ok=True)
         return ReencodeResult(str(source), rows, bytes_before, bytes_before, "verify_failed")
     return ReencodeResult(str(source), rows, bytes_before, target.stat().st_size, "reencoded")
@@ -138,6 +153,41 @@ def _append_ledger(path: pathlib.Path, repo_path: str, size: int, md5: str) -> N
         handle.write(line.encode("utf-8") + b"\n")
         handle.flush()
         os.fsync(handle.fileno())
+
+
+def _remote_footer_kv(archiver: GDriveArchiver, repo_path: str, size: int) -> dict[bytes, bytes] | None:
+    """Footer key-value metadata of a remote parquet read with two ranged reads; None when unreadable."""
+    if size < _MIN_PARQUET_BYTES:
+        return None
+    trailer = archiver.read_tail(repo_path, _TRAILER_BYTES)
+    if trailer is None or trailer[4:] != _PARQUET_MAGIC:
+        return None
+    footer_bytes = int.from_bytes(trailer[:4], "little")
+    if footer_bytes + _MIN_PARQUET_BYTES > size:
+        return None
+    tail = archiver.read_tail(repo_path, footer_bytes + _TRAILER_BYTES)
+    if tail is None:
+        return None
+    try:
+        # Leading magic makes the buffer a parquet file whose footer parses without the data pages.
+        return _footer_kv(pq.read_metadata(pa.BufferReader(_PARQUET_MAGIC + tail)))
+    except (OSError, pa.ArrowException):
+        return None
+
+
+def _footer_is_v2(archiver: GDriveArchiver, repo_path: str, remote: RemoteObject, *, l1_root: pathlib.Path) -> bool:
+    """Whether the remote object already carries the v2 marker, judged from a footer only (no download).
+
+    A local copy of the same size is the bytes EOD verified on upload, so its footer is read locally;
+    otherwise the remote footer is fetched with ranged reads. Unreadable footers count as not v2.
+    """
+    local = l1_root / repo_path[len(L1_REPO_PREFIX) :]
+    if local.is_file() and local.stat().st_size == remote.size:
+        try:
+            return has_l1_v2_encoding(_footer_kv(pq.read_metadata(local)))
+        except (OSError, pa.ArrowException):
+            return False
+    return has_l1_v2_encoding(_remote_footer_kv(archiver, repo_path, remote.size))
 
 
 def _download(archiver: GDriveArchiver, repo_path: str, dest: pathlib.Path) -> bool:
@@ -217,18 +267,12 @@ def _reencode_one(
         staged.unlink(missing_ok=True)
 
 
-def run_backlog(
-    archiver: GDriveArchiver,
-    *,
-    l1_root: pathlib.Path,
-    work_dir: pathlib.Path,
-    deadline_monotonic: float,
-    ledger_path: pathlib.Path,
-) -> list[ReencodeResult]:
-    """Re-encode every eligible remote L1 object older than the local retention window, oldest day first.
+def scan_backlog(archiver: GDriveArchiver, *, l1_root: pathlib.Path, ledger_path: pathlib.Path) -> BacklogScan:
+    """Classify eligible remote L1 objects older than the local retention window, oldest day first.
 
-    Stops between files once ``deadline_monotonic`` passes. An object whose (repo_path, size) is in
-    ``ledger_path`` was verified in an earlier run and is reported as ``already_v2`` without any transfer.
+    Reads footers only (local copy or remote ranged reads), never whole objects, so it needs no
+    heavy-I/O slot. Objects in ``ledger_path`` or whose footer already carries the v2 marker are
+    ``done``; footer-confirmed ones are appended to the ledger so later scans skip them outright.
     """
     retain_days = CollectorSettings().journal_retain_days
     cutoff = dt.datetime.now(_KST).date() - dt.timedelta(days=retain_days)
@@ -237,19 +281,51 @@ def run_backlog(
         (path for path in objects if _is_backlog_candidate(path, cutoff)),
         key=lambda path: (_partition_day(path) or cutoff, path),
     )
-    done = _load_ledger(ledger_path)
-    results: list[ReencodeResult] = []
+    ledger = _load_ledger(ledger_path)
+    done: list[ReencodeResult] = []
+    pending: list[tuple[str, RemoteObject]] = []
     for repo_path in candidates:
-        if time.monotonic() >= deadline_monotonic:
-            logger.info("[DATA] stage=l1_reencode status=DEADLINE remaining=%d", len(candidates) - len(results))
-            break
         remote = objects[repo_path]
         if remote.duplicate:
             logger.warning("[DATA] stage=l1_reencode path=%s status=SKIP reason=duplicate_remote_name", repo_path)
             continue
-        if (repo_path, remote.size) in done:
-            results.append(ReencodeResult(repo_path, 0, remote.size, remote.size, "already_v2"))
+        if (repo_path, remote.size) in ledger:
+            done.append(ReencodeResult(repo_path, 0, remote.size, remote.size, "already_v2"))
             continue
+        if remote.md5 is not None and _footer_is_v2(archiver, repo_path, remote, l1_root=l1_root):
+            _append_ledger(ledger_path, repo_path, remote.size, remote.md5)
+            logger.info("[DATA] stage=l1_reencode path=%s status=already_v2 source=footer", repo_path)
+            done.append(ReencodeResult(repo_path, 0, remote.size, remote.size, "already_v2"))
+            continue
+        pending.append((repo_path, remote))
+    logger.info(
+        "[DATA] stage=l1_reencode status=SCANNED candidates=%d done=%d pending=%d",
+        len(candidates),
+        len(done),
+        len(pending),
+    )
+    return BacklogScan(done=tuple(done), pending=tuple(pending))
+
+
+def run_backlog(
+    archiver: GDriveArchiver,
+    *,
+    l1_root: pathlib.Path,
+    work_dir: pathlib.Path,
+    deadline_monotonic: float,
+    ledger_path: pathlib.Path,
+) -> list[ReencodeResult]:
+    """Re-encode every pending object from :func:`scan_backlog`, oldest day first.
+
+    Stops between files once ``deadline_monotonic`` passes. Objects the scan found already v2 are
+    reported as ``already_v2`` without any transfer.
+    """
+    scan = scan_backlog(archiver, l1_root=l1_root, ledger_path=ledger_path)
+    results = list(scan.done)
+    for index, (repo_path, remote) in enumerate(scan.pending):
+        if time.monotonic() >= deadline_monotonic:
+            logger.info("[DATA] stage=l1_reencode status=DEADLINE remaining=%d", len(scan.pending) - index)
+            break
         results.append(
             _reencode_one(archiver, repo_path, remote, l1_root=l1_root, work_dir=work_dir, ledger_path=ledger_path)
         )
