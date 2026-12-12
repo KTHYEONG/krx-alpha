@@ -1043,16 +1043,21 @@ def test_disk_watch_units_and_wiring() -> None:
     assert "enable --now vps-disk-watch.timer" in workflow
 
 
-def test_l1_reencode_timer_installed() -> None:
+def test_l1_reencode_timer_retired_and_service_manual_only() -> None:
     from pathlib import Path
 
     workflow = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
-    assert "deploy/host/krx-l1-reencode.service deploy/host/krx-l1-reencode.timer" in workflow
+    assert not Path("deploy/host/krx-l1-reencode.timer").exists()
+    assert "deploy/host/krx-l1-reencode.timer" not in workflow
+    assert '"\\$STAGING_DIR/krx-l1-reencode.timer"' not in workflow
+    assert "enable --now krx-l1-reencode.timer" not in workflow
     assert '"\\$STAGING_DIR/krx-l1-reencode.service"' in workflow
-    assert '"\\$STAGING_DIR/krx-l1-reencode.timer"' in workflow
-    assert "systemctl --user enable --now krx-l1-reencode.timer" in workflow
-    timer = Path("deploy/host/krx-l1-reencode.timer").read_text(encoding="utf-8")
-    assert "OnCalendar=Sat *-*-* 10:00:00 Asia/Seoul" in timer
+    retire = "systemctl --user disable --now krx-l1-reencode.timer 2>/dev/null || true"
+    remove = "rm -f ~/.config/systemd/user/krx-l1-reencode.timer"
+    assert workflow.index("vps_stage units") < workflow.index(retire) < workflow.index(remove)
+    assert workflow.index(remove) < workflow.index("systemctl --user daemon-reload")
+    service = Path("deploy/host/krx-l1-reencode.service").read_text(encoding="utf-8")
+    assert "[Install]" not in service
 
 
 def test_deploy_installs_window_gate_and_waits_before_pull() -> None:

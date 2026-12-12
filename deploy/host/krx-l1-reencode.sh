@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Weekend L1 re-encode: classify by parquet footers outside the shared heavy-I/O lock (C2), and
-# take the lock only when a rewrite is pending.
+# Manual one-shot L1 re-encode (krx-l1-reencode.service): classify by parquet footers outside the
+# shared heavy-I/O lock (C2), and take the lock only when a rewrite is pending.
 #   Usage: krx-l1-reencode.sh <budget-minutes>
 #   Scan exit 0 -> nothing to rewrite (exit 0); 10 -> rewrite under the lock; anything else is returned.
 # KRX_L1_REENCODE_DOCKER overrides the docker binary (tests only).

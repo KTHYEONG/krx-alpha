@@ -1,9 +1,10 @@
 [Unit]
-Description=KRX L1 backlog re-encode (weekend lane)
+Description=KRX L1 backlog re-encode (manual one-shot; no timer)
 OnFailure=kca-alert@%n.service
 
 [Service]
 Type=oneshot
+# Static unit: start by hand with `systemctl --user start krx-l1-reencode.service` (non-business days only).
 # Footer scan runs unlocked; C2 heavy-I/O lock only when a rewrite is pending; C1: 75 = lock busy, no alert.
 # Budget 90 min: a rewrite measured ~31-33 s/file (417 files 3.6 h; 85 files 47 min), so ~165 files per run.
 ExecStart=%h/krx-alpha/deploy/host/krx-l1-reencode.sh 90
@@ -11,6 +12,3 @@ Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=4h
 SuccessExitStatus=75
-
-[Install]
-WantedBy=default.target

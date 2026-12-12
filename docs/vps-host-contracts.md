@@ -43,6 +43,14 @@ names and paths byte for byte.
 |---|---|---|
 | `vps-disk-watch` | 75 = heavy-io busy (quick free-space check still ran); 1 = CRIT page | lock around the weekly full walk only |
 | `krx-host-backup` | 75 = heavy-io or Drive lock busy, retried 3x30 min via `RestartForceExitStatus=75` | heavy-io (first) around the data copy, then Drive lock |
-| `krx-l1-reencode` | 75 = heavy-io busy | whole `docker exec` re-encode |
+| `krx-l1-reencode` (manual only, no timer) | 75 = heavy-io busy | whole `docker exec` re-encode |
 | P-EOD probe (`ops/probes/p_eod.sh`, run by quant-ops) | probe rc 75 when only the parquet step was deferred | lock around the container parquet step (wait 600 s) |
 | `vps-image-gc` | unchanged (own image lock) | not wrapped (docker metadata only) |
+
+`krx-l1-reencode` rewrites L1 objects whose footer marker (`krx_l1_encoding`, a fingerprint of the
+writer profile in `src/storage/parquet_options.py`) differs from the current profile. Its weekly timer was
+retired after the v2 migration; deploy disables and removes any leftover `krx-l1-reencode.timer`.
+Manual run on a non-business day: judge first with
+`docker exec krx-collector /app/.venv/bin/python -m src.cli.main l1-reencode --scan-only`
+(logs `pending` and `pending_bytes`; exit 10 = rewrite pending), then
+`systemctl --user start krx-l1-reencode.service` (90-minute budget, resumable via the done-ledger).

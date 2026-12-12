@@ -325,7 +325,7 @@ def test_multibatch_output_matches_legacy_oracle(tmp_path, monkeypatch) -> None:
 def test_l1_v2_writer_options_applied(tmp_path) -> None:
     import pyarrow.parquet as pq
 
-    from src.storage.parquet_options import has_l1_v2_encoding
+    from src.storage.parquet_options import l1_profile_fingerprint, matches_current_l1_profile
 
     from src.storage.normalization import normalize_l0_partition
 
@@ -335,8 +335,8 @@ def test_l1_v2_writer_options_applied(tmp_path) -> None:
 
     parquet = pq.ParquetFile(out)
     meta = parquet.metadata
-    assert meta.metadata[b"krx_l1_encoding"] == b"v2"
-    assert has_l1_v2_encoding(meta.metadata)
+    assert meta.metadata[b"krx_l1_encoding"] == l1_profile_fingerprint().encode()
+    assert matches_current_l1_profile(meta.metadata)
     int_columns = {field.name for field in parquet.schema_arrow if str(field.type).startswith("int")}
     assert int_columns
     for index in range(meta.num_columns):
@@ -370,13 +370,14 @@ def test_l1_v2_existing_metadata_kept(tmp_path) -> None:
 
     from src.storage.market_phase import MARKET_PHASE_METADATA_KEY
     from src.storage.normalization import normalize_l0_partition
+    from src.storage.parquet_options import l1_profile_fingerprint
 
     part = _write_records(tmp_path / "l0" / "kis" / "H0STCNT0" / "dt=2026-09-01", [_rec("a", 1, "aa", 1)])
     out = tmp_path / "meta.parquet"
     normalize_l0_partition(part, out)
     metadata = pq.read_metadata(out).metadata
     assert MARKET_PHASE_METADATA_KEY.encode() in metadata
-    assert metadata[b"krx_l1_encoding"] == b"v2"
+    assert metadata[b"krx_l1_encoding"] == l1_profile_fingerprint().encode()
 
 
 def test_l1_v2_metadata_kept_without_dq_verdict(tmp_path) -> None:
@@ -384,6 +385,7 @@ def test_l1_v2_metadata_kept_without_dq_verdict(tmp_path) -> None:
 
     from src.storage.market_phase import MARKET_PHASE_METADATA_KEY
     from src.storage.normalization import normalize_l0_partition
+    from src.storage.parquet_options import l1_profile_fingerprint
 
     record = {**_rec("a", 1, "aa", 1), "tr_id": "H0UNKNOWN"}
     part = _write_records(tmp_path / "l0" / "kis" / "H0UNKNOWN" / "dt=2026-09-01", [record])
@@ -391,4 +393,4 @@ def test_l1_v2_metadata_kept_without_dq_verdict(tmp_path) -> None:
     assert normalize_l0_partition(part, out) == 1
     metadata = pq.read_metadata(out).metadata
     assert MARKET_PHASE_METADATA_KEY.encode() in metadata
-    assert metadata[b"krx_l1_encoding"] == b"v2"
+    assert metadata[b"krx_l1_encoding"] == l1_profile_fingerprint().encode()

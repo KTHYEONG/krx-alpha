@@ -113,11 +113,17 @@ def _scan_with(tmp_path, monkeypatch, pending):
     return cli_mod.run(argparse.Namespace(budget_minutes=None, scan_only=True))
 
 
-def test_scan_only_reports_pending_rewrite(tmp_path, monkeypatch) -> None:
+def test_scan_only_reports_pending_rewrite(tmp_path, monkeypatch, caplog) -> None:
     from src.storage.remote import RemoteObject
 
-    pending = (("l1/ls/krx/regular/H0STCNT0/dt=2026-01-05.parquet", RemoteObject(size=1, md5="x")),)
-    assert _scan_with(tmp_path, monkeypatch, pending) == cli_mod.EXIT_REWRITE_PENDING
+    pending = (
+        ("l1/ls/krx/regular/H0STCNT0/dt=2026-01-05.parquet", RemoteObject(size=1_000, md5="x")),
+        ("l1/ls/krx/regular/H0STCNT0/dt=2026-01-06.parquet", RemoteObject(size=2_000, md5="y")),
+    )
+    with caplog.at_level("INFO", logger=cli_mod.logger.name):
+        assert _scan_with(tmp_path, monkeypatch, pending) == cli_mod.EXIT_REWRITE_PENDING
+
+    assert "status=SCAN_ONLY pending=2 pending_bytes=3000" in caplog.text
 
 
 def test_scan_only_with_empty_backlog_exits_zero(tmp_path, monkeypatch) -> None:

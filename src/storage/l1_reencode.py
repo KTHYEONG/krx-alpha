@@ -1,4 +1,4 @@
-"""Re-encode v1 L1 parquet objects to the v2 writer settings, one verified object at a time."""
+"""Re-encode L1 parquet objects to the current writer profile, one verified object at a time."""
 
 from __future__ import annotations
 
@@ -19,7 +19,14 @@ import pyarrow.parquet as pq
 from src.core.config import CollectorSettings
 from src.core.errors import KrxAlphaError
 from src.storage.layout import L1_REPO_PREFIX
-from src.storage.parquet_options import has_l1_v2_encoding, l1_encoding_metadata, l1_parquet_writer_kwargs
+from src.storage.parquet_options import (
+    LEGACY_V2_MARKER,
+    accepted_l1_markers,
+    l1_encoding_metadata,
+    l1_parquet_writer_kwargs,
+    l1_profile_fingerprint,
+    matches_current_l1_profile,
+)
 from src.storage.remote import RemoteArchiveError, RemoteObject
 
 if TYPE_CHECKING:
@@ -49,10 +56,14 @@ class ReencodeResult:
 
 @dataclass(frozen=True)
 class BacklogScan:
-    """Backlog classification: objects already v2 (ledger or footer) and objects still needing a rewrite."""
+    """Backlog classification: objects already on the current profile (ledger or footer) and those needing a rewrite."""
 
     done: tuple[ReencodeResult, ...]
     pending: tuple[tuple[str, RemoteObject], ...]
+
+    @property
+    def pending_bytes(self) -> int:
+        return sum(remote.size for _, remote in self.pending)
 
 
 def _footer_kv(metadata: pq.FileMetaData) -> dict[bytes, bytes]:
@@ -72,12 +83,12 @@ def _row_groups_equal(source: pathlib.Path, written: pathlib.Path) -> bool:
 
 
 def reencode_l1_file(src: pathlib.Path, dst_tmp: pathlib.Path) -> ReencodeResult:
-    """Rewrite one L1 parquet with the v2 writer settings, keeping rows, row groups and metadata.
+    """Rewrite one L1 parquet with the current writer profile, keeping rows, row groups and metadata.
 
     Writes ``dst_tmp`` only; the caller decides whether it replaces anything. A file whose
-    footer key-value metadata already carries the v2 key is skipped without writing. Every
+    footer marker already names the current profile is skipped without writing. Every
     footer key (quality verdict, market phases, L0 counters) is carried over and the marker
-    is added the same way the writers add it. The rewrite is verified by re-reading
+    is replaced the same way the writers add it. The rewrite is verified by re-reading
     ``dst_tmp`` row group by row group and comparing footer metadata; a mismatch deletes
     ``dst_tmp`` and reports ``verify_failed``.
     """
@@ -88,8 +99,8 @@ def reencode_l1_file(src: pathlib.Path, dst_tmp: pathlib.Path) -> ReencodeResult
         schema = parquet.schema_arrow
         rows = parquet.metadata.num_rows
         source_kv = _footer_kv(parquet.metadata)
-        if has_l1_v2_encoding(source_kv):
-            return ReencodeResult(str(source), rows, bytes_before, bytes_before, "already_v2")
+        if matches_current_l1_profile(source_kv):
+            return ReencodeResult(str(source), rows, bytes_before, bytes_before, "already_current")
         expected_kv = {**source_kv, **{k.encode(): v.encode() for k, v in l1_encoding_metadata().items()}}
         # Schema metadata is re-emitted into the footer by the writer; add only the remaining keys.
         schema_kv = schema.metadata or {}
@@ -125,25 +136,34 @@ def _is_backlog_candidate(repo_path: str, cutoff: dt.date) -> bool:
 
 
 def _load_ledger(path: pathlib.Path) -> set[tuple[str, int]]:
-    """(repo_path, size) pairs already verified on the remote; torn or foreign lines are ignored."""
+    """(repo_path, size) pairs verified remotely under the current profile; torn, foreign or stale lines are ignored."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return set()
+    accepted = accepted_l1_markers()
     done: set[tuple[str, int]] = set()
     for line in lines:
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if isinstance(entry, dict) and isinstance(entry.get("repo_path"), str) and isinstance(entry.get("size"), int):
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("repo_path"), str)
+            and isinstance(entry.get("size"), int)
+            # Lines from before fingerprints existed were all written under the v2 profile.
+            and entry.get("fingerprint", LEGACY_V2_MARKER) in accepted
+        ):
             done.add((entry["repo_path"], entry["size"]))
     return done
 
 
 def _append_ledger(path: pathlib.Path, repo_path: str, size: int, md5: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps({"repo_path": repo_path, "size": size, "md5": md5}, sort_keys=True)
+    line = json.dumps(
+        {"repo_path": repo_path, "size": size, "md5": md5, "fingerprint": l1_profile_fingerprint()}, sort_keys=True
+    )
     with path.open("ab+") as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell() > 0:
@@ -175,19 +195,21 @@ def _remote_footer_kv(archiver: GDriveArchiver, repo_path: str, size: int) -> di
         return None
 
 
-def _footer_is_v2(archiver: GDriveArchiver, repo_path: str, remote: RemoteObject, *, l1_root: pathlib.Path) -> bool:
-    """Whether the remote object already carries the v2 marker, judged from a footer only (no download).
+def _footer_is_current(
+    archiver: GDriveArchiver, repo_path: str, remote: RemoteObject, *, l1_root: pathlib.Path
+) -> bool:
+    """Whether the remote object already names the current profile, judged from a footer only (no download).
 
     A local copy of the same size is the bytes EOD verified on upload, so its footer is read locally;
-    otherwise the remote footer is fetched with ranged reads. Unreadable footers count as not v2.
+    otherwise the remote footer is fetched with ranged reads. Unreadable footers count as not current.
     """
     local = l1_root / repo_path[len(L1_REPO_PREFIX) :]
     if local.is_file() and local.stat().st_size == remote.size:
         try:
-            return has_l1_v2_encoding(_footer_kv(pq.read_metadata(local)))
+            return matches_current_l1_profile(_footer_kv(pq.read_metadata(local)))
         except (OSError, pa.ArrowException):
             return False
-    return has_l1_v2_encoding(_remote_footer_kv(archiver, repo_path, remote.size))
+    return matches_current_l1_profile(_remote_footer_kv(archiver, repo_path, remote.size))
 
 
 def _download(archiver: GDriveArchiver, repo_path: str, dest: pathlib.Path) -> bool:
@@ -246,8 +268,8 @@ def _reencode_one(
             else:
                 logger.critical("[DATA] stage=l1_reencode path=%s status=error reason=remote_verify", repo_path)
                 result = replace(result, status="error")
-        elif result.status == "already_v2":
-            # Files written v2 by the normalizer are recorded too, so later runs skip them without a download.
+        elif result.status == "already_current":
+            # Files the normalizer already wrote on the current profile are recorded too, so later runs skip downloads.
             _append_ledger(ledger_path, repo_path, remote.size, archiver.local_md5(source))
         logger.info(
             "[DATA] stage=l1_reencode path=%s status=%s bytes_before=%d bytes_after=%d",
@@ -271,7 +293,7 @@ def scan_backlog(archiver: GDriveArchiver, *, l1_root: pathlib.Path, ledger_path
     """Classify eligible remote L1 objects older than the local retention window, oldest day first.
 
     Reads footers only (local copy or remote ranged reads), never whole objects, so it needs no
-    heavy-I/O slot. Objects in ``ledger_path`` or whose footer already carries the v2 marker are
+    heavy-I/O slot. Objects in ``ledger_path`` or whose footer already names the current profile are
     ``done``; footer-confirmed ones are appended to the ledger so later scans skip them outright.
     """
     retain_days = CollectorSettings().journal_retain_days
@@ -290,21 +312,24 @@ def scan_backlog(archiver: GDriveArchiver, *, l1_root: pathlib.Path, ledger_path
             logger.warning("[DATA] stage=l1_reencode path=%s status=SKIP reason=duplicate_remote_name", repo_path)
             continue
         if (repo_path, remote.size) in ledger:
-            done.append(ReencodeResult(repo_path, 0, remote.size, remote.size, "already_v2"))
+            done.append(ReencodeResult(repo_path, 0, remote.size, remote.size, "already_current"))
             continue
-        if remote.md5 is not None and _footer_is_v2(archiver, repo_path, remote, l1_root=l1_root):
+        if remote.md5 is not None and _footer_is_current(archiver, repo_path, remote, l1_root=l1_root):
             _append_ledger(ledger_path, repo_path, remote.size, remote.md5)
-            logger.info("[DATA] stage=l1_reencode path=%s status=already_v2 source=footer", repo_path)
-            done.append(ReencodeResult(repo_path, 0, remote.size, remote.size, "already_v2"))
+            logger.info("[DATA] stage=l1_reencode path=%s status=already_current source=footer", repo_path)
+            done.append(ReencodeResult(repo_path, 0, remote.size, remote.size, "already_current"))
             continue
         pending.append((repo_path, remote))
+    scan = BacklogScan(done=tuple(done), pending=tuple(pending))
     logger.info(
-        "[DATA] stage=l1_reencode status=SCANNED candidates=%d done=%d pending=%d",
+        "[DATA] stage=l1_reencode status=SCANNED fingerprint=%s candidates=%d done=%d pending=%d pending_bytes=%d",
+        l1_profile_fingerprint(),
         len(candidates),
         len(done),
-        len(pending),
+        len(scan.pending),
+        scan.pending_bytes,
     )
-    return BacklogScan(done=tuple(done), pending=tuple(pending))
+    return scan
 
 
 def run_backlog(
@@ -317,8 +342,8 @@ def run_backlog(
 ) -> list[ReencodeResult]:
     """Re-encode every pending object from :func:`scan_backlog`, oldest day first.
 
-    Stops between files once ``deadline_monotonic`` passes. Objects the scan found already v2 are
-    reported as ``already_v2`` without any transfer.
+    Stops between files once ``deadline_monotonic`` passes. Objects the scan found already current are
+    reported as ``already_current`` without any transfer.
     """
     scan = scan_backlog(archiver, l1_root=l1_root, ledger_path=ledger_path)
     results = list(scan.done)

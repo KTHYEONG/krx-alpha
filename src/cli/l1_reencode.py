@@ -1,4 +1,4 @@
-"""l1-reencode CLI subcommand: weekend-lane L1 backlog re-encode."""
+"""l1-reencode CLI subcommand: manual one-shot L1 backlog re-encode to the current writer profile."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ _KST = ZoneInfo("Asia/Seoul")
 # --scan-only exit code telling the host wrapper to take the heavy-I/O lock and rewrite.
 EXIT_REWRITE_PENDING: Final[int] = 10
 _EXIT_USAGE: Final[int] = 2
+_BYTES_PER_GIB: Final[int] = 1024**3
 
 
 def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -29,7 +30,10 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
     parser.add_argument(
         "--scan-only",
         action="store_true",
-        help=f"classify by footers only; exit {EXIT_REWRITE_PENDING} when a rewrite is pending, 0 otherwise",
+        help=(
+            f"classify by footers only and log pending count/bytes; exit {EXIT_REWRITE_PENDING} "
+            "when a rewrite is pending, 0 otherwise"
+        ),
     )
     parser.set_defaults(handler=run)
 
@@ -37,7 +41,8 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
 def run(args: argparse.Namespace) -> int:
     """Re-encode the L1 backlog on non-business days only; returns 0 on skip, 1 when the archiver is unavailable.
 
-    ``--scan-only`` reads footers without rewriting and returns ``EXIT_REWRITE_PENDING`` when work remains.
+    ``--scan-only`` reads footers without rewriting, logs the pending object count and total bytes, and
+    returns ``EXIT_REWRITE_PENDING`` when work remains.
     """
     scan_only = bool(getattr(args, "scan_only", False))
     if not scan_only and args.budget_minutes is None:
@@ -60,6 +65,12 @@ def run(args: argparse.Namespace) -> int:
     ledger_path = paths.root / "work" / "l1_reencode_done.jsonl"
     if scan_only:
         scan = scan_backlog(archiver, l1_root=paths.archive_root, ledger_path=ledger_path)
+        logger.info(
+            "[DATA] stage=l1_reencode status=SCAN_ONLY pending=%d pending_bytes=%d pending_gib=%.3f",
+            len(scan.pending),
+            scan.pending_bytes,
+            scan.pending_bytes / _BYTES_PER_GIB,
+        )
         return EXIT_REWRITE_PENDING if scan.pending else 0
     deadline = time.monotonic() + int(args.budget_minutes) * 60
     results = run_backlog(
