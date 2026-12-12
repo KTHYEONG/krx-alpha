@@ -1089,6 +1089,7 @@ def test_heavy_io_wrapper_staged_and_units_accept_deferred_exit() -> None:
 
     workflow = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
     reencode = Path("deploy/host/krx-l1-reencode.service").read_text(encoding="utf-8")
+    disk_watch = Path("deploy/host/vps-disk-watch.service").read_text(encoding="utf-8")
     backup = Path("deploy/host/krx-host-backup.service").read_text(encoding="utf-8")
 
     assert "~/krx-alpha/deploy/host/vps-heavy-io.sh.new" in workflow
@@ -1096,3 +1097,4 @@ def test_heavy_io_wrapper_staged_and_units_accept_deferred_exit() -> None:
     assert "SuccessExitStatus=75" in reencode
     assert "SuccessExitStatus=75" in backup
     assert "RestartForceExitStatus=75" in backup
+    assert "SuccessExitStatus=75" in disk_watch

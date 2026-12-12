@@ -29,6 +29,14 @@ watch = _load_watch()
 TH = watch.Thresholds()
 
 
+@pytest.fixture(autouse=True)
+def heavy_io_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    lock = tmp_path / "run" / "vps-heavy-io.lock"
+    monkeypatch.setenv("VPS_HEAVY_IO_LOCK", str(lock))
+    monkeypatch.setenv("VPS_HEAVY_IO_WAIT_S", "0")
+    return lock
+
+
 def _day(offset: int) -> str:
     return (TODAY - dt.timedelta(days=28 - offset)).isoformat()
 
@@ -220,7 +228,7 @@ def _stub_measure(used_pct: float, *, degraded: bool = False, oldest: dict[str, 
 def test_main_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setattr(watch, "_kst_today", lambda: TODAY.isoformat())
     state = tmp_path / "state"
-    argv = ["--state-dir", str(state), "--home", str(tmp_path)]
+    argv = ["--state-dir", str(state), "--home", str(tmp_path), "--mode", "full"]
 
     monkeypatch.setattr(watch, "measure_host", _stub_measure(50.0))
     assert watch.main(argv) == 0
@@ -248,7 +256,7 @@ def test_warn_exit_zero_crit_exit_one(
 ) -> None:
     monkeypatch.setattr(watch, "_kst_today", lambda: TODAY.isoformat())
     state = tmp_path / "state"
-    argv = ["--state-dir", str(state), "--home", str(tmp_path)]
+    argv = ["--state-dir", str(state), "--home", str(tmp_path), "--mode", "full"]
 
     monkeypatch.setattr(watch, "measure_host", _stub_measure(75.0))
     assert watch.main(argv) == 0
@@ -330,8 +338,8 @@ def test_allowlisted_subprocess_only() -> None:
 
     for forbidden in ("os.remove(", ".unlink(", "rmtree", "rclone", "urllib", "socket", "requests", "shell=True"):
         assert forbidden not in source
-    assert source.count("subprocess.run(") == 2
-    assert '["nice", "-n", str(_NICE_LEVEL), "du", "-sx", "--block-size=1", str(path)]' in source
+    assert source.count("subprocess.run(") == 1
+    assert '"du"' not in source
     assert '_DOCKER_DF_ARGV: Final[tuple[str, ...]] = ("docker", "system", "df", "--format", "{{json .}}")' in source
 
 
@@ -506,7 +514,7 @@ def test_main_reports_backlog_and_other_fields(
     monkeypatch.setattr(watch, "measure_host", _stub_measure(50.0, oldest={"krx_l1": "2026-10-20"}))
     backlog = tmp_path / "backlog.json"
     backlog.write_text(json.dumps({"l1_partitions_unconfirmed": 3}), encoding="utf-8")
-    argv = ["--state-dir", str(tmp_path / "state"), "--home", str(tmp_path), "--backlog-path", str(backlog)]
+    argv = ["--state-dir", str(tmp_path / "state"), "--home", str(tmp_path), "--backlog-path", str(backlog), "--mode", "full"]
 
     watch.main(argv)
     out = capsys.readouterr().out
@@ -520,3 +528,201 @@ def test_main_reports_backlog_and_other_fields(
     backlog.unlink()
     watch.main(argv)
     assert "prune_backlog=na" in capsys.readouterr().out
+
+
+# --- single-pass walk, cadence and heavy-I/O lock ---------------------------------------------
+
+
+def _make_tree(home: Path) -> None:
+    files = {
+        "krx-alpha/data/l0/ls/krx/regular/H0STCNT0/dt=2026-11-05/09.jsonl.zst": 5000,
+        "krx-alpha/data/l0/ls/krx/regular/H0STCNT0/dt=2026-11-06/10.jsonl.zst": 7000,
+        "krx-alpha/data/l1/ls/krx/regular/H0STCNT0/dt=2026-10-12.parquet": 3000,
+        "krx-alpha/data/l1/history/minute/dt=2025-01-01.parquet": 100,
+        "krx-alpha/data/manifest/m.json": 300,
+        "k-closing-alpha/data/history/capture/raw/dt=2026-10-20/a.bin": 9000,
+        "k-closing-alpha/data/history/capture/offsite/ledger/2026-09-01.jsonl": 4000,
+        "k-closing-alpha/data/history/normalized/2026-08-15.parquet": 2000,
+        ".cache/x.bin": 100_000,
+    }
+    for rel, size in files.items():
+        target = home / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x" * size)
+    (home / "krx-alpha/data/l1/history/minute/deep/dt=2000-01-01").mkdir(parents=True)
+    link_src = home / "krx-alpha/data/l0/ls/krx/regular/H0STCNT0/dt=2026-11-05/09.jsonl.zst"
+    (link_src.parent / "hardlink.zst").hardlink_to(link_src)
+
+
+def _du(path: Path) -> int:
+    import subprocess
+
+    du = next((c for c in ("/usr/bin/du", "/bin/du") if Path(c).exists()), None)
+    if du is None:
+        pytest.skip("du not available")
+    out = subprocess.run([du, "-sx", "--block-size=1", str(path)], capture_output=True, text=True, check=True)  # noqa: S603 - test oracle
+    return int(out.stdout.split()[0])
+
+
+def test_single_pass_sizes_equal_du_per_root(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _make_tree(home)
+    roots = [(name, home / rel) for name, rel in watch.TRACKED_PATHS if (home / rel).exists()]
+
+    result = watch.walk_roots(roots, oldest_roots=watch.OLDEST_ROOTS, oldest_excluded=watch._OLDEST_EXCLUDED)
+
+    assert result.failed == frozenset()
+    for name, path in roots:
+        assert result.sizes[name] == _du(path), name
+
+
+def test_single_pass_scans_each_directory_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / "home"
+    _make_tree(home)
+    roots = [(name, home / rel) for name, rel in watch.TRACKED_PATHS if (home / rel).exists()]
+    scanned: list[str] = []
+    real_scandir = watch.os.scandir
+
+    def _counting(path: str):
+        scanned.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(watch.os, "scandir", _counting)
+
+    watch.walk_roots(roots, oldest_roots=watch.OLDEST_ROOTS, oldest_excluded=watch._OLDEST_EXCLUDED)
+
+    assert len(scanned) == len(set(scanned))
+
+
+def test_single_pass_oldest_equals_legacy_scan(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _make_tree(home)
+    roots = [(name, home / rel) for name, rel in watch.TRACKED_PATHS if (home / rel).exists()]
+
+    result = watch.walk_roots(roots, oldest_roots=watch.OLDEST_ROOTS, oldest_excluded=watch._OLDEST_EXCLUDED)
+
+    for name, path in roots:
+        if name in watch.OLDEST_ROOTS:
+            legacy = watch.oldest_partition(path, excluded=watch._OLDEST_EXCLUDED.get(name, frozenset()))
+            assert result.oldest.get(name) == legacy, name
+    assert result.oldest["krx_l1"] == "2026-10-12"
+    assert result.oldest["kca_history"] == "2026-08-15"
+
+
+def test_missing_root_is_failed_and_nested_roots_still_measured(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    (data / "l0").mkdir(parents=True)
+    (data / "l0" / "a.bin").write_bytes(b"x" * 10)
+
+    result = watch.walk_roots([("l0", data / "l0"), ("l1", data / "l1"), ("data", data)])
+
+    assert result.failed == frozenset({"l1"})
+    assert result.sizes["l0"] == _du(data / "l0")
+    assert result.sizes["data"] == _du(data)
+
+
+def test_auto_mode_runs_full_weekly_and_quick_otherwise() -> None:
+    def _sample(day: dt.date, *, full: bool):
+        return watch.Sample(day=day.isoformat(), used_b=1, total_b=2, parts={"krx_l0": 1} if full else {}, full=full)
+
+    recent = [_sample(TODAY - dt.timedelta(days=3), full=True), _sample(TODAY - dt.timedelta(days=1), full=False)]
+    stale = [_sample(TODAY - dt.timedelta(days=7), full=True), _sample(TODAY - dt.timedelta(days=1), full=False)]
+
+    assert watch.full_due([], today=TODAY.isoformat(), thresholds=TH) is True
+    assert watch.full_due(recent, today=TODAY.isoformat(), thresholds=TH) is False
+    assert watch.full_due(stale, today=TODAY.isoformat(), thresholds=TH) is True
+
+
+def test_quick_rerun_keeps_full_parts_of_the_day() -> None:
+    full = watch.Sample(day="2026-11-10", used_b=10, total_b=100, parts={"krx_l0": 5}, oldest={"krx_l1": "2026-10-01"})
+    quick = watch.Sample(day="2026-11-10", used_b=12, total_b=100, full=False)
+
+    merged = watch._upsert([full], quick, keep=10)
+
+    assert merged == [
+        watch.Sample(day="2026-11-10", used_b=12, total_b=100, parts={"krx_l0": 5}, oldest={"krx_l1": "2026-10-01"})
+    ]
+
+
+def test_quick_mode_uses_statvfs_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(watch, "_kst_today", lambda: TODAY.isoformat())
+
+    def _no_walk(home: Path, *, day: str):
+        raise AssertionError("quick mode must not walk")
+
+    monkeypatch.setattr(watch, "measure_host", _no_walk)
+
+    assert watch.main(["--state-dir", str(tmp_path / "state"), "--home", str(tmp_path), "--mode", "quick"]) in (0, 1)
+    assert " mode=quick " in capsys.readouterr().out
+
+
+def test_heavy_io_busy_falls_back_to_quick_and_exits_75(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    heavy_io_lock: Path,
+) -> None:
+    import fcntl
+
+    monkeypatch.setattr(watch, "_kst_today", lambda: TODAY.isoformat())
+    monkeypatch.setattr(watch, "measure_quick", lambda *, day: _stub_measure(50.0)(tmp_path, day=day))
+
+    def _no_walk(home: Path, *, day: str):
+        raise AssertionError("walk must not run without the heavy-I/O lock")
+
+    monkeypatch.setattr(watch, "measure_host", _no_walk)
+    state = tmp_path / "state"
+    heavy_io_lock.parent.mkdir(parents=True, exist_ok=True)
+    with heavy_io_lock.open("w") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc = watch.main(["--state-dir", str(state), "--home", str(tmp_path)])
+        out = capsys.readouterr().out
+
+        assert rc == 75
+        assert "[SYS] stage=disk_watch status=heavy_io_busy" in out
+        assert "heavy_io_busy" in out.splitlines()[-1]
+        assert (state / "samples.jsonl").exists()
+
+        monkeypatch.setattr(watch, "measure_quick", lambda *, day: _stub_measure(85.0)(tmp_path, day=day))
+        assert watch.main(["--state-dir", str(state), "--home", str(tmp_path)]) == 1
+
+
+def test_full_mode_holds_the_heavy_io_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, heavy_io_lock: Path
+) -> None:
+    import fcntl
+
+    monkeypatch.setattr(watch, "_kst_today", lambda: TODAY.isoformat())
+    seen: list[bool] = []
+
+    def _measure(home: Path, *, day: str):
+        with heavy_io_lock.open("a") as probe:
+            try:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.append(False)
+            except BlockingIOError:
+                seen.append(True)
+        return _stub_measure(50.0)(home, day=day)
+
+    monkeypatch.setattr(watch, "measure_host", _measure)
+
+    assert watch.main(["--state-dir", str(tmp_path / "state"), "--home", str(tmp_path), "--mode", "full"]) == 0
+    assert seen == [True]
+
+
+def test_full_flag_roundtrips_and_legacy_rows_infer_it(tmp_path: Path) -> None:
+    path = tmp_path / "samples.jsonl"
+    path.write_text(
+        json.dumps({"day": "2026-11-01", "used_b": 1, "total_b": 2, "parts": {"krx_l0": 1}}) + "\n"
+        + json.dumps({"day": "2026-11-02", "used_b": 1, "total_b": 2, "parts": {}}) + "\n"
+        + json.dumps({"day": "2026-11-03", "used_b": 1, "total_b": 2, "parts": {}, "full": False}) + "\n",
+        encoding="utf-8",
+    )
+
+    loaded = watch._load_samples(path)
+    watch._save_samples(path, loaded)
+
+    assert [s.full for s in loaded] == [True, False, False]
+    assert [s.full for s in watch._load_samples(path)] == [True, False, False]

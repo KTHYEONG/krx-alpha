@@ -8,6 +8,8 @@ ExecStart=/usr/bin/python3 %h/krx-alpha/deploy/host/vps_disk_watch.py
 Nice=19
 IOSchedulingClass=idle
 TimeoutStartSec=30min
+# C1: 75 = weekly walk deferred (heavy-I/O lock busy); the daily free-space check still ran.
+SuccessExitStatus=75
 
 [Install]
 WantedBy=default.target
