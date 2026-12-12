@@ -1,34 +1,12 @@
 #!/usr/bin/env bash
 # Krx window probe (EOD). Read-only; prints verdict lines only. Run from $HOME/krx-alpha.
+# The container parquet step holds the shared heavy-I/O lock (contract C2, docs/vps-host-contracts.md).
+HEAVY_IO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../../deploy/host/vps-heavy-io.sh"
 export TZ=Asia/Seoul LC_ALL=C
 cd "$HOME/krx-alpha/data" || { echo "CTX UNKNOWN reason=no_data_root"; exit 1; }
 D=${D:-$(date +%F)}; L0C=${L0C:-1}; PQRUN=${PQRUN:-1}; export D L0C
 PY=$(cat <<'EOF'
 import collections, datetime as dt, functools, glob, json, os, re, statistics, subprocess, sys
-Q1_MAX_BITMAP_PAGES: int = 65_536
-
-class _SequenceBitmapLimitError(RuntimeError):
-    pass
-
-class _SequenceBitmap:
-    def __init__(self, max_pages: int) -> None:
-        if max_pages <= 0: raise ValueError("max_pages must be positive")
-        self.max_pages = max_pages
-        self.pages: dict[tuple[str, int], bytearray] = {}
-
-    def test_and_set(self, conn_id: str, conn_seq: int) -> bool:
-        page_index, offset = divmod(conn_seq, 4096)
-        key = (conn_id, page_index)
-        page = self.pages.get(key)
-        if page is None:
-            if len(self.pages) >= self.max_pages: raise _SequenceBitmapLimitError()
-            page = self.pages[key] = bytearray(512)
-        index, bit = divmod(offset, 8)
-        mask = 1 << bit
-        duplicate = bool(page[index] & mask)
-        page[index] |= mask
-        return duplicate
-
 K = dt.timezone(dt.timedelta(hours=9)); now = dt.datetime.now(K); D = os.environ["D"]; Dd = dt.date.fromisoformat(D)
 R = os.path.expanduser("~/.local/bin/rclone"); RR = "gdrive:quant-lake/live/krx-alpha/data"
 cal = sorted(f[-15:-5] for f in glob.glob("calendar/dt=*.json")); biz = D in cal
@@ -245,55 +223,7 @@ for x in rl0:
     if l1 not in rl1 and (sp in rl1 or os.path.exists(f"l1_local/{l1}")): seck.append(part); continue  # secondary feed (82a004f): full L1 never uploaded, so remote L0 is not purged
     (pend if (l1 in rl1 or os.path.exists(f"l1/{l1}")) else loss).append(part)
 print(f"B5 {'FAIL' if loss else ('WARN' if pend else 'PASS')} remote_l0_without_local_l0_and_any_l1={loss[:4] or '-'} purge_pending={pend[:4] or '-'} secondary_remote_l0_kept={len(seck)} remote_l0_dirs={sum('/dt=' in x for x in rl0)}")
-# Q1 + C6 L0 content of D (heavy, nice; skip with L0C=0)
-if os.environ.get("L0C") != "1": print("Q1 SKIP(L0C=0)"); sys.exit(0)
-WIN = {"regular": ("083000", "200059"), "krx_after": ("154000", "200059"), "nxt_after": ("153000", "200059"), "nxt_pre": ("075800", "085059")}
-for sdir in sorted(glob.glob(f"l0/*/*/*/*/dt={D}")):
-    vendor, venue, session, stream = sdir.split("/")[1:5]
-    if vendor == "db": print(f"Q1 SKIP(db_format) stream={sdir[3:-14]}"); continue
-    quote = stream.endswith("ASP0"); lo, hi = WIN[session]; stream_label = sdir[3:-14]
-    n = bad = dup = reg = hmis = emp = blank = ow = px0 = cr = size = 0; sym = collections.Counter(); last = {}; seen = _SequenceBitmap(Q1_MAX_BITMAP_PAGES)
-    for fz in sorted(glob.glob(f"{sdir}/*.zst")):
-        size += os.path.getsize(fz); fh = os.path.basename(fz)[:2]
-        with subprocess.Popen(["nice", "-n", "19", "zstdcat", fz], stdout=subprocess.PIPE) as process:
-            for line in process.stdout:
-                n += 1
-                try:
-                    r = json.loads(line)
-                    if vendor == "ls":
-                        j = json.loads(r["raw"]); b = j["body"]; s = j["header"]["tr_key"]; t = b["hotime" if quote else "chetime"]
-                        a1, b1, px = (int(b["offerho1"]), int(b["bidho1"]), 1) if quote else (0, 0, int(b["price"]))
-                        ta, tb = (int(b["totofferrem"]), int(b["totbidrem"])) if quote else (0, 0)
-                    else:
-                        p = r["raw"].split("^"); s, t = p[0], p[1]; a1, b1, px = (int(p[3]), int(p[13]), 1) if quote else (0, 0, int(p[2]))
-                        ta, tb = (int(p[43]), int(p[44])) if quote else (0, 0)
-                except (ValueError, KeyError, IndexError, TypeError): bad += 1; continue
-                conn_id, conn_seq = r.get("conn_id"), r.get("conn_seq")
-                if not isinstance(conn_id, str) or not conn_id or type(conn_seq) is not int:
-                    process.stdout.close(); process.terminate()
-                    print(f"Q1 FAIL stream={stream_label} reason=invalid_sequence_key")
-                    sys.exit(1)
-                try: dup += seen.test_and_set(conn_id, conn_seq)
-                except _SequenceBitmapLimitError:
-                    process.stdout.close(); process.terminate()
-                    print(f"Q1 FAIL stream={stream_label} reason=bitmap_page_limit limit_pages={Q1_MAX_BITMAP_PAGES}")
-                    sys.exit(1)
-                sym[s] += 1
-                reg += conn_seq < last.get(conn_id, -1); last[conn_id] = conn_seq
-                hmis += dt.datetime.fromtimestamp(r["recv_wall_ns"] / 1e9, K).strftime("%H") != fh
-                if not t:
-                    if quote and a1 == 0 and b1 == 0 and ta == 0 and tb == 0: blank += 1
-                    else: emp += 1
-                else: ow += not lo <= t <= hi
-                px0 += px <= 0; cr += a1 > 0 and b1 > 0 and b1 >= a1
-            rc = process.wait()
-            if rc:
-                print(f"Q1 FAIL stream={stream_label} reason=zstd_exit rc={rc}")
-                sys.exit(1)
-    g = f"{vendor}/{venue}/{session}"; pl = syms.get(g, set())
-    v = "FAIL" if dup or reg else ("WARN" if bad or hmis or ow or px0 or cr or (emp and not (vendor == "ls" and quote and emp <= n * 1e-4)) else "PASS")
-    print(f"Q1 {v} stream={sdir[3:-14]} rec={n} B_per_rec={size // max(n, 1)} parse_fail={bad} dup_seq={dup} seq_regress={reg} hour_mismatch={hmis} evt_empty={emp} blank={blank} out_win={ow} px_le0={px0} crossed={cr}")
-    print(f"C6 INFO stream={sdir[3:-14]} syms={len(sym)} planned={len(pl)} no_data={len(pl - set(sym))} unplanned={len(set(sym) - pl)} thin_lt100={sum(1 for x in pl if 0 < sym[x] < 100)}")
+# Q1 + C6 live in the container part: the L1 build stores the L0 counters in each partition's footer.
 EOF
 )
 PQ=$(cat <<'EOF'
@@ -315,17 +245,52 @@ for f in sorted(glob.glob("/app/data/l1/*/krx/regular/H0STCNT0/dt=*.parquet")):
     try: rec = json.load(open(f"/app/data/manifest/audit/{d}.{v}.regular.audit.json"))["totals"]["trades_received"]
     except (OSError, KeyError, ValueError): rec = None
     print(f"Q3 {'UNKNOWN' if rec is None else ('PASS' if n == rec else 'FAIL')} part={v}/{d} l1_rows={n} audit_trades_received={rec}")
-# Q4 DQ footer of partitions written in the last 26 h
-# Older partitions rewritten in the window were judged on their own day; only their row counts are re-checked here.
-rewritten_older = rows_mismatch = 0
+# Q4 DQ footer + Q1/C6 L0 counters, each partition judged once: at its first build. L0 of day X is normalized at
+# the first EOD whose retention cutoff (3rd newest L0 session before D, as B6) passes X, so this EOD first-built the
+# newest calendar day below the cutoff (F). Older partitions rewritten in the window were judged at their own first
+# build; only their row counts and status are re-checked here (12-07/12-08 re-reported dt=2026-12-01 daily).
+_l0d = sorted({x.split("dt=")[1] for x in glob.glob("/app/data/l0/*/*/*/*/dt=*") if x.split("dt=")[1] < D}, reverse=True)
+# Same cutoff as B6 `cut` in the host part.
+l1_cut = _l0d[2] if len(_l0d) >= 3 else (dt.date.fromisoformat(D) - dt.timedelta(days=3)).isoformat()
+F = max((x[-15:-5] for x in glob.glob("/app/data/calendar/dt=*.json") if x[-15:-5] < l1_cut), default=None)
+eod_day = dt.date.fromisoformat(D).weekday() < 5
+rewritten_older = rows_mismatch = rewritten_non_pass = 0
 for f in sorted(glob.glob("/app/data/l1/*/*/*/H0*/dt=*.parquet")):
     if os.path.getmtime(f) < t0: continue
     n, dq = footer(f); t = dq.get("tick") or dq.get("quote") or {}
-    if not f.endswith(f"dt={D}.parquet"):
-        rewritten_older += 1; rows_mismatch += int(t.get("rows") != n)
+    if not (eod_day and F and f.endswith(f"dt={F}.parquet")):
+        rewritten_older += 1; rows_mismatch += int(t.get("rows") != n); rewritten_non_pass += int(dq.get("status", "PASS") != "PASS")
         continue
     print(f"Q4 {dq.get('status', 'NONE') if dq.get('status') in ('PASS', 'WARN', 'FAIL') else 'UNKNOWN'} part={f.split('/l1/')[1]} rows={n} footer_rows={t.get('rows')} nonzero={ {k: x for k, x in t.items() if x and k != 'rows'} } reasons={dq.get('reasons') or '-'}")
-print(f"Q4 {'WARN' if rows_mismatch else 'INFO'} rewritten_older={rewritten_older} rows_mismatch={rows_mismatch}")
+print(f"Q4 {'WARN' if rows_mismatch else 'INFO'} first_build_day={(F or '-') if eod_day else '-'} rewritten_older={rewritten_older} rows_mismatch={rows_mismatch} rewritten_non_pass={rewritten_non_pass}")
+def acked_syms(day, g):
+    fs = {"ls/krx/regular": [f"/app/data/manifest/{day}.json", *glob.glob(f"/app/data/manifest/ls/{day}.krx.shard-*.json")], "kis/krx/regular": glob.glob(f"/app/data/manifest/regular_kis/{day}.krx.shard-*.json"),
+          "kis/krx/krx_after": glob.glob(f"/app/data/manifest/aftermarket/{day}.krx.shard-*.json"), "kis/nxt/nxt_after": glob.glob(f"/app/data/manifest/aftermarket/{day}.nxt.shard-*.json"),
+          "kis/nxt/nxt_pre": [f"/app/data/manifest/premarket/{day}.nxt.shard-00.json"], "kis/nxt/regular": glob.glob(f"/app/data/manifest/regular_kis/{day}.nxt.shard-*.json")}.get(g, [])
+    out = set()
+    for p in fs:
+        try: out |= {a["symbol"] for a in json.load(open(p))["subscription_acks"] if a.get("accepted")}
+        except (OSError, KeyError, ValueError): pass
+    return out
+if os.environ.get("L0C", "1") != "1": print("Q1 SKIP(L0C=0)")
+elif not eod_day: print("Q1 SKIP(weekend_no_eod)")
+elif F is None: print("Q1 UNKNOWN reason=no_first_build_day")
+else:
+    judged = 0
+    for part in sorted(glob.glob(f"/app/data/l1/*/*/*/H0*/dt={F}.parquet") + glob.glob(f"/app/data/l1_local/*/*/*/H0*/dt={F}.parquet")):
+        if os.path.getmtime(part) < t0: continue
+        judged += 1
+        vendor, venue, session, stream = part.split("/l1", 1)[1].split("/")[1:5]; label = f"{vendor}/{venue}/{session}/{stream}"
+        raw = (pq.read_metadata(part).metadata or {}).get(b"krx_alpha.l0_counters")
+        lc = json.loads(raw) if raw else {}
+        if vendor == "db" or lc.get("skipped"): print(f"Q1 SKIP(db_format) stream={label} dt={F}"); continue
+        if not lc or "error" in lc: print(f"Q1 UNKNOWN stream={label} dt={F} reason={'counters_error:' + str(lc['error']) if lc else 'no_counters'}"); continue
+        n = lc["records"]; bad, dup, reg, hmis, emp, ow, px0, cr, inv = (lc[k] or 0 for k in ("parse_fail", "dup_seq", "seq_regress", "hour_mismatch", "evt_empty", "out_win", "px_le0", "crossed", "invalid_seq_key"))
+        v = "FAIL" if dup or reg or inv else ("WARN" if bad or hmis or ow or px0 or cr or (emp and not (vendor == "ls" and stream.endswith("ASP0") and emp <= n * 1e-4)) else "PASS")
+        print(f"Q1 {v} stream={label} dt={F} rec={n} B_per_rec={lc['l0_bytes'] // max(n, 1)} parse_fail={bad} dup_seq={dup} seq_regress={reg} invalid_seq_key={inv} hour_mismatch={hmis} evt_empty={emp} blank={lc['blank']} out_win={lc['out_win']} px_le0={px0} crossed={cr}")
+        sym = lc["symbols"]; pln = acked_syms(F, f"{vendor}/{venue}/{session}")
+        print(f"C6 INFO stream={label} dt={F} syms={len(sym)} planned={len(pln)} no_data={len(pln - set(sym))} unplanned={len(set(sym) - pln)} thin_lt100={sum(1 for x in pln if 0 < sym.get(x, 0) < 100)}")
+    if not judged: print(f"Q1 UNKNOWN dt={F} reason=no_first_build_partition")
 # C5 snapshot rows vs expectation for D
 PER = {"security_status": (1, 1.0), "auction_book": (9, 1.0), "program_trade": (14, 0.99), "investor_estimate": (20, 0.95)}
 FIX = {"stock_minute_bar": (23460, 1.0), "index_minute_bar": (1173, 1.0), "index_snapshot": (234, 0.99), "ranking": (23400, 0.96)}
@@ -386,8 +351,15 @@ elif [ "${statuses[2]}" -ne 0 ]; then result="${statuses[2]}"
 fi
 echo "A4 INFO $(docker exec krx-collector cat /app/data/work/alert_ledger.json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print("ledger_day=%s sent_today=%s keys=%d cap_reached=%s" % (d["day"], d["sent_today"], len(d["keys"]), d["sent_today"] >= 20))' 2>/dev/null || echo ledger_unreadable)"
 if [ "${PQRUN:-1}" = 1 ]; then
-  nice -n 19 docker run --rm -i -m 384m --memory-swap 384m --network none -e D -e POLARS_MAX_THREADS=2 -v "$HOME/krx-alpha/data:/app/data:ro" --entrypoint /app/.venv/bin/python ghcr.io/kthyeong/krx-collector:latest -u -c "$PQ" 2>&1
+  pq_cmd=(nice -n 19 docker run --rm -i -m 384m --memory-swap 384m --network none -e D -e L0C -e POLARS_MAX_THREADS=2 -v "$HOME/krx-alpha/data:/app/data:ro" --entrypoint /app/.venv/bin/python ghcr.io/kthyeong/krx-collector:latest -u -c "$PQ")
+  if [ -f "$HEAVY_IO" ]; then
+    VPS_HEAVY_IO_WAIT_S="${VPS_HEAVY_IO_WAIT_S:-600}" bash "$HEAVY_IO" eod_probe_pq "${pq_cmd[@]}" 2>&1
+  else
+    "${pq_cmd[@]}" 2>&1
+  fi
   rc=$?
+  # C1: 75 = parquet step deferred (heavy-I/O lock busy); host rows above stand.
+  [ "$rc" -eq 75 ] && echo "PQ SKIP(heavy_io_busy)"
   [ "$result" -eq 0 ] && result="$rc"
 fi
 exit "$result"

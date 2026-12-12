@@ -20,6 +20,7 @@ import zstandard as zstd
 
 from src.core.config import DataQualitySettings
 from src.core.errors import KrxAlphaError
+from src.storage.l0_counters import L0_COUNTERS_VERSION, L0CounterAccumulator, counters_metadata
 from src.storage.layout import L0_JOURNAL_GLOB, route_for_l0_partition
 from src.storage.market_phase import MARKET_PHASE_METADATA_KEY, MARKET_PHASE_WINDOWS, PhaseWindow, annotate_market_phase
 from src.storage.parquet_options import l1_encoding_metadata, l1_parquet_writer_kwargs
@@ -52,6 +53,7 @@ _RAW_HASH_SEEDS: tuple[int, int] = (0x9E3779B1, 0x85EBCA77)
 _WORK_DIR_PREFIX: str = 'krx-l1-normalize-'
 _CONN_CODE_MAX: int = 2**31 - 1
 _KEY_BUF_INIT: int = 131_072
+_ROUTED_VENDOR_DEPTH: int = 3
 
 
 class L1NormalizationError(KrxAlphaError):
@@ -143,6 +145,29 @@ def _dedup_sort_order(keys: _KeyColumns) -> tuple[np.ndarray, int, np.ndarray, n
     return (order, conflict, dropped, kept)
 
 
+def _finish_counters(
+    acc: L0CounterAccumulator,
+    error: str | None,
+    keys: _KeyColumns,
+    zst_files: list[pathlib.Path],
+    *,
+    part: pathlib.Path,
+) -> dict[str, object]:
+    """Footer payload of the L0 counters; any failure yields an ``error`` payload instead of failing the build."""
+    if error is None:
+        try:
+            return acc.finish(
+                keys.conn_code,
+                keys.conn_seq,
+                l0_files=len(zst_files),
+                l0_bytes=sum(f.stat().st_size for f in zst_files),
+            )
+        except Exception as exc:  # noqa: BLE001 - diagnostics-only counters must never change the L1 build
+            error = type(exc).__name__
+    logger.warning("[DATA] stage=l0_counters status=DEGRADED part=%s error=%s", str(part), error)
+    return {"version": L0_COUNTERS_VERSION, "error": error}
+
+
 class _SpillReader:
     def __init__(self, paths: list[pathlib.Path], starts: list[int]) -> None:
         self._paths = list(paths)
@@ -217,6 +242,9 @@ def normalize_l0_partition(
     tmp_path = out.parent / (out.name + ".tmp")
     writer: pq.ParquetWriter | None = None
     succeeded = False
+    vendor_dir = part.parents[_ROUTED_VENDOR_DEPTH].name if len(part.parents) > _ROUTED_VENDOR_DEPTH else ""
+    counter_acc = L0CounterAccumulator(vendor=vendor_dir, stream=stream_name, session=legacy_session)
+    counter_error: str | None = None
     try:
         spill_paths: list[pathlib.Path] = []
         starts: list[int] = []
@@ -242,6 +270,11 @@ def normalize_l0_partition(
                     pl.col("symbol").fill_null(""),
                     pl.col("exchange_event_time").fill_null(""),
                 ).select(list(_L0_SCHEMA))
+                if counter_error is None:
+                    try:
+                        counter_acc.add_batch(df, zf.name[:2])
+                    except Exception as exc:  # noqa: BLE001 - diagnostics-only counters must never change the L1 build
+                        counter_error = type(exc).__name__
                 spill = spill_dir / f"{len(spill_paths):06d}.parquet"
                 df.write_parquet(spill, compression="lz4")
                 starts.append(raw_records)
@@ -283,6 +316,7 @@ def normalize_l0_partition(
             h2=h2_buf,
         )
         del code_buf, seq_buf, wall_buf, h1_buf, h2_buf, conn_index, blob
+        counters_payload = _finish_counters(counter_acc, counter_error, keys, zst_files, part=part)
         order, conflict, dropped_idx, kept_idx = _dedup_sort_order(keys)
         del keys
         if conflict > 0:
@@ -336,7 +370,12 @@ def normalize_l0_partition(
         if tick_summary is not None or quote_summary is not None:
             verdict = evaluate_stream_quality(tick_summary, quote_summary, settings=settings, vendors=vendors)
             writer.add_key_value_metadata(
-                {**verdict.to_metadata(), MARKET_PHASE_METADATA_KEY: phases_json, **l1_encoding_metadata()}
+                {
+                    **verdict.to_metadata(),
+                    MARKET_PHASE_METADATA_KEY: phases_json,
+                    **l1_encoding_metadata(),
+                    **counters_metadata(counters_payload),
+                }
             )
             writer.close()
             writer = None
@@ -391,7 +430,9 @@ def normalize_l0_partition(
                     ",".join(verdict.skipped),
                 )
         else:
-            writer.add_key_value_metadata({MARKET_PHASE_METADATA_KEY: phases_json, **l1_encoding_metadata()})
+            writer.add_key_value_metadata(
+                {MARKET_PHASE_METADATA_KEY: phases_json, **l1_encoding_metadata(), **counters_metadata(counters_payload)}
+            )
             writer.close()
             writer = None
         os.replace(tmp_path, out)

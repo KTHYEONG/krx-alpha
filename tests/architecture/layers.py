@@ -137,6 +137,7 @@ LAYER_RANK["src/orchestration/feed_status_export.py"] = 5
 LAYER_RANK["src/orchestration/symbol_silence.py"] = 5
 LAYER_RANK["src/storage/l0_audit.py"] = 2
 LAYER_RANK["src/storage/l0_recompress.py"] = 2
+LAYER_RANK["src/storage/l0_counters.py"] = 2
 LAYER_RANK["src/realtime/adapters/registry.py"] = 4
 LAYER_RANK["src/storage/l0_gapfill.py"] = 2
 LAYER_RANK["src/storage/l0_repair.py"] = 2

@@ -89,7 +89,7 @@ def test_p_eod_has_11_23_fixes() -> None:
     assert "groups.get(g)" in body
     assert 'kind == "ranking"' in body
     assert "judge polls" in body
-    assert 'if vendor == "db": print(f"Q1 SKIP(db_format)' in body
+    assert 'print(f"Q1 SKIP(db_format) stream={label} dt={F}")' in body
 
 
 def test_p_eod_cut_uses_l0_sessions() -> None:
@@ -131,7 +131,14 @@ def _eod_fixture(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     zstdcat = bindir / "zstdcat"
     zstdcat.write_text('#!/bin/sh\ncat "$1"\nexit "${ZSTD_RC:-0}"\n', encoding="utf-8")
     zstdcat.chmod(0o755)
-    env = _hermetic_env(HOME=str(home), PATH=f"{bindir}:/usr/bin:/bin", D="2026-11-24", PQRUN="0")
+    env = _hermetic_env(
+        HOME=str(home),
+        PATH=f"{bindir}:/usr/bin:/bin",
+        D="2026-11-24",
+        PQRUN="0",
+        VPS_HEAVY_IO_LOCK=str(tmp_path / "run" / "vps-heavy-io.lock"),
+        VPS_HEAVY_IO_WAIT_S="1",
+    )
     return data, env
 
 
@@ -142,139 +149,37 @@ def _run_eod(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _record(sequence: object, conn_id: object = "a") -> str:
-    import json
-
-    record = {
-        "raw": "000001^090000^100",
-        "conn_seq": sequence,
-        "recv_wall_ns": 1763942400000000000,
-    }
-    if conn_id is not None:
-        record["conn_id"] = conn_id
-    return json.dumps(record)
+def test_p_eod_no_longer_decodes_l0_on_the_host() -> None:
+    # 2026-12-11: the host Q1 scan decoded 23.1M records (740 s, 692 s CPU); the L1 build now stores the counters.
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    host = body.split("PY=$(cat <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
+    assert "zstdcat" not in body
+    assert "json.loads(line)" not in host
+    assert "krx_alpha.l0_counters" in body
 
 
-def _journal(data: Path, stream: str, hour: str, records: list[str]) -> None:
-    directory = data / f"l0/kis/krx/regular/{stream}/dt=2026-11-24"
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{hour}.zst").write_text("\n".join(records) + "\n", encoding="utf-8")
+def test_eod_pq_step_defers_when_heavy_io_lock_is_busy(tmp_path: Path) -> None:
+    import fcntl
+
+    _data, env = _eod_fixture(tmp_path)
+    env["PQRUN"] = "1"
+    lock = Path(env["VPS_HEAVY_IO_LOCK"])
+    lock.parent.mkdir(parents=True)
+    with lock.open("w") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = _run_eod(env)
+    assert result.returncode == 75, result.stdout + result.stderr
+    assert "status=heavy_io_busy" in result.stdout
+    assert "PQ SKIP(heavy_io_busy)" in result.stdout
+    assert "Q3 PASS first" not in result.stdout
 
 
-def test_sequence_bitmap_matches_exact_membership_at_cap() -> None:
-    import ast
-
-    source = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8").split("PY=$(cat <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
-    tree = ast.parse(source)
-    classes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name in {"_SequenceBitmap", "_SequenceBitmapLimitError"}]
-    namespace: dict[str, object] = {}
-    exec(compile(ast.Module(body=classes, type_ignores=[]), "<bitmap>", "exec"), namespace)  # noqa: S102 - repository-owned code
-    bitmap_type = namespace["_SequenceBitmap"]
-    limit_error = namespace["_SequenceBitmapLimitError"]
-    tracker = bitmap_type(1)  # type: ignore[operator]
-    seen: set[tuple[str, int]] = set()
-    for number in (0, 4095, 1, 4095, 0, 7):
-        assert tracker.test_and_set("a", number) == (("a", number) in seen)
-        seen.add(("a", number))
-    with pytest.raises(limit_error):  # type: ignore[arg-type]
-        tracker.test_and_set("a", 4096)
-    assert tracker.test_and_set("a", 0)
-    tracker = bitmap_type(3)  # type: ignore[operator]
-    seen.clear()
-    for number in (-1, -(10**15), 10**15, -1):
-        assert tracker.test_and_set("a", number) == (("a", number) in seen)
-        seen.add(("a", number))
-
-
-def test_eod_q1_counts_cross_file_duplicates_and_regressions(tmp_path: Path) -> None:
-    data, env = _eod_fixture(tmp_path)
-    for stream in ("H0STCNT0", "H0STCNT1"):
-        _journal(data, stream, "09", [_record(1), _record(2), _record(2)])
-        _journal(data, stream, "10", [_record(1), _record(1, "b")])
+def test_eod_pq_step_runs_under_free_lock(tmp_path: Path) -> None:
+    _data, env = _eod_fixture(tmp_path)
+    env["PQRUN"] = "1"
     result = _run_eod(env)
-    assert result.returncode == 0, result.stderr
-    rows = [line for line in result.stdout.splitlines() if line.startswith("Q1 ")]
-    assert len(rows) == 2
-    assert all("rec=5" in line and "dup_seq=2" in line and "seq_regress=1" in line for line in rows)
-
-
-@pytest.mark.parametrize("record", [_record(1, None), _record(True)])
-def test_eod_q1_fails_on_invalid_sequence_key(tmp_path: Path, record: str) -> None:
-    data, env = _eod_fixture(tmp_path)
-    _journal(data, "H0STCNT0", "09", [record])
-    result = _run_eod(env)
-    assert result.returncode == 1
-    assert "reason=invalid_sequence_key" in result.stdout
-    assert "C6 INFO" not in result.stdout
-
-
-def test_eod_q1_fails_on_partial_decompression(tmp_path: Path) -> None:
-    data, env = _eod_fixture(tmp_path)
-    _journal(data, "H0STCNT0", "09", [_record(1)])
-    env["ZSTD_RC"] = "1"
-    result = _run_eod(env)
-    assert result.returncode == 1
-    assert "reason=zstd_exit rc=1" in result.stdout
-    assert "C6 INFO" not in result.stdout
-
-
-def _ls_quote(seq: int, hotime: str, offer: str, bid: str, tot_ask: str, tot_bid: str) -> str:
-    import json
-
-    body = {
-        "hotime": hotime, "offerho1": offer, "bidho1": bid, "offerrem1": "10", "bidrem1": "10",
-        "totofferrem": tot_ask, "totbidrem": tot_bid,
-    }
-    raw = json.dumps({"header": {"tr_key": "005930"}, "body": body})
-    return json.dumps({"raw": raw, "conn_id": "a", "conn_seq": seq, "recv_wall_ns": 1763942400000000000})
-
-
-def _ls_quote_journal(data: Path, hour: str, records: list[str]) -> None:
-    directory = data / "l0/ls/krx/krx_after/H0STASP0/dt=2026-11-24"
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / f"{hour}.zst").write_text("\n".join(records) + "\n", encoding="utf-8")
-
-
-def _ls_quote_row(result: subprocess.CompletedProcess[str]) -> str:
-    rows = [line for line in result.stdout.splitlines() if "stream=ls/krx/krx_after/H0STASP0" in line and line.startswith("Q1 ")]
-    assert len(rows) == 1, result.stdout
-    return rows[0]
-
-
-def test_eod_q1_blank_transition_quotes_do_not_warn(tmp_path: Path) -> None:
-    data, env = _eod_fixture(tmp_path)
-    valid = [_ls_quote(seq, "160000", "100", "99", "100", "100") for seq in range(1, 101)]
-    blank = [_ls_quote(seq, "", "0", "0", "0", "0") for seq in range(101, 141)]
-    _ls_quote_journal(data, "09", valid + blank)
-    result = _run_eod(env)
-    assert result.returncode == 0, result.stderr
-    row = _ls_quote_row(result)
-    assert row.startswith("Q1 PASS ")
-    assert "evt_empty=0 blank=40" in row
-
-
-def test_eod_q1_empty_time_with_book_still_counts(tmp_path: Path) -> None:
-    data, env = _eod_fixture(tmp_path)
-    records = [_ls_quote(seq, "160000", "100", "99", "100", "100") for seq in range(1, 101)]
-    records.append(_ls_quote(101, "", "100", "99", "0", "0"))
-    _ls_quote_journal(data, "09", records)
-    result = _run_eod(env)
-    assert result.returncode == 0, result.stderr
-    row = _ls_quote_row(result)
-    assert row.startswith("Q1 WARN ")
-    assert "evt_empty=1 blank=0" in row
-
-
-def test_eod_q1_blank_malformed_total_is_parse_fail(tmp_path: Path) -> None:
-    data, env = _eod_fixture(tmp_path)
-    records = [_ls_quote(seq, "160000", "100", "99", "100", "100") for seq in range(1, 101)]
-    records.append(_ls_quote(101, "", "0", "0", "x", "0"))
-    _ls_quote_journal(data, "09", records)
-    result = _run_eod(env)
-    assert result.returncode == 0, result.stderr
-    row = _ls_quote_row(result)
-    assert "parse_fail=1" in row
-    assert "evt_empty=0 blank=0" in row
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Q3 PASS first" in result.stdout
 
 
 def test_eod_keeps_q2_fail_when_pq_execution_fails(tmp_path: Path) -> None:
@@ -801,22 +706,146 @@ def _run_q4_c5(tmp_path: Path, day: str) -> str:
     return result.stdout
 
 
-def test_q4_rewritten_older_partition_is_summarized_not_judged(tmp_path: Path) -> None:
+_SESSIONS = ("2026-12-03", "2026-12-04", "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11")
+
+
+def _sessions(data: Path, l0_days: tuple[str, ...] = ("2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11")) -> None:
+    # On 12-11 the cutoff is the 3rd newest L0 session before D (12-08), so this EOD first-built dt=2026-12-07.
+    for day in _SESSIONS:
+        (data / "calendar").mkdir(parents=True, exist_ok=True)
+        (data / "calendar" / f"dt={day}.json").write_text("{}", encoding="utf-8")
+    for day in l0_days:
+        (data / f"l0/kis/nxt/regular/H0STCNT0/dt={day}").mkdir(parents=True, exist_ok=True)
+
+
+def test_q4_judges_each_partition_once_at_first_build(tmp_path: Path) -> None:
     data = tmp_path / "app" / "data"
-    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-04.parquet", 3, footer_rows=3)
-    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-11.parquet", 3, footer_rows=3)
+    _sessions(data)
+    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-01.parquet", 3, footer_rows=3, status="WARN")
+    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-07.parquet", 3, footer_rows=3)
     out = _run_q4_c5(tmp_path, "2026-12-11")
     q4 = [line for line in out.splitlines() if line.startswith("Q4 ")]
-    assert [line for line in q4 if "part=" in line and "dt=2026-12-04" in line] == []
-    assert any("part=" in line and "dt=2026-12-11" in line for line in q4)
-    assert "Q4 INFO rewritten_older=1 rows_mismatch=0" in q4
+    assert [line for line in q4 if "part=" in line and "dt=2026-12-01" in line] == []
+    assert any(line.startswith("Q4 PASS part=") and "dt=2026-12-07" in line for line in q4)
+    assert "Q4 INFO first_build_day=2026-12-07 rewritten_older=1 rows_mismatch=0 rewritten_non_pass=1" in q4
 
 
 def test_q4_older_row_mismatch_warns(tmp_path: Path) -> None:
     data = tmp_path / "app" / "data"
-    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-07.parquet", 3, footer_rows=5)
+    _sessions(data)
+    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-04.parquet", 3, footer_rows=5)
     out = _run_q4_c5(tmp_path, "2026-12-11")
-    assert "Q4 WARN rewritten_older=1 rows_mismatch=1" in out.splitlines()
+    assert "Q4 WARN first_build_day=2026-12-07 rewritten_older=1 rows_mismatch=1 rewritten_non_pass=0" in out.splitlines()
+
+
+def test_q4_weekend_judges_nothing(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-07.parquet", 3, footer_rows=3)
+    out = _run_q4_c5(tmp_path, "2026-12-12")
+    assert not any("part=" in line for line in out.splitlines() if line.startswith("Q4 "))
+    assert "Q1 SKIP(weekend_no_eod)" in out.splitlines()
+
+
+def _write_counters(path: Path, counters: dict[str, object]) -> None:
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    meta = {b"krx_alpha.dq": json.dumps({"status": "PASS", "tick": {"rows": 1}}).encode()}
+    if counters:
+        meta[b"krx_alpha.l0_counters"] = json.dumps(counters).encode()
+    pq.write_table(pa.table({"symbol": ["005930"]}).replace_schema_metadata(meta), path)
+
+
+def _counters(**overrides: object) -> dict[str, object]:
+    base: dict[str, object] = {
+        "version": 1, "records": 140, "l0_files": 1, "l0_bytes": 7000, "parse_fail": 0, "dup_seq": 0, "seq_regress": 0,
+        "hour_mismatch": 0, "evt_empty": 0, "blank": 0, "out_win": 0, "px_le0": 0, "crossed": 0, "invalid_seq_key": 0,
+        "symbols": {"005930": 140},
+    }
+    base.update(overrides)
+    return base
+
+
+def _q1_rows(out: str, kind: str = "Q1 ") -> list[str]:
+    return [line for line in out.splitlines() if line.startswith(kind) and "stream=" in line]
+
+
+def test_q1_blank_transition_quotes_do_not_warn(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    _write_counters(data / "l1/ls/krx/krx_after/H0STASP0/dt=2026-12-07.parquet", _counters(blank=40))
+    rows = _q1_rows(_run_q4_c5(tmp_path, "2026-12-11"))
+    assert len(rows) == 1
+    assert rows[0].startswith("Q1 PASS stream=ls/krx/krx_after/H0STASP0 dt=2026-12-07 rec=140 B_per_rec=50 ")
+    assert "evt_empty=0 blank=40" in rows[0]
+
+
+def test_q1_empty_time_with_book_warns_and_malformed_total_is_parse_fail(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    _write_counters(data / "l1/ls/krx/krx_after/H0STASP0/dt=2026-12-07.parquet", _counters(evt_empty=1))
+    _write_counters(data / "l1/kis/krx/regular/H0STASP0/dt=2026-12-07.parquet", _counters(parse_fail=1))
+    rows = _q1_rows(_run_q4_c5(tmp_path, "2026-12-11"))
+    assert any(r.startswith("Q1 WARN stream=ls/krx/krx_after/H0STASP0") and "evt_empty=1 blank=0" in r for r in rows)
+    assert any(r.startswith("Q1 WARN stream=kis/krx/regular/H0STASP0") and "parse_fail=1" in r for r in rows)
+
+
+@pytest.mark.parametrize("field", ["dup_seq", "seq_regress", "invalid_seq_key"])
+def test_q1_sequence_faults_fail(tmp_path: Path, field: str) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    _write_counters(data / "l1/kis/krx/regular/H0STCNT0/dt=2026-12-07.parquet", _counters(**{field: 2}))
+    rows = _q1_rows(_run_q4_c5(tmp_path, "2026-12-11"))
+    assert rows[0].startswith("Q1 FAIL ")
+    assert f"{field}=2" in rows[0]
+
+
+def test_q1_reads_secondary_local_l1_and_reports_c6_against_that_days_plan(tmp_path: Path) -> None:
+    import json
+
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    _write_counters(
+        data / "l1_local/kis/krx/regular/H0STCNT0/dt=2026-12-07.parquet",
+        _counters(symbols={"005930": 50, "999999": 200}),
+    )
+    manifests = data / "manifest" / "regular_kis"
+    manifests.mkdir(parents=True)
+    acks = [{"symbol": s, "accepted": True} for s in ("005930", "000660")]
+    (manifests / "2026-12-07.krx.shard-00.json").write_text(json.dumps({"subscription_acks": acks}), encoding="utf-8")
+    out = _run_q4_c5(tmp_path, "2026-12-11")
+    assert _q1_rows(out)[0].startswith("Q1 PASS stream=kis/krx/regular/H0STCNT0 dt=2026-12-07 ")
+    assert _q1_rows(out, "C6 ") == [
+        "C6 INFO stream=kis/krx/regular/H0STCNT0 dt=2026-12-07 syms=2 planned=2 no_data=1 unplanned=1 thin_lt100=1"
+    ]
+
+
+def test_q1_missing_or_failed_counters_are_unknown_and_db_is_skipped(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    _write_counters(data / "l1/kis/krx/regular/H0STCNT0/dt=2026-12-07.parquet", {})
+    _write_counters(data / "l1/ls/krx/regular/H0STCNT0/dt=2026-12-07.parquet", {"version": 1, "error": "ValueError"})
+    _write_counters(data / "l1_local/db/krx/regular/H0STASP0/dt=2026-12-07.parquet", _counters(skipped="db_format"))
+    rows = _q1_rows(_run_q4_c5(tmp_path, "2026-12-11"))
+    assert "Q1 SKIP(db_format) stream=db/krx/regular/H0STASP0 dt=2026-12-07" in rows
+    assert "Q1 UNKNOWN stream=kis/krx/regular/H0STCNT0 dt=2026-12-07 reason=no_counters" in rows
+    assert "Q1 UNKNOWN stream=ls/krx/regular/H0STCNT0 dt=2026-12-07 reason=counters_error:ValueError" in rows
+
+
+def test_q1_skips_when_l0c_disabled(tmp_path: Path) -> None:
+    import sys
+
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    code = _p_eod_q4_c5_source(data, "2026-12-11")
+    result = subprocess.run(  # noqa: S603 - repository-owned probe code, fixed argv
+        [sys.executable, "-I", "-c", code], capture_output=True, text=True, env={"D": "2026-12-11", "L0C": "0"}, timeout=60, check=False
+    )
+    assert "Q1 SKIP(L0C=0)" in result.stdout.splitlines()
 
 
 def test_c5_news_title_uses_same_weekday_baseline(tmp_path: Path) -> None:
@@ -831,3 +860,10 @@ def test_c5_news_title_uses_same_weekday_baseline(tmp_path: Path) -> None:
     assert len(c5) == 1
     assert c5[0].startswith("C5 PASS ")
     assert "baseline=weekday" in c5[0]
+
+
+def test_q1_without_first_built_partition_is_unknown_not_silent(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    out = _run_q4_c5(tmp_path, "2026-12-11")
+    assert "Q1 UNKNOWN dt=2026-12-07 reason=no_first_build_partition" in out.splitlines()
