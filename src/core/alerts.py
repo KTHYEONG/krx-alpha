@@ -39,7 +39,6 @@ _NUMERIC_RE = re.compile(r"(?<![A-Za-z0-9_])[0-9][0-9\.,/:\-]*(?![A-Za-z0-9_])")
 _IDENTIFIER_RE = re.compile(r"(?<![A-Za-z0-9_])(?:shard|slot|venue)=[A-Za-z0-9:_-]{1,24}(?![A-Za-z0-9:_-])")
 _PAGE_IDENTIFIER_MAX_CHARS = 64
 _ALERT_KEY_MAX_CHARS = 200
-_ALERT_LEDGER_SCHEMA_VERSION = 2
 _DEGRADED_PID: int | None = None
 _DEGRADED_LOCK = threading.Lock()
 
@@ -314,11 +313,6 @@ class FileAlertLedger:
             self._note_degraded(exc)
             return _LedgerState(day=day.isoformat())
         try:
-            if isinstance(raw, dict) and type(raw.get("version")) is int and raw.get("version") == 1 and isinstance(raw.get("keys"), dict):
-                raw["version"] = _ALERT_LEDGER_SCHEMA_VERSION
-                for value in raw["keys"].values():
-                    if isinstance(value, dict):
-                        value.update(confirmed_count=value.get("count"), last_success_s=value.get("last_sent_s"))
             state = _LedgerState.model_validate(raw)
             dt.date.fromisoformat(state.day)
             if any(r.key not in state.keys for r in state.reservations.values()):
@@ -401,7 +395,6 @@ class PageKind(StrEnum):
     DISK_LOW = "disk_low"
     FEED_COVERAGE_HOLE = "feed_coverage_hole"
     KIS_PREFLIGHT_FAIL = "kis_preflight_fail"
-    STORE_MIGRATION = "store_migration"
     OFFLOAD_AUTH_EXPIRED = "offload_auth_expired"
     OFFLOAD_SETTINGS_MISSING = "offload_settings_missing"
     REPAIR_EXHAUSTED = "repair_exhausted"
@@ -478,11 +471,6 @@ PAGE_TEXTS: Mapping[PageKind, PageText] = MappingProxyType(
             "KIS 주 키 토큰 발급 실패",
             "LS 수집은 계속하나 KIS 의존 수집·보정은 중단",
             "지금 KIS 앱키 상태를 확인하고 재발급 (장 시작 전)",
-        ),
-        PageKind.STORE_MIGRATION: PageText(
-            "일봉 저장소 이관 실패로 세션 준비 중단",
-            "세션 준비를 중단(fail-closed)하고 대기",
-            "지금 레거시 저장소 파일을 점검하고 데몬 재기동 (장 시작 전)",
         ),
         PageKind.OFFLOAD_AUTH_EXPIRED: PageText(
             "원격 백업 인증 만료",

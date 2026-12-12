@@ -27,20 +27,12 @@ class DataPaths:
         return self.root / "bars" / "daily"
 
     @property
-    def legacy_bars_file(self) -> pathlib.Path:
-        return self.root / "bars" / "daily.parquet"
-
-    @property
     def market_map(self) -> pathlib.Path:
         return self.root / "market_map.json"
 
     @property
     def program_trades_dir(self) -> pathlib.Path:
         return self.root / "bars" / "program_trades"
-
-    @property
-    def legacy_program_trades_file(self) -> pathlib.Path:
-        return self.root / "bars" / "program_trades.parquet"
 
     @property
     def candidates(self) -> pathlib.Path:

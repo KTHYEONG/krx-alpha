@@ -80,7 +80,6 @@ from src.marketdata.market_sweep import shift_market_sweep_settings
 from src.marketdata.partitioned_store import (
     PartitionedStoreError,
     latest_partition_date,
-    migrate_single_file_store,
     scan_month_partitions,
 )
 from src.marketdata.service import BarsRefreshResult as BarsRefreshResult
@@ -387,14 +386,6 @@ def run_session_orchestration(
     paths = settings.paths
     # 단계마다 생존 신호를 보내 장전 준비가 길어져도 외부 감시가 멈춤으로 오판하지 않게 한다.
     tick = progress if progress is not None else (lambda: None)
-    # 이관 전 legacy 파일이 남아 있으면 빈 파티션에 90일 재백필이 조용히 진행되어
-    # 이력이 잘린 채 선정되고 다음 기동부터 모호 상태가 되므로 fail-closed 한다.
-    if paths.legacy_bars_file.exists():
-        logger.critical(
-            "[DAEMON] stage=orchestration status=FAIL reason=store_migration_pending",
-            extra=page(PageKind.STORE_MIGRATION),
-        )
-        return False
     # bars 갱신 실패는 기존 store 로 진행 가능하므로 도메인 예외만 흡수한다 (광역 포획 금지).
     try:
         auth_key = load_credentials(KrxCredentials).krx_openapi_key
@@ -5421,32 +5412,6 @@ class DaemonRunner:
             self._state.regular_nxt_circuit_alerted.clear()
 
 
-def _migrate_market_stores(paths: DataPaths) -> None:
-    """Migrate legacy single-file bars/program-trade stores to month partitions.
-
-    A failed migration only logs; orchestration then fails closed on the
-    missing partitioned store.
-    """
-    for name, legacy, root, keys in (
-        ("bars", paths.legacy_bars_file, paths.bars_daily_dir, ("date", "symbol")),
-        (
-            "program_trades",
-            paths.legacy_program_trades_file,
-            paths.program_trades_dir,
-            ("symbol", "date"),
-        ),
-    ):
-        try:
-            migrate_single_file_store(legacy, root, key_columns=keys, sort_columns=("symbol", "date"))
-        except PartitionedStoreError as exc:
-            logger.critical(
-                "[DATA] stage=store_migration status=FAIL store=%s reason=%s",
-                name,
-                str(exc),
-                extra=page(PageKind.STORE_MIGRATION),
-            )
-
-
 def run_collector_daemon(
     *,
     settings: CollectorSettings | None = None,
@@ -5541,10 +5506,8 @@ def run_collector_daemon(
         pinger.success()
         shutdown_logging()
 
-    # lifecycle 기록 직후부터 경계를 둔다: 이관·러너 생성 실패도 크래시로 보고되어야 한다.
+    # lifecycle 기록 직후부터 경계를 둔다: 러너 생성 실패도 크래시로 보고되어야 한다.
     try:
-        _migrate_market_stores(runtime.paths)
-
         runner = DaemonRunner(runtime=runtime, shutdown=shutdown, now=clock, sleep=sleeper)
         runner._run_id = run_id
         runner._pinger = pinger

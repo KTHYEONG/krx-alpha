@@ -428,10 +428,10 @@ def test_startup_failure_reported_as_crash(tmp_path, monkeypatch, caplog) -> Non
     _enable_liveness(monkeypatch)
     pings = _install_fake_pinger(monkeypatch, daemon_mod)
 
-    def _fail_migration(paths):
+    def _fail_runner(**kwargs):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(daemon_mod, "_migrate_market_stores", _fail_migration)
+    monkeypatch.setattr(daemon_mod, "DaemonRunner", _fail_runner)
     now = dt.datetime(2026, 9, 25, 12, 0, tzinfo=ZoneInfo("Asia/Seoul"))
 
     with caplog.at_level(logging.DEBUG), pytest.raises(OSError, match="No space left on device"):

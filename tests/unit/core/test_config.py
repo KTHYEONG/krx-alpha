@@ -12,7 +12,6 @@ def test_data_paths_derive_from_single_root() -> None:
 
     # Then: 모든 산출 경로가 단일 루트에서 파생된다
     assert paths.bars_daily_dir == pathlib.Path("var/krx/bars/daily")
-    assert paths.legacy_bars_file == pathlib.Path("var/krx/bars/daily.parquet")
     assert paths.market_map == pathlib.Path("var/krx/market_map.json")
     assert paths.candidates == pathlib.Path("var/krx/candidates.json")
     assert paths.journal_root == pathlib.Path("var/krx/l0")
@@ -614,7 +613,6 @@ def test_data_paths_program_trades_store_colocates_with_bars() -> None:
 
     paths = CollectorSettings(data_root=pathlib.Path("var/krx")).paths
     assert paths.program_trades_dir == pathlib.Path("var/krx/bars/program_trades")
-    assert paths.legacy_program_trades_file == pathlib.Path("var/krx/bars/program_trades.parquet")
 
 
 def test_snapshot_settings_default_index_intervals() -> None:

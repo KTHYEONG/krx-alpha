@@ -3,19 +3,14 @@
 from __future__ import annotations
 
 import datetime as dt
-import logging
 import os
 import pathlib
 import re
-import shutil
-from dataclasses import dataclass
 from typing import cast
 
 import polars as pl
 
 from src.core.errors import KrxAlphaError
-
-logger = logging.getLogger(__name__)
 
 _PARTITION_RE = re.compile(r"^(\d{4})-(\d{2})\.parquet$")
 _MONTH_FORMAT = "%Y-%m"
@@ -144,104 +139,3 @@ def latest_partition_date(root: pathlib.Path, *, date_column: str = "date") -> d
         "dt.date | None",
         pl.scan_parquet(newest).select(pl.col(date_column).max()).collect().item(),
     )
-
-
-@dataclass(frozen=True)
-class MigrationResult:
-    migrated: bool
-    rows: int
-    partitions: int
-
-
-def migrate_single_file_store(
-    legacy_file: pathlib.Path,
-    root: pathlib.Path,
-    *,
-    key_columns: tuple[str, ...],
-    sort_columns: tuple[str, ...],
-    date_column: str = "date",
-) -> MigrationResult:
-    """Split a legacy single-file store into month partitions, preserving rows.
-
-    Writes into a sibling temp dir, verifies total row count and distinct key
-    set against the legacy file, then renames the temp dir to ``root`` and the
-    legacy file to ``<name>.migrated``. The legacy file is never deleted.
-    """
-    legacy = pathlib.Path(legacy_file)
-    store = pathlib.Path(root)
-    try:
-        return _migrate(legacy, store, tuple(key_columns), tuple(sort_columns), date_column)
-    except OSError as exc:
-        # 디스크 부족·권한·rename 실패도 데몬을 죽이지 않고 fail-closed 경로(CRITICAL + 오케스트레이션 차단)로 보낸다.
-        raise PartitionedStoreError(f"migration filesystem error for {legacy}: {exc}") from exc
-
-
-def _migrate(
-    legacy: pathlib.Path,
-    store: pathlib.Path,
-    keys: tuple[str, ...],
-    order: tuple[str, ...],
-    date_column: str,
-) -> MigrationResult:
-    if not legacy.exists():
-        return MigrationResult(migrated=False, rows=0, partitions=0)
-    if _iter_partition_files(store):
-        raise PartitionedStoreError(f"ambiguous store state: {legacy} and partitions in {store}")
-    # 원본을 통째로 올리지 않고 월 단위 lazy 스캔으로 나눈다: 피크 메모리가 전체 이력이 아니라 한 달 분량에 비례한다.
-    source = pl.scan_parquet(legacy)
-    try:
-        schema_names = source.collect_schema().names()
-        months = (
-            source.select(pl.col(date_column).dt.strftime(_MONTH_FORMAT).unique().sort())
-            .collect(engine="streaming")
-            .to_series()
-            .to_list()
-            if date_column in schema_names
-            else []
-        )
-        legacy_rows = int(source.select(pl.len()).collect().item())
-    except Exception as exc:
-        raise PartitionedStoreError(f"legacy store unreadable at {legacy}: {exc}") from exc
-    if date_column not in schema_names:
-        raise PartitionedStoreError(f"legacy store missing date column {date_column!r}")
-    tmp_dir = store.parent / f".{store.name}.migrate-tmp"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir)
-    tmp_dir.mkdir(parents=True)
-    files: list[pathlib.Path] = []
-    for month in months:
-        first = dt.date.fromisoformat(f"{month}-01")
-        after = dt.date(first.year + (first.month // 12), first.month % 12 + 1, 1)
-        target = tmp_dir / f"{month}.parquet"
-        source.filter((pl.col(date_column) >= first) & (pl.col(date_column) < after)).sort(list(order)).collect().write_parquet(
-            target, compression="zstd"
-        )
-        files.append(target)
-    migrated = pl.concat([pl.scan_parquet(f) for f in files]) if files else None
-    migrated_rows = int(migrated.select(pl.len()).collect().item()) if migrated is not None else 0
-    if migrated_rows != legacy_rows:
-        raise PartitionedStoreError(f"migration row count mismatch: {migrated_rows} != {legacy_rows}")
-    if migrated is not None:
-        # 키 집합 비교는 polars anti-join 으로 한다: 146만 행을 Python tuple set 으로 만들면 1GiB 컨테이너가 OOM 된다.
-        legacy_keys = source.select(list(keys)).unique()
-        migrated_keys = migrated.select(list(keys)).unique()
-        missing = legacy_keys.join(migrated_keys, on=list(keys), how="anti", nulls_equal=True).select(pl.len()).collect(engine="streaming").item()
-        extra = migrated_keys.join(legacy_keys, on=list(keys), how="anti", nulls_equal=True).select(pl.len()).collect(engine="streaming").item()
-        if missing or extra:
-            raise PartitionedStoreError(f"migration key set mismatch: missing={missing} extra={extra}")
-    if store.exists():
-        # 이전에 중단된 upsert 가 남긴 *.tmp 만 있는 빈 store 는 정리하고, 그 밖의 내용은 fail-closed.
-        leftovers = list(store.iterdir())
-        if any(not (entry.is_file() and entry.name.endswith(".tmp")) for entry in leftovers):
-            raise PartitionedStoreError(f"unexpected content in {store}; refusing to migrate over it")
-        for entry in leftovers:
-            entry.unlink()
-        store.rmdir()
-    os.rename(tmp_dir, store)
-    legacy.rename(legacy.with_name(legacy.name + ".migrated"))
-    logger.info(
-        "[DATA] stage=store_migration status=OK rows=%d partitions=%d",
-        legacy_rows,
-        len(months),
-    )
-    return MigrationResult(migrated=True, rows=legacy_rows, partitions=len(months))

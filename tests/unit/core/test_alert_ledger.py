@@ -680,7 +680,7 @@ def test_dead_owner_reaping_preserves_successful_key_cap(tmp_path, monkeypatch, 
     assert set(_state(path)["keys"]) == {"kept"}
 
 
-def test_legacy_schema_migration_preserves_budget_and_cooldown(tmp_path, caplog) -> None:
+def test_version_one_ledger_is_replaced_like_any_unknown_version(tmp_path) -> None:
     path = tmp_path / "legacy.json"
     path.write_text(json.dumps({
         "version": 1, "day": DAY.isoformat(), "sent_today": 2,
@@ -688,16 +688,11 @@ def test_legacy_schema_migration_preserves_budget_and_cooldown(tmp_path, caplog)
     }), encoding="utf-8")
     limits = AlertLimits(cooldown_s=10, daily_cap=20, per_key_daily_cap=3, first_occurrence_reserve=0)
     shared = FileAlertLedger(path)
-    assert shared.reserve("k", day=DAY, now_s=109.0, limits=limits).suppressed_reason == "cooldown"
-    decision = shared.reserve("k", day=DAY, now_s=111.0, limits=limits)
+    decision = shared.reserve("k", day=DAY, now_s=109.0, limits=limits)
     assert decision.send is True
-    _commit(shared, "k", decision)
-    assert shared.reserve("k", day=DAY, now_s=200.0, limits=limits).suppressed_reason == "per_key_cap"
     data = _state(path)
     assert data["version"] == 2
-    assert data["sent_today"] == 3
-    assert data["keys"]["k"]["confirmed_count"] == 3
-    assert not [r for r in caplog.records if "status=DEGRADED" in r.getMessage()]
+    assert data["sent_today"] == 1
 
 
 @pytest.mark.parametrize("corruption", ["orphan", "timestamp", "count", "last", "total", "empty_total", "nan", "boolean", "extra"])
