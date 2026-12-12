@@ -168,6 +168,9 @@ PYEOF
   rmi)
     if [ "${FAKE_FAIL_RMI:-0}" = "1" ]; then echo "rmi failed" >&2; exit 1; fi
     ;;
+  builder)
+    exit "${FAKE_BUILDER_RC:-0}"
+    ;;
 esac
 exit 0
 """
@@ -306,3 +309,87 @@ def test_in_use_image_protected_with_real_docker_id_formats(
     assert "docker rmi repo-a:sha-0001" not in recorded
     assert "docker rmi repo-a:sha-0002" in recorded
     assert "protected=1" in capsys.readouterr().out
+
+
+def test_per_repository_keep_override(tmp_path: Path) -> None:
+    gc = _load_gc()
+    tags = [_tag(gc, "crypto", f"sha-{i:02d}", i) for i in range(1, 7)] + [
+        _tag(gc, "krx", f"sha-{i:02d}", i) for i in range(1, 7)
+    ]
+
+    doomed = gc.select_tag_removals(
+        tags,
+        repositories=frozenset({"crypto", "krx"}),
+        protected_image_ids=frozenset(),
+        keep=5,
+        keep_by_repo={"crypto": 2},
+    )
+
+    assert [(t.repository, t.tag) for t in doomed] == [
+        ("crypto", "sha-01"),
+        ("crypto", "sha-02"),
+        ("crypto", "sha-03"),
+        ("crypto", "sha-04"),
+        ("krx", "sha-01"),
+    ]
+
+
+def test_per_repository_keep_never_selects_protected(tmp_path: Path) -> None:
+    gc = _load_gc()
+    tags = [_tag(gc, "crypto", f"sha-{i:02d}", i) for i in range(1, 6)]
+    protected = frozenset({tags[0].image_id})
+
+    doomed = gc.select_tag_removals(
+        tags, repositories=frozenset({"crypto"}), protected_image_ids=protected, keep=5, keep_by_repo={"crypto": 1}
+    )
+
+    assert tags[0] not in doomed
+    assert tags[-1] not in doomed
+    assert len(doomed) == 3
+
+
+@pytest.mark.parametrize("value", ["crypto", "crypto=0", "crypto=-1", "=2", "crypto=two"])
+def test_repo_keep_rejects_malformed(value: str) -> None:
+    gc = _load_gc()
+
+    with pytest.raises(ValueError, match="--repo-keep"):
+        gc.parse_repo_keep([value])
+
+
+def test_repo_keep_parses_registry_paths() -> None:
+    gc = _load_gc()
+
+    assert gc.parse_repo_keep(["ghcr.io/kthyeong/crypto-pilot-live=2"]) == {"ghcr.io/kthyeong/crypto-pilot-live": 2}
+
+
+def test_builder_cache_pruned_after_image_prune(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    gc = _load_gc()
+    state_root = tmp_path / "state"
+    log = _install_fake_docker(tmp_path, monkeypatch, image_lines=_image_lines("repo-a", 3))
+
+    assert gc.main(["--repo", "repo-a", "--state-root", str(state_root)]) == 0
+
+    recorded = log.read_text(encoding="utf-8").splitlines()
+    assert "docker builder prune -f --filter until=168h" in recorded
+    assert recorded.index("docker image prune -f") < recorded.index("docker builder prune -f --filter until=168h")
+    assert "builder_prune=ok" in capsys.readouterr().out
+
+
+def test_builder_prune_failure_degrades(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    gc = _load_gc()
+    _install_fake_docker(tmp_path, monkeypatch, image_lines=_image_lines("repo-a", 3))
+    monkeypatch.setenv("FAKE_BUILDER_RC", "1")
+
+    assert gc.main(["--repo", "repo-a", "--state-root", str(tmp_path / "state")]) == 1
+    out = capsys.readouterr().out
+    assert "status=DEGRADED" in out
+    assert "failed=builder_prune" in out
+
+
+def test_dry_run_skips_builder_prune(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    gc = _load_gc()
+    log = _install_fake_docker(tmp_path, monkeypatch, image_lines=_image_lines("repo-a", 3))
+
+    assert gc.main(["--repo", "repo-a", "--state-root", str(tmp_path / "state"), "--dry-run"]) == 0
+    assert "builder prune" not in log.read_text(encoding="utf-8")
+    assert "builder_prune=skipped" in capsys.readouterr().out

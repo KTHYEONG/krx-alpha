@@ -2,7 +2,8 @@
 
 Runs on the VPS host (not in a container) under an exclusive image lock, so it
 never races an in-flight deploy pull. Untags superseded ``sha-*`` images while
-protecting every in-use image, then prunes dangling layers. Stdlib only.
+protecting every in-use image, then prunes dangling layers and build cache
+unused for longer than its age limit. Stdlib only.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import fcntl
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
@@ -47,25 +48,30 @@ def select_tag_removals(
     repositories: frozenset[str],
     protected_image_ids: frozenset[str],
     keep: int,
+    keep_by_repo: Mapping[str, int] | None = None,
 ) -> list[ImageTag]:
     """Return the sha-* tags that are safe to untag.
 
     Only tags whose repository is listed and whose tag starts with ``sha-``
-    are candidates. Per repository the newest ``keep`` by image ``created``
-    (ties broken by tag descending) are kept, and a tag whose image is
-    protected is never selected.
+    are candidates. Per repository the newest ``keep_by_repo[repo]`` (default
+    ``keep``) by image ``created`` (ties broken by tag descending) are kept,
+    and a tag whose image is protected is never selected.
     """
-    if keep < 1:
-        raise ValueError(f"keep must be >= 1, got {keep}")
+    overrides = dict(keep_by_repo or {})
+    for count in (keep, *overrides.values()):
+        if count < 1:
+            raise ValueError(f"keep must be >= 1, got {count}")
     by_repo: dict[str, list[ImageTag]] = {}
     for tag in tags:
         if tag.repository not in repositories or not tag.tag.startswith("sha-"):
             continue
         by_repo.setdefault(tag.repository, []).append(tag)
     doomed: list[ImageTag] = []
-    for repo_tags in by_repo.values():
+    for repo, repo_tags in by_repo.items():
         ordered = sorted(repo_tags, key=lambda item: (item.created, item.tag), reverse=True)
-        doomed.extend(item for item in ordered[keep:] if item.image_id not in protected_image_ids)
+        doomed.extend(
+            item for item in ordered[overrides.get(repo, keep) :] if item.image_id not in protected_image_ids
+        )
     return sorted(doomed, key=lambda item: (item.repository, item.tag))
 
 
@@ -81,6 +87,17 @@ def select_evidence_removals(files: Sequence[Path], *, keep: int) -> list[Path]:
         ordered = sorted(siblings, key=lambda item: item.name, reverse=True)
         doomed.extend(ordered[keep:])
     return sorted(doomed, key=lambda item: (item.parent.as_posix(), item.name))
+
+
+def parse_repo_keep(values: Sequence[str]) -> dict[str, int]:
+    """Parse ``REPO=N`` overrides; raises ValueError on a malformed entry or N < 1."""
+    overrides: dict[str, int] = {}
+    for value in values:
+        repo, sep, count = value.rpartition("=")
+        if not sep or not repo or not count.isdigit() or int(count) < 1:
+            raise ValueError(f"--repo-keep expects REPO=N with N >= 1, got {value!r}")
+        overrides[repo] = int(count)
+    return overrides
 
 
 def _parse_created(raw: str) -> dt.datetime:
@@ -177,6 +194,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Shared VPS image garbage collector.")
     parser.add_argument("--repo", action="append", required=True, help="Image repository to collect (repeatable).")
     parser.add_argument("--keep", type=int, default=5, help="Newest sha-* tags to keep per repository.")
+    parser.add_argument(
+        "--repo-keep", action="append", default=[], help="Per-repository override REPO=N (repeatable)."
+    )
+    parser.add_argument(
+        "--build-cache-max-age-h", type=int, default=168, help="Prune build cache unused for longer than this."
+    )
     parser.add_argument("--evidence-keep", type=int, default=20, help="Newest evidence files to keep per project.")
     parser.add_argument("--state-root", default="~/.local/state/vps-deploy")
     parser.add_argument("--lock-wait-s", type=float, default=1800)
@@ -188,6 +211,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise ValueError(f"--keep must be >= 1, got {keep}")
     if evidence_keep < 1:
         raise ValueError(f"--evidence-keep must be >= 1, got {evidence_keep}")
+    keep_by_repo = parse_repo_keep(list(args.repo_keep))
+    build_cache_max_age_h: int = args.build_cache_max_age_h
+    if build_cache_max_age_h < 1:
+        raise ValueError(f"--build-cache-max-age-h must be >= 1, got {build_cache_max_age_h}")
     repositories: list[str] = list(args.repo or [])
     dry_run: bool = bool(args.dry_run)
     state_root = Path(str(args.state_root)).expanduser()
@@ -215,6 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             repositories=repos,
             protected_image_ids=frozenset(protected),
             keep=keep,
+            keep_by_repo=keep_by_repo,
         )
         kept = len(candidates) - len(removals)
         failed: list[str] = []
@@ -228,6 +256,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     removed += 1
             if _run(["image", "prune", "-f"]).returncode != 0:
                 failed.append("prune")
+            # Build cache is never referenced by an image; an old entry only costs a cache miss on a local rebuild.
+            if _run(["builder", "prune", "-f", "--filter", f"until={build_cache_max_age_h}h"]).returncode != 0:
+                failed.append("builder_prune")
         evidence_removed = 0
         for files in _collect_evidence_files(state_root).values():
             for victim in select_evidence_removals(files, keep=evidence_keep):
@@ -239,16 +270,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                     continue
                 evidence_removed += 1
         elapsed = int(time.monotonic() - start)
+        builder = "skipped" if dry_run else ("failed" if "builder_prune" in failed else "ok")
         if failed:
             print(  # noqa: T201 - runner stdout protocol
                 f"[SYS] stage=image_gc status=DEGRADED removed_tags={removed} kept={kept}"
                 f" protected={len(protected)} evidence_removed={evidence_removed}"
-                f" failed={','.join(failed)} elapsed_s={elapsed}"
+                f" builder_prune={builder} failed={','.join(failed)} elapsed_s={elapsed}"
             )
             return 1
         print(  # noqa: T201 - runner stdout protocol
             f"[SYS] stage=image_gc status=OK removed_tags={removed} kept={kept}"
-            f" protected={len(protected)} evidence_removed={evidence_removed} elapsed_s={elapsed}"
+            f" protected={len(protected)} evidence_removed={evidence_removed}"
+            f" builder_prune={builder} elapsed_s={elapsed}"
         )
         return 0
 

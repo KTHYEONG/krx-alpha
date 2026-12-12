@@ -700,6 +700,7 @@ def test_gc_service_covers_all_repositories_and_alerts() -> None:
     assert "--repo ghcr.io/kthyeong/crypto-pilot-live" in service
     assert "--repo ghcr.io/kthyeong/k-closing-alpha" in service
     assert "--repo ghcr.io/kthyeong/k-stock-engine" in service
+    assert "--repo-keep ghcr.io/kthyeong/crypto-pilot-live=2" in service
     assert "OnFailure=kca-alert@%n.service" in service
     assert "Type=oneshot" in service
 
