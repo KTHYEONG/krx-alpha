@@ -125,7 +125,8 @@ jobs:
       group: deploy-or-vps
       cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 30 min deploy + up to 90 min waiting out another project's critical window (C3 gate --max-wait-s 5400).
+    timeout-minutes: 120
     # 배포 키(SSH_PRIVATE_KEY)는 production 환경 시크릿에만 있다: 소유자 승인 없이는 이 잡이 키를 받지 못한다.
     environment: production
     steps:
@@ -159,7 +160,7 @@ jobs:
           chmod 600 ~/.ssh/deploy_key
           ssh-keygen -l -f ~/.ssh/deploy_key
           printf '* %s\n' "$VPS_HOST_KEY" > ~/.ssh/known_hosts_vps
-          SSH_OPTS="-i $HOME/.ssh/deploy_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_vps -o ConnectTimeout=20"
+          SSH_OPTS="-i $HOME/.ssh/deploy_key -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_vps -o ConnectTimeout=20 -o ServerAliveInterval=60 -o ServerAliveCountMax=5"
 
           # 1. Stage: live 경로에는 쓰지 않고 스테이징에만 적재한다.
           STAGING_DIR=".deploy/staging/$GITHUB_SHA"
@@ -192,6 +193,8 @@ jobs:
           scp $SSH_OPTS deploy/host/vps_disk_watch.py "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/vps_disk_watch.py"
           scp $SSH_OPTS deploy/host/vps-disk-watch.service deploy/host/vps-disk-watch.timer "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
           scp $SSH_OPTS deploy/host/krx-l1-reencode.service deploy/host/krx-l1-reencode.timer "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
+          # 공용 호스트 계약 (C2 heavy-I/O 락 래퍼, C3 배포 창 게이트와 krx 창 파일)
+          scp $SSH_OPTS deploy/host/vps-heavy-io.sh deploy/host/vps_window_gate.py deploy/host/vps-windows/krx-alpha.json "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
 
           # 창별 운영 probe 스크립트 스테이징 (배포 커밋과 VPS 사본이 일치하도록 동일 경로 규칙 사용)
           scp $SSH_OPTS ops/probes/run_window.sh ops/probes/p_host.sh ops/probes/p_am.sh ops/probes/p_live.sh ops/probes/p_eod.sh ops/probes/p_week.sh "$REMOTE_USER@$HOST:~/krx-alpha/$STAGING_DIR/"
@@ -297,6 +300,14 @@ jobs:
           }
           validate_runtime_env "\$RUNTIME_ENV_FILE"
 
+          # C3: wait out other projects' critical windows before pulling or promoting anything (installed copy; absent = no-op).
+          vps_stage window_gate
+          window_gate_rc=0
+          if [ -x ~/.local/lib/vps-host/vps_window_gate.py ] || [ -f ~/.local/lib/vps-host/vps_window_gate.py ]; then python3 ~/.local/lib/vps-host/vps_window_gate.py --exclude-project krx-alpha --wait --max-wait-s 5400 || window_gate_rc=\$?; fi
+          if [ "\$window_gate_rc" -ne 0 ]; then
+            vps_fail "window_gate_rc\$window_gate_rc"
+          fi
+
           # 토큰은 러너에서 heredoc 본문(stdin)으로만 확장한다: ssh 명령 인자나 원격 환경변수에 싣지 않는다.
           vps_stage pull
           echo '$GHCR_PAT' | docker login ghcr.io -u '$GHCR_USER' --password-stdin
@@ -321,6 +332,11 @@ jobs:
           install -m 755 "\$STAGING_DIR/vps_image_gc.py" ~/krx-alpha/deploy/host/vps_image_gc.py.new && mv -f ~/krx-alpha/deploy/host/vps_image_gc.py.new ~/krx-alpha/deploy/host/vps_image_gc.py
           install -m 644 "\$STAGING_DIR/vps-image-gc.service" ~/.config/systemd/user/vps-image-gc.service.new && mv -f ~/.config/systemd/user/vps-image-gc.service.new ~/.config/systemd/user/vps-image-gc.service
           install -m 644 "\$STAGING_DIR/vps-image-gc.timer" ~/.config/systemd/user/vps-image-gc.timer.new && mv -f ~/.config/systemd/user/vps-image-gc.timer.new ~/.config/systemd/user/vps-image-gc.timer
+          # C3: krx-alpha owns the shared window gate and publishes its own windows (contract path, read by every repo's deploy).
+          mkdir -p ~/.local/lib/vps-host ~/.config/vps-windows
+          install -m 755 "\$STAGING_DIR/vps_window_gate.py" ~/.local/lib/vps-host/vps_window_gate.py.new && mv -f ~/.local/lib/vps-host/vps_window_gate.py.new ~/.local/lib/vps-host/vps_window_gate.py
+          install -m 644 "\$STAGING_DIR/krx-alpha.json" ~/.config/vps-windows/krx-alpha.json.new && mv -f ~/.config/vps-windows/krx-alpha.json.new ~/.config/vps-windows/krx-alpha.json
+          install -m 755 "\$STAGING_DIR/vps-heavy-io.sh" ~/krx-alpha/deploy/host/vps-heavy-io.sh.new && mv -f ~/krx-alpha/deploy/host/vps-heavy-io.sh.new ~/krx-alpha/deploy/host/vps-heavy-io.sh
           install -m 755 "\$STAGING_DIR/vps_disk_watch.py" ~/krx-alpha/deploy/host/vps_disk_watch.py.new && mv -f ~/krx-alpha/deploy/host/vps_disk_watch.py.new ~/krx-alpha/deploy/host/vps_disk_watch.py
           install -m 644 "\$STAGING_DIR/vps-disk-watch.service" ~/.config/systemd/user/vps-disk-watch.service.new && mv -f ~/.config/systemd/user/vps-disk-watch.service.new ~/.config/systemd/user/vps-disk-watch.service
           install -m 644 "\$STAGING_DIR/vps-disk-watch.timer" ~/.config/systemd/user/vps-disk-watch.timer.new && mv -f ~/.config/systemd/user/vps-disk-watch.timer.new ~/.config/systemd/user/vps-disk-watch.timer

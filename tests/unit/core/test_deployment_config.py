@@ -1052,3 +1052,47 @@ def test_l1_reencode_timer_installed() -> None:
     assert "systemctl --user enable --now krx-l1-reencode.timer" in workflow
     timer = Path("deploy/host/krx-l1-reencode.timer").read_text(encoding="utf-8")
     assert "OnCalendar=Sat *-*-* 10:00:00 Asia/Seoul" in timer
+
+
+def test_deploy_installs_window_gate_and_waits_before_pull() -> None:
+    from pathlib import Path
+
+    workflow = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
+    hook = (
+        "if [ -x ~/.local/lib/vps-host/vps_window_gate.py ] || [ -f ~/.local/lib/vps-host/vps_window_gate.py ]; "
+        "then python3 ~/.local/lib/vps-host/vps_window_gate.py --exclude-project krx-alpha --wait --max-wait-s 5400"
+    )
+
+    assert hook in workflow
+    assert "~/.local/lib/vps-host/vps_window_gate.py.new" in workflow
+    assert "~/.config/vps-windows/krx-alpha.json.new" in workflow
+    assert workflow.index("validate_runtime_env \"\\$RUNTIME_ENV_FILE\"") < workflow.index(hook)
+    assert workflow.index(hook) < workflow.index("vps_pull_verified ghcr.io/kthyeong/krx-collector")
+    assert workflow.index("vps_pull_verified ghcr.io/kthyeong/krx-collector") < workflow.index(
+        "~/.local/lib/vps-host/vps_window_gate.py.new"
+    )
+    assert 'vps_fail "window_gate_rc' in workflow
+
+
+def test_deploy_timeout_covers_window_gate_wait() -> None:
+    from pathlib import Path
+
+    import yaml
+
+    raw = yaml.safe_load(Path(".github/workflows/deploy.yml").read_text(encoding="utf-8"))
+
+    assert raw["jobs"]["deploy"]["timeout-minutes"] * 60 >= 5400 + 30 * 60
+
+
+def test_heavy_io_wrapper_staged_and_units_accept_deferred_exit() -> None:
+    from pathlib import Path
+
+    workflow = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
+    reencode = Path("deploy/host/krx-l1-reencode.service").read_text(encoding="utf-8")
+    backup = Path("deploy/host/krx-host-backup.service").read_text(encoding="utf-8")
+
+    assert "~/krx-alpha/deploy/host/vps-heavy-io.sh.new" in workflow
+    assert "ExecStart=%h/krx-alpha/deploy/host/vps-heavy-io.sh l1_reencode /usr/bin/docker exec" in reencode
+    assert "SuccessExitStatus=75" in reencode
+    assert "SuccessExitStatus=75" in backup
+    assert "RestartForceExitStatus=75" in backup

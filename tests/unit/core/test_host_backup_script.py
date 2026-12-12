@@ -48,6 +48,8 @@ def _base_env(tmp_path: Path, argv_log: Path) -> dict[str, str]:
             "RCLONE_BIN": str(fake_bin),
             "REMOTE_ROOT": "gdrive:test-root",
             "QUANT_GDRIVE_LOCK": str(tmp_path / "quant-gdrive.lock"),
+            "VPS_HEAVY_IO_LOCK": str(tmp_path / "vps-heavy-io.lock"),
+            "VPS_HEAVY_IO_WAIT_S": "5",
             "LOCK_WAIT_SEC": "5",
             "VERSION_RETENTION_DAYS": "30",
             "BACKUP_TODAY_UTC": "2026-09-23",
@@ -142,6 +144,56 @@ def test_held_lock_blocks_all_drive_calls(tmp_path) -> None:
 
     assert result.returncode == 75
     assert _read_argv(argv_log) == []
+
+
+def test_held_heavy_io_lock_defers_before_drive_lock(tmp_path) -> None:
+    import fcntl
+
+    argv_log = tmp_path / "argv.log"
+    env = _base_env(tmp_path, argv_log)
+    env["VPS_HEAVY_IO_WAIT_S"] = "1"
+    lock_path = Path(env["VPS_HEAVY_IO_LOCK"])
+    with open(lock_path, "w", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run(  # noqa: S603 - hermetic bash harness with fixed argv
+            ["bash", str(SCRIPT)],  # noqa: S607
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    assert result.returncode == 75
+    assert "status=heavy_io_busy" in result.stdout
+    assert _read_argv(argv_log) == []
+    # C2a: the Drive lock was never taken while waiting on heavy-io.
+    assert not Path(env["QUANT_GDRIVE_LOCK"]).exists()
+
+
+def test_heavy_io_lock_released_before_remote_prune(tmp_path) -> None:
+    argv_log = tmp_path / "argv.log"
+    env = _base_env(tmp_path, argv_log)
+    fake = Path(env["RCLONE_BIN"])
+    probe = tmp_path / "heavy_free_during_lsf"
+    fake.write_text(
+        fake.read_text(encoding="utf-8").replace(
+            'if [ "$cmd" = "lsf" ]; then\n',
+            'if [ "$cmd" = "lsf" ]; then\n'
+            f'  if flock -n "{env["VPS_HEAVY_IO_LOCK"]}" true; then touch "{probe}"; fi\n',
+        ),
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(  # noqa: S603 - hermetic bash harness with fixed argv
+        ["bash", str(SCRIPT)],  # noqa: S607
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert probe.exists()
 
 
 def test_failed_copy_still_prunes_and_exits_nonzero(tmp_path) -> None:

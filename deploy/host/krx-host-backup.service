@@ -12,6 +12,9 @@ TimeoutStartSec=4h
 Restart=on-failure
 RestartMode=direct
 RestartSec=30min
+# C1: 75 = lock busy (heavy-io or Drive) -> success for OnFailure, but still retried via RestartForceExitStatus.
+SuccessExitStatus=75
+RestartForceExitStatus=75
 # 락 경합·일시적 네트워크 실패는 최대 3회까지 30분 간격으로 재시도한다.
 # RestartMode=direct 로 최종 실패 때만 OnFailure 알림이 나간다.
 # rclone copy 는 멱등해서 재시도가 같은 UTC _versions 날짜 안에 머문다.

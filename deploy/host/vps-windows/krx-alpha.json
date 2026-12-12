@@ -1,0 +1,7 @@
+{
+  "project": "krx-alpha",
+  "windows": [
+    {"name": "market_open", "tz": "Asia/Seoul", "days": "weekdays", "start": "08:10", "end": "09:40"},
+    {"name": "market_close", "tz": "Asia/Seoul", "days": "weekdays", "start": "15:10", "end": "15:45"}
+  ]
+}

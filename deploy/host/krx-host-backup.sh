@@ -181,8 +181,23 @@ if ! mkdir -p "$KRX_HOST_STATE_DIR"; then
   exit 74
 fi
 
-exec 9>"$QUANT_GDRIVE_LOCK"
+# C2/C2a: the shared heavy-I/O lock is taken FIRST (before the Drive lock) and held only for the
+# local walk of the data copy; never acquired while the Drive lock is held.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=deploy/host/vps-heavy-io.sh
+source "$SCRIPT_DIR/vps-heavy-io.sh"
 SECONDS=0
+if ! vps_heavy_io_lock gdrive_backup 8 >> "$LOG_FILE"; then
+  hc_ping "start"
+  log "[SYS] stage=gdrive_backup project=krx-alpha step=heavy_io_lock status=heavy_io_busy rc=75"
+  if ! write_status 75 null null "$SECONDS"; then
+    log "[SYS] stage=gdrive_backup project=krx-alpha step=status status=failed"
+  fi
+  hc_ping "75"
+  exit 75
+fi
+
+exec 9>"$QUANT_GDRIVE_LOCK"
 if ! flock -w "$LOCK_WAIT_SEC" 9; then
   hc_ping "start"
   lock_wait_s="$SECONDS"
@@ -214,6 +229,8 @@ data_rc=0
   --backup-dir "$REMOTE_ROOT/_versions/$BACKUP_TODAY_UTC/data" \
   --exclude ".env*" --exclude "*.key" --exclude "*_key.txt" \
   --fast-list --transfers 4 -v || data_rc=$?
+flock -u 8
+exec 8>&-
 if [ "$data_rc" -eq 0 ]; then
   log "[SYS] stage=gdrive_backup project=krx-alpha step=data status=ok rc=0"
 else
