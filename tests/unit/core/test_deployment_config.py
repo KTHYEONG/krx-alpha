@@ -1105,6 +1105,15 @@ def test_heavy_io_wrapper_staged_and_units_accept_deferred_exit() -> None:
     assert "deploy/host/krx-l1-reencode.sh \"$REMOTE_USER@$HOST" in workflow
     assert "~/krx-alpha/deploy/host/krx-l1-reencode.sh.new" in workflow
     assert "SuccessExitStatus=75" in reencode
-    assert "SuccessExitStatus=75" in backup
-    assert "RestartForceExitStatus=75" in backup
+    assert "SuccessExitStatus=75" not in backup
+    assert "Restart=on-failure" in backup
     assert "SuccessExitStatus=75" in disk_watch
+
+
+def test_oneshot_units_avoid_settings_systemd_refuses() -> None:
+    from pathlib import Path
+
+    for unit in sorted(Path("deploy").rglob("*.service")):
+        text = unit.read_text(encoding="utf-8")
+        if "Type=oneshot" in text:
+            assert "RestartForceExitStatus=" not in text, f"{unit}: systemd refuses to load this on Type=oneshot"
