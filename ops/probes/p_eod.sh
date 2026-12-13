@@ -22,6 +22,10 @@ def jl(p):
 # LS-only open lag is vendor-side (12-07 probe: KIS/DB lag <=1.6 s while LS lagged 47 s); KIS gaps near the event mean a shared fault.
 PEER_WINDOW_S = 60.0
 VENDOR_GAP_MAX_S = 300.0  # a longer LS-only gap is an outage to drill, not open lag
+# clock_offset_ns is an SNTP median against a public pool; 7-9 ms is pool/path distance while chrony holds the
+# host within 0.1 ms, so only offsets that would distort second-level gap and latency metrics fail.
+CLOCK_WARN_MS = 20.0
+CLOCK_FAIL_MS = 50.0
 def overlaps_peer(start, end, peer):
     return peer is None or any(p0 - PEER_WINDOW_S < end and start < p1 + PEER_WINDOW_S for p0, p1 in peer)
 def kis_regular_gaps(day):
@@ -137,7 +141,7 @@ for g, fs in groups.items():
         elif g != "ls/krx/regular" and not m.get("writer_closed_at_ns"): bad.append(f"{os.path.basename(p)}:not_closed")
     syms[g] = {s for _, m in ms for s, _ in acked(m)}
     if g == "ls/krx/regular" and ms[0][1].get("candidates_rev") == cand.get("rev") and syms[g] != cs: bad.append(f"acked_syms!=candidates({len(syms[g])}/{len(cs)})")
-    v = "FAIL" if bad or un or off >= 5 else ("WARN" if boots > 1 or gapmax > 30 or vgap > VENDOR_GAP_MAX_S or late > (130 if g in ("kis/krx/regular", "kis/nxt/regular") else 10) else "PASS")
+    v = "FAIL" if bad or un or off >= CLOCK_FAIL_MS else ("WARN" if off >= CLOCK_WARN_MS or boots > 1 or gapmax > 30 or vgap > VENDOR_GAP_MAX_S or late > (130 if g in ("kis/krx/regular", "kis/nxt/regular") else 10) else "PASS")
     print(f"C3 {v} group={g} files={len(ms)} acked_syms={len(syms[g])} unacked={un} boots={boots} max_gap_s={gapmax:.1f} vendor_gap_s={vgap:.1f} own_stall_gaps={own} clock_ms={off:.3f} close_late_s={late:.1f} issues={bad or '-'}")
 for venue, suf in (("krx", ""), ("nxt", ".nxt")):
     u = jl(f"universe/aftermarket/{D}{suf}.json"); g = f"kis/{venue}/{'krx_after' if venue == 'krx' else 'nxt_after'}"
