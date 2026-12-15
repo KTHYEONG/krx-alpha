@@ -11,6 +11,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -21,6 +22,18 @@ from src.core.errors import KrxAlphaError
 from src.storage.layout import L0_REPO_PREFIX, L1_REPO_PREFIX, l0_partition_for_l1, l1_repo_path
 
 logger = logging.getLogger(__name__)
+
+_clock: Callable[[], float] = time.monotonic
+
+
+def _log_substep(step: str, started: float, **fields: object) -> None:
+    """One journal line per offload/purge sub-phase, in the key=value style of `eod_step_timing`."""
+    logger.info(
+        "[DATA] stage=substep_timing step=%s elapsed_s=%.1f%s",
+        step,
+        _clock() - started,
+        "".join(f" {key}={value}" for key, value in fields.items()),
+    )
 
 
 class RemoteArchiveError(KrxAlphaError):
@@ -108,6 +121,7 @@ class GDriveArchiver:
         self._idle_flags = [] if io_idle_timeout_s is None else ["--timeout", f"{io_idle_timeout_s:g}s"]
         self._progress: Callable[[], None] | None = None
         self._md5_cache: dict[pathlib.Path, tuple[int, int, str]] = {}
+        self._md5_cost = (0, 0, 0.0)  # (files, bytes, seconds) of cache-miss hashing, for substep_timing
 
     def bind_progress(self, progress: Callable[[], None] | None) -> None:
         """Report liveness after every rclone call so EOD never goes silent longer than one call."""
@@ -153,12 +167,15 @@ class GDriveArchiver:
         cached = self._md5_cache.get(local)
         if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns:
             return cached[2]
+        started = _clock()
         digest = hashlib.md5(usedforsecurity=False)
         with local.open("rb") as handle:
             while chunk := handle.read(_MD5_CHUNK):
                 digest.update(chunk)
         hexdigest = digest.hexdigest()
         self._md5_cache[local] = (st.st_size, st.st_mtime_ns, hexdigest)
+        files, size, seconds = self._md5_cost
+        self._md5_cost = (files + 1, size + st.st_size, seconds + (_clock() - started))
         return hexdigest
 
     def matches(self, remote: RemoteObject | None, local: pathlib.Path) -> bool:
@@ -317,10 +334,14 @@ class GDriveArchiver:
     def sync_l1_tree(self, local_root: pathlib.Path, *, progress: Callable[[], None] | None = None) -> SyncStats:
         """Batch-upload L1 objects not verified in size and md5; a failed object is retried once per file after the pass."""
         root = pathlib.Path(local_root)
+        started = _clock()
         objects = self.remote_objects(L1_REPO_PREFIX)
+        _log_substep("offload_l1_list", started, files=len(objects))
         stats = SyncStats()
         verified: set[str] = set()
         pending: list[tuple[pathlib.Path, str, int]] = []
+        started = _clock()
+        md5_before = self._md5_cost
         for pq in sorted(root.rglob("*.parquet")):
             try:
                 repo_path = self.repo_path_for(root, pq)
@@ -332,12 +353,22 @@ class GDriveArchiver:
             finally:
                 if progress is not None:
                     progress()
+        _log_substep(
+            "offload_l1_scan",
+            started,
+            files=stats.skipped_verified + len(pending),
+            md5_files=self._md5_cost[0] - md5_before[0],
+            md5_bytes=self._md5_cost[1] - md5_before[1],
+            md5_s=f"{self._md5_cost[2] - md5_before[2]:.1f}",
+        )
         listing = objects
         if pending:
+            started = _clock()
             self._copy_batch(
                 root, "l1", [pq.relative_to(root).as_posix() for pq, _, _ in pending], stage="rclone_offload"
             )
             listing = self.remote_objects(L1_REPO_PREFIX)
+            _log_substep("offload_l1_copy", started, files=len(pending))
         retry: list[tuple[pathlib.Path, str, int]] = []
         for pq, repo_path, local_size in pending:
             try:
@@ -373,6 +404,8 @@ class GDriveArchiver:
     def sync_manifest_tree(self, manifest_root: pathlib.Path) -> SyncStats:
         """Batch-upload manifests not verified in size and md5; a file still unverified after its retry raises."""
         root = pathlib.Path(manifest_root)
+        started = _clock()
+        md5_before = self._md5_cost
         objects = self.remote_objects("manifests/")
         stats = SyncStats()
         pending: list[tuple[pathlib.Path, str, int]] = []
@@ -402,6 +435,13 @@ class GDriveArchiver:
             if reason is not None:
                 raise RemoteArchiveError(f"manifest offload failed: {repo_path} {reason}")
             stats.uploaded += 1
+        _log_substep(
+            "offload_manifests",
+            started,
+            files=stats.skipped_verified + len(pending),
+            md5_files=self._md5_cost[0] - md5_before[0],
+            md5_s=f"{self._md5_cost[2] - md5_before[2]:.1f}",
+        )
         return stats
 
     def purge_superseded_l0(
@@ -422,6 +462,7 @@ class GDriveArchiver:
         Returns:
             Counts of purged, skipped_local_present, skipped_absent, failed partitions.
         """
+        started = _clock()
         stats = PurgeStats()
         l0_dirs = sorted(
             {l0_dir for path in verified_remote_l1 if (l0_dir := l0_partition_for_l1(path)) is not None}
@@ -432,7 +473,9 @@ class GDriveArchiver:
             for l0_dir in l0_dirs
             if l0_dir.startswith(L0_REPO_PREFIX) and not (base / l0_dir[len(L0_REPO_PREFIX) :]).exists()
         ]
+        list_started = _clock()
         remote_present = self._l0_remote_presence() if candidates else set()
+        list_s = _clock() - list_started
         for l0_dir in l0_dirs:
             try:
                 if not l0_dir.startswith(L0_REPO_PREFIX):
@@ -475,6 +518,14 @@ class GDriveArchiver:
             stats.skipped_local_present,
             stats.skipped_absent,
             stats.failed,
+        )
+        _log_substep(
+            "l0_purge",
+            started,
+            list_s=f"{list_s:.1f}",
+            candidates=len(candidates),
+            remote_paths="na" if remote_present is None else len(remote_present),
+            purged=stats.purged,
         )
         return stats
 

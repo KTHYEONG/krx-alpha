@@ -60,6 +60,29 @@ def test_dockerfile_keeps_uv_cache_out_of_image_and_runs_venv_python() -> None:
     assert '"uv", "run"' not in dockerfile
 
 
+def test_dockerfile_bakes_bytecode_without_enabling_runtime_writes() -> None:
+    from pathlib import Path
+
+    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+    lines = dockerfile.splitlines()
+    copy_idx = lines.index("COPY . .")
+    compile_idx = lines.index("RUN /app/.venv/bin/python -m compileall -q src")
+
+    assert "PYTHONDONTWRITEBYTECODE=1" in dockerfile
+    assert "UV_COMPILE_BYTECODE=1" in dockerfile
+    assert compile_idx > copy_idx
+    assert compile_idx < next(i for i, line in enumerate(lines) if line.startswith("CMD "))
+
+
+def test_dockerignore_keeps_host_bytecode_out_of_build_context() -> None:
+    from pathlib import Path
+
+    ignored = Path(".dockerignore").read_text(encoding="utf-8").splitlines()
+
+    assert "__pycache__" in ignored
+    assert "*.pyc" in ignored
+
+
 def test_compose_runs_collector_as_host_user() -> None:
     from pathlib import Path
 

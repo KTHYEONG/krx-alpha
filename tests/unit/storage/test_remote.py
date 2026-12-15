@@ -1664,3 +1664,123 @@ def test_read_tail_returns_exact_bytes_or_none() -> None:
     assert arc.read_tail("l1/a/dt=2026-01-05.parquet", 6) is None
     assert calls[0][0] == ["rclone", "cat", "--tail", "6", "gdrive:root/l1/a/dt=2026-01-05.parquet"]
     assert calls[0][1]["text"] is False
+
+
+def _substep_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "stage=substep_timing" in r.getMessage()]
+
+
+def _tick_clock(monkeypatch, step: float = 0.5) -> None:
+    import itertools
+
+    import src.storage.remote as remote_mod
+
+    ticks = itertools.count()
+    monkeypatch.setattr(remote_mod, "_clock", lambda: next(ticks) * step)
+
+
+def test_sync_l1_tree_logs_substep_timing_and_counts_only_cache_miss_md5(tmp_path, caplog, monkeypatch) -> None:
+    import json
+    import logging
+    from types import SimpleNamespace
+
+    from src.storage.remote import GDriveArchiver
+
+    _tick_clock(monkeypatch)
+    local = _write_l1(tmp_path, b"1234")
+    rel = _relative(local)
+    listed = json.dumps([{"Path": rel, "Size": 4, "IsDir": False, "Hashes": {"md5": _md5(b"1234")}}])
+    arc = GDriveArchiver(
+        remote_name="gdrive",
+        remote_path="x",
+        runner=lambda args, **kw: SimpleNamespace(returncode=0, stdout=listed, stderr=""),
+    )
+
+    with caplog.at_level(logging.INFO):
+        first = arc.sync_l1_tree(tmp_path)
+        second = arc.sync_l1_tree(tmp_path)
+
+    assert (first.skipped_verified, first.uploaded) == (1, 0)
+    assert (second.skipped_verified, second.uploaded) == (1, 0)
+    lines = _substep_lines(caplog)
+    assert [line.split(" elapsed_s=")[0] for line in lines] == [
+        "[DATA] stage=substep_timing step=offload_l1_list",
+        "[DATA] stage=substep_timing step=offload_l1_scan",
+    ] * 2
+    assert lines[0].endswith("files=1")
+    assert lines[1].endswith("files=1 md5_files=1 md5_bytes=4 md5_s=0.5")
+    assert lines[3].endswith("files=1 md5_files=0 md5_bytes=0 md5_s=0.0")
+
+
+def test_sync_l1_tree_logs_copy_substep_only_when_uploading(tmp_path, caplog, monkeypatch, fake_rclone) -> None:
+    import logging
+
+    from src.storage.remote import GDriveArchiver
+
+    _tick_clock(monkeypatch)
+    _write_l1(tmp_path, b"1234")
+
+    with caplog.at_level(logging.INFO):
+        stats = GDriveArchiver(fake_rclone.config).sync_l1_tree(tmp_path)
+
+    assert stats.uploaded == 1
+    steps = [line.split(" step=")[1].split(" ")[0] for line in _substep_lines(caplog)]
+    assert steps == ["offload_l1_list", "offload_l1_scan", "offload_l1_copy"]
+    assert _substep_lines(caplog)[2].endswith("files=1")
+
+
+def test_sync_manifest_tree_logs_one_substep_line(tmp_path, caplog, monkeypatch, fake_rclone) -> None:
+    import logging
+
+    from src.storage.remote import GDriveArchiver
+
+    _tick_clock(monkeypatch)
+    _write_manifests(tmp_path, ["a.json", "b.json"])
+
+    with caplog.at_level(logging.INFO):
+        stats = GDriveArchiver(fake_rclone.config).sync_manifest_tree(tmp_path)
+
+    assert stats.uploaded == 2
+    lines = _substep_lines(caplog)
+    assert len(lines) == 1
+    assert "step=offload_manifests " in lines[0]
+    assert "files=2 md5_files=" in lines[0]
+
+
+def test_purge_logs_substep_with_zero_listing_when_no_candidates(tmp_path, caplog, monkeypatch) -> None:
+    import logging
+
+    from src.storage.remote import GDriveArchiver
+
+    _tick_clock(monkeypatch)
+    arc = GDriveArchiver(remote_name="gdrive", remote_path="x", runner=lambda *a, **k: 1 / 0)
+
+    with caplog.at_level(logging.INFO):
+        stats = arc.purge_superseded_l0(set(), tmp_path / "l0")
+
+    assert stats.purged == 0
+    assert _substep_lines(caplog) == [
+        "[DATA] stage=substep_timing step=l0_purge elapsed_s=1.5 list_s=0.5 candidates=0 remote_paths=0 purged=0"
+    ]
+
+
+def test_purge_logs_listing_time_and_marks_failed_listing(tmp_path, caplog, monkeypatch) -> None:
+    import logging
+    from types import SimpleNamespace
+
+    from src.storage.remote import GDriveArchiver
+
+    _tick_clock(monkeypatch)
+    arc = GDriveArchiver(
+        remote_name="gdrive",
+        remote_path="x",
+        runner=lambda args, **kw: SimpleNamespace(returncode=1, stdout="", stderr="boom"),
+    )
+
+    with caplog.at_level(logging.INFO):
+        stats = arc.purge_superseded_l0({"l1/ls/krx/regular/H0STASP0/dt=2026-09-18.parquet"}, tmp_path / "l0")
+
+    assert stats.failed == 1
+    [line] = _substep_lines(caplog)
+    assert "step=l0_purge " in line
+    assert "candidates=1 remote_paths=na purged=0" in line

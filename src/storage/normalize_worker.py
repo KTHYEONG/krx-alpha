@@ -9,6 +9,7 @@ import logging
 import pathlib
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Sequence
 
 from src.core.config import CollectorSettings, DataQualitySettings, ObservabilitySettings, child_process_env
@@ -24,6 +25,21 @@ logger = logging.getLogger(__name__)
 EXIT_DATA_FAULT: int = 3
 EXIT_IO_FAULT: int = 4
 CHILD_MALLOC_CONF: str = "dirty_decay_ms:0,muzzy_decay_ms:0"
+_PROC_STATUS: str = "/proc/self/status"
+
+
+def _peak_rss_mb() -> str:
+    """Own-process RSS high-water mark in MiB, or "na" off Linux.
+
+    `VmHWM` rather than `getrusage(...).ru_maxrss`: a fork+exec child inherits the parent's high-water mark there.
+    """
+    try:
+        for line in pathlib.Path(_PROC_STATUS).read_text(encoding="ascii").splitlines():
+            if line.startswith("VmHWM:"):
+                return str(int(line.split()[1]) // 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return "na"
 
 
 def run_isolated_normalize(
@@ -113,6 +129,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if part_date is not None
             else (frozenset(), None)
         )
+        started = time.monotonic()
         rows = normalize_l0_partition(
             pathlib.Path(args.part),
             pathlib.Path(args.out),
@@ -128,6 +145,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     except L1NormalizationError as exc:
         print(json.dumps({"error": str(exc)}), flush=True)  # noqa: T201 - child stdout protocol, read by parent
         return EXIT_DATA_FAULT
+    logger.info(
+        "[DATA] stage=substep_timing step=normalize_worker elapsed_s=%.1f part=%s rows=%d cpu_s=%.1f peak_rss_mb=%s",
+        time.monotonic() - started,
+        str(args.part),
+        rows,
+        time.process_time(),
+        _peak_rss_mb(),
+    )
     print(json.dumps({"rows": rows}), flush=True)  # noqa: T201 - child stdout protocol, read by parent
     return 0
 

@@ -409,3 +409,61 @@ def test_worker_unparsable_partition_uses_standard_band(tmp_path, monkeypatch) -
     payload = json.loads(meta[b"krx_alpha.dq"].decode())
     assert payload["status"] == "FAIL"
     assert payload["tick"]["price_band_violation"] == 1
+
+
+def test_normalize_worker_logs_resource_line_before_stdout_payload(tmp_path, capsys, caplog) -> None:
+    import json
+    import logging
+    import re
+
+    import zstandard as zstd
+
+    from src.storage.normalize_worker import main
+
+    part = tmp_path / "l0" / "ls" / "H0STCNT0" / "dt=2026-09-01"
+    part.mkdir(parents=True)
+    rec = {"raw": "a", "recv_mono_ns": 1, "recv_wall_ns": 2, "conn_id": "ls-1", "conn_seq": 1, "vendor": "ls", "tr_id": "H0STCNT0"}
+    (part / "09.jsonl.zst").write_bytes(zstd.ZstdCompressor(level=3).compress((json.dumps(rec) + "\n").encode("utf-8")))
+
+    with caplog.at_level(logging.INFO):
+        assert main(["--part", str(part), "--out", str(tmp_path / "o.parquet")]) == 0
+
+    lines = [r.getMessage() for r in caplog.records if "stage=substep_timing" in r.getMessage()]
+    assert len(lines) == 1
+    assert re.fullmatch(
+        r"\[DATA\] stage=substep_timing step=normalize_worker elapsed_s=\d+\.\d part=\S+ rows=1 cpu_s=\d+\.\d peak_rss_mb=(\d+|na)",
+        lines[0],
+    )
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == {"rows": 1}
+
+
+def test_normalize_worker_resource_line_is_absent_on_data_fault(tmp_path, monkeypatch, caplog) -> None:
+    import logging
+
+    import src.storage.normalize_worker as worker_mod
+
+    def _fail(*args, **kwargs):
+        raise worker_mod.L1NormalizationError("boom")
+
+    monkeypatch.setattr(worker_mod, "normalize_l0_partition", _fail)
+    part = tmp_path / "dt=2026-09-01"
+    part.mkdir()
+
+    with caplog.at_level(logging.INFO):
+        assert worker_mod.main(["--part", str(part), "--out", str(tmp_path / "o.parquet")]) == worker_mod.EXIT_DATA_FAULT
+
+    assert not [r for r in caplog.records if "stage=substep_timing" in r.getMessage()]
+
+
+def test_peak_rss_mb_reads_vmhwm_not_inherited_rusage(tmp_path, monkeypatch) -> None:
+    import src.storage.normalize_worker as worker_mod
+
+    status = tmp_path / "status"
+    status.write_text("Name:\tpython\nVmPeak:\t 999999 kB\nVmHWM:\t  204800 kB\nVmRSS:\t  1000 kB\n", encoding="ascii")
+    monkeypatch.setattr(worker_mod, "_PROC_STATUS", str(status))
+    assert worker_mod._peak_rss_mb() == "200"
+
+    status.write_text("Name:\tpython\n", encoding="ascii")
+    assert worker_mod._peak_rss_mb() == "na"
+    monkeypatch.setattr(worker_mod, "_PROC_STATUS", str(tmp_path / "missing"))
+    assert worker_mod._peak_rss_mb() == "na"
