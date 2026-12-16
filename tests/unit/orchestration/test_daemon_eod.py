@@ -2947,3 +2947,110 @@ def test_post_market_eod_shared_deadline(tmp_path, monkeypatch) -> None:
     first_timeout = waits[0][2]
     assert first_timeout == daemon_mod.CHILD_STOP_TIMEOUT_S
     assert all(e[2] == 0.0 for e in waits[1:])
+
+
+def test_eod_writes_dq_report_before_offload(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+    import logging
+    import pathlib
+    from zoneinfo import ZoneInfo
+
+    from src.core.config import CollectorSettings
+    from src.orchestration import daemon as daemon_mod
+
+    monkeypatch.chdir(tmp_path)
+    settings = CollectorSettings(
+        data_root=pathlib.Path(tmp_path) / "data",
+        host_backup_status_path=_host_status_path(tmp_path),
+    )
+    order: list[str] = []
+    day = dt.date(2026, 9, 14)
+
+    class _Maintenance(int):
+        normalized_days = frozenset({day})
+        failed = 0
+        held = frozenset()
+
+    class _Offload:
+        verified_remote_l1 = frozenset()
+        l1 = type("S", (), {"uploaded": 0})()
+        purged = 0
+
+    def _build(d, **kw):
+        order.append(f"build:{d.isoformat()}")
+        if d != day:
+            raise AssertionError("unexpected day")
+        return "report"
+
+    def _write(report, **kw):
+        order.append(f"write:{report}")
+        return pathlib.Path("manifest/dq/2026-09-14.json")
+
+    def _offload(*a, **kw):
+        order.append("offload")
+        return _Offload()
+
+    monkeypatch.setattr(daemon_mod, "run_eod_maintenance", lambda *a, **kw: _Maintenance(0))
+    monkeypatch.setattr(daemon_mod, "build_day_dq_report", _build)
+    monkeypatch.setattr(daemon_mod, "write_day_dq_report", _write)
+    monkeypatch.setattr(daemon_mod, "run_eod_offload", _offload)
+    monkeypatch.setattr(daemon_mod, "run_eod_remote_l0_purge", lambda *a, **kw: None)
+    monkeypatch.setattr(daemon_mod, "check_session_reconciliation", lambda **kw: True)
+    monkeypatch.setattr(daemon_mod, "check_backup_freshness", lambda **kw: [])
+    eod_time = dt.datetime(2026, 9, 14, 15, 45, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+    _write_eod_host_status(settings, eod_time, 20)
+    with caplog.at_level(logging.INFO):
+        daemon_mod.run_collector_daemon(
+            settings=settings, sleep_fn=lambda s: None, max_cycles=1, now_fn=lambda: eod_time
+        )
+
+    assert order.index("write:report") < order.index("offload")
+    assert order.index("build:2026-09-14") < order.index("write:report")
+
+
+def test_eod_dq_report_failure_is_logged_and_eod_continues(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+    import logging
+    import pathlib
+    from zoneinfo import ZoneInfo
+
+    from src.core.config import CollectorSettings
+    from src.orchestration import daemon as daemon_mod
+
+    monkeypatch.chdir(tmp_path)
+    settings = CollectorSettings(
+        data_root=pathlib.Path(tmp_path) / "data",
+        host_backup_status_path=_host_status_path(tmp_path),
+    )
+    day = dt.date(2026, 9, 14)
+
+    class _Maintenance(int):
+        normalized_days = frozenset({day})
+        failed = 0
+        held = frozenset()
+
+    class _Offload:
+        verified_remote_l1 = frozenset()
+        l1 = type("S", (), {"uploaded": 0})()
+        purged = 0
+
+    offloaded: list[bool] = []
+
+    def _boom(*a, **kw):
+        raise RuntimeError("footer unreadable")
+
+    monkeypatch.setattr(daemon_mod, "run_eod_maintenance", lambda *a, **kw: _Maintenance(0))
+    monkeypatch.setattr(daemon_mod, "build_day_dq_report", _boom)
+    monkeypatch.setattr(daemon_mod, "run_eod_offload", lambda *a, **kw: offloaded.append(True) or _Offload())
+    monkeypatch.setattr(daemon_mod, "run_eod_remote_l0_purge", lambda *a, **kw: None)
+    monkeypatch.setattr(daemon_mod, "check_session_reconciliation", lambda **kw: True)
+    monkeypatch.setattr(daemon_mod, "check_backup_freshness", lambda **kw: [])
+    eod_time = dt.datetime(2026, 9, 14, 15, 45, 0, tzinfo=ZoneInfo("Asia/Seoul"))
+    _write_eod_host_status(settings, eod_time, 20)
+    with caplog.at_level(logging.INFO):
+        daemon_mod.run_collector_daemon(
+            settings=settings, sleep_fn=lambda s: None, max_cycles=1, now_fn=lambda: eod_time
+        )
+
+    assert "[DATA] stage=dq_report status=FAIL day=2026-09-14 error=footer unreadable" in caplog.text
+    assert offloaded == [True]

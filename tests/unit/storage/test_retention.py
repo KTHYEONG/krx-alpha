@@ -2040,3 +2040,36 @@ def test_session_cutoff_zero_retain_and_ignores_non_partition_entries(tmp_path) 
     ref = dt.date(2026, 11, 27)
     assert _session_cutoff(root, ref, 0) == ref
     assert _session_cutoff(root, ref, 1) == dt.date(2026, 11, 23)
+
+
+def test_prune_normalized_days_reports_fresh_only(tmp_path) -> None:
+    import datetime as dt
+    import json
+
+    import zstandard as zstd
+
+    from src.storage.retention import prune_old_journals
+
+    _fresh_reusable_pair(tmp_path)
+    stale = tmp_path / "l0" / "kis" / "H0STCNT0" / "dt=2026-09-02"
+    stale.mkdir(parents=True)
+    rec = {"raw": "a", "recv_mono_ns": 1, "recv_wall_ns": 2, "conn_id": "c1", "conn_seq": 1, "vendor": "kis", "tr_id": "H0STCNT0"}
+    (stale / "09.jsonl.zst").write_bytes(zstd.ZstdCompressor(level=3).compress((json.dumps(rec) + "\n").encode()))
+
+    def _normalizer(part, out_path):
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"l1")
+        return 1
+
+    stats = prune_old_journals(
+        tmp_path / "l0",
+        archive_root=tmp_path / "l1",
+        retain_days=3,
+        reference_date=dt.date(2026, 9, 8),
+        verified_remote_l1=None,
+        normalizer=_normalizer,
+        reuse_fresh_l1=True,
+    )
+
+    assert stats.reused == 1
+    assert stats.normalized_days == frozenset({dt.date(2026, 9, 2)})

@@ -71,6 +71,7 @@ class PruneStats(int):
     _reused: int
     _invalidated_remote_l1: frozenset[str]
     _held: frozenset[str]
+    _normalized_days: frozenset[dt.date]
 
     def __new__(
         cls,
@@ -81,6 +82,7 @@ class PruneStats(int):
         *,
         invalidated_remote_l1: AbstractSet[str] = frozenset(),
         held: AbstractSet[str] = frozenset(),
+        normalized_days: AbstractSet[dt.date] = frozenset(),
     ) -> PruneStats:
         obj = int.__new__(cls, deleted)
         obj._deleted = int(deleted)
@@ -89,6 +91,7 @@ class PruneStats(int):
         obj._reused = int(reused)
         obj._invalidated_remote_l1 = frozenset(invalidated_remote_l1)
         obj._held = frozenset(held)
+        obj._normalized_days = frozenset(normalized_days)
         return obj
 
     @property
@@ -116,6 +119,11 @@ class PruneStats(int):
     def held(self) -> frozenset[str]:
         """L1 repo paths whose deletion was held by the repair gate."""
         return self._held
+
+    @property
+    def normalized_days(self) -> frozenset[dt.date]:
+        """Dates of partitions normalized by this call; reused L1 partitions are excluded."""
+        return self._normalized_days
 
 
 def _reusable_l1_rows(part: pathlib.Path, out_path: pathlib.Path) -> int | None:
@@ -272,6 +280,7 @@ def prune_old_journals(
     reused = 0
     invalidated_remote_l1: set[str] = set()
     held: set[str] = set()
+    normalized_days: set[dt.date] = set()
     journal_base = pathlib.Path(str(journal_root))
     cutoff = _session_cutoff(journal_base, ref, retain_days)
     archive_base = pathlib.Path(str(archive_root)) if not isinstance(archive_root, pathlib.Path) else archive_root
@@ -375,6 +384,7 @@ def prune_old_journals(
                     failed += 1
                     continue
             normalized += 1
+            normalized_days.add(part_date)
             if reuse_fresh_l1:
                 # Remote verification predates this rewrite and cannot justify deletion.
                 continue
@@ -397,6 +407,7 @@ def prune_old_journals(
         reused,
         invalidated_remote_l1=invalidated_remote_l1,
         held=held,
+        normalized_days=normalized_days,
     )
 
 

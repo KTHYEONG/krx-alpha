@@ -867,3 +867,56 @@ def test_q1_without_first_built_partition_is_unknown_not_silent(tmp_path: Path) 
     _sessions(data)
     out = _run_q4_c5(tmp_path, "2026-12-11")
     assert "Q1 UNKNOWN dt=2026-12-07 reason=no_first_build_partition" in out.splitlines()
+
+
+def _write_dq_report(data: Path, day: str, partitions: list[dict[str, object]]) -> None:
+    import json
+
+    path = data / "manifest" / "dq" / f"{day}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"day": day, "grade": "WARN", "partitions": partitions}), encoding="utf-8")
+
+
+def _dq_entry(root: str, part: str, grade: str, **counts: int) -> dict[str, object]:
+    return {
+        "part": part, "root": root, "vendor": part.split("/")[0], "grade": grade,
+        "loss": {"cross_conn": 0, "source": counts.get("source", 0), "ours": counts.get("ours", 0), "unattributed": 0},
+        "regression": {"reorder": 0, "other": 0}, "info": [], "warn": [], "legacy": False,
+    }
+
+
+def test_q4_uses_report_grade(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    part = "kis/nxt/regular/H0STCNT0/dt=2026-12-07.parquet"
+    _write_parquet(data / "l1" / part, 3, footer_rows=3, status="WARN")
+    _write_dq_report(data, "2026-12-07", [_dq_entry("l1", part, "INFO", source=1)])
+    out = _run_q4_c5(tmp_path, "2026-12-11")
+    assert (
+        f"Q4 INFO part={part} rows=3 footer_rows=3 loss=cross_conn:0,source:1,ours:0,unattributed:0 "
+        "regression=reorder:0,other:0 info=- warn=-"
+    ) in out.splitlines()
+
+
+def test_q4_report_missing_warns(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    _write_parquet(data / "l1/kis/nxt/regular/H0STCNT0/dt=2026-12-07.parquet", 3, footer_rows=3)
+    out = _run_q4_c5(tmp_path, "2026-12-11")
+    assert "Q4 WARN dq_report_missing day=2026-12-07" in out.splitlines()
+    assert any(line.startswith("Q4 PASS part=") and line.endswith("report=missing") for line in out.splitlines())
+
+
+def test_q4_l1_local_lines(tmp_path: Path) -> None:
+    data = tmp_path / "app" / "data"
+    _sessions(data)
+    part = "kis/nxt/regular/H0STCNT0/dt=2026-12-07.parquet"
+    _write_parquet(data / "l1" / part, 3, footer_rows=3)
+    _write_dq_report(data, "2026-12-07", [
+        _dq_entry("l1", part, "PASS"),
+        _dq_entry("l1_local", part, "WARN", ours=2),
+    ])
+    out = _run_q4_c5(tmp_path, "2026-12-11")
+    assert any(
+        line.startswith(f"Q4 WARN part=l1_local/{part} loss=") for line in out.splitlines()
+    )

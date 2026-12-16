@@ -19,6 +19,7 @@ LAYER_RANK: dict[str, int] = {
     "src/storage/secondary_patch.py": 2,
     "src/storage/remote.py": 2,
     "src/storage/quality.py": 2,
+    "src/storage/dq_report.py": 2,
     "src/universe/ipc.py": 2,
     "src/realtime/manifest.py": 2,
     "src/execution/risk.py": 2,

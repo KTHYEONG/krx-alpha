@@ -156,6 +156,7 @@ from src.realtime.ls_limits import prioritize_ls_pairs
 from src.realtime.ls_sharding import LsShard, ls_priority_order, plan_ls_shards
 from src.realtime.manifest import SessionManifest
 from src.realtime.streamer import aftermarket_open_time
+from src.storage.dq_report import build_day_dq_report, write_day_dq_report
 from src.storage.feed_quality import digest_lines as feed_digest_lines
 from src.storage.feed_quality import feed_health_archive_dir
 from src.storage.l0_audit import AuditStatus, SessionAudit, derive_session_audit, write_session_audit
@@ -756,6 +757,14 @@ def _run_eod_housekeeping(
                     data_paths=paths,
                     **_kw,  # type: ignore[arg-type]
                 )
+                for day in sorted(getattr(deleted, "normalized_days", frozenset())):
+                    try:
+                        write_day_dq_report(
+                            build_day_dq_report(day, archive_root=paths.archive_root, l1_local_root=paths.l1_local_root),
+                            manifest_dir=paths.manifest_dir,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - the DQ report is advisory; EOD must continue
+                        logger.warning("[DATA] stage=dq_report status=FAIL day=%s error=%s", day.isoformat(), exc)
             if getattr(deleted, "failed", 0) > 0:
                 maintenance_ok = False
             held_paths.update(getattr(deleted, "held", frozenset()))

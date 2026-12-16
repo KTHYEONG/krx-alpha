@@ -258,6 +258,15 @@ _l0d = sorted({x.split("dt=")[1] for x in glob.glob("/app/data/l0/*/*/*/*/dt=*")
 l1_cut = _l0d[2] if len(_l0d) >= 3 else (dt.date.fromisoformat(D) - dt.timedelta(days=3)).isoformat()
 F = max((x[-15:-5] for x in glob.glob("/app/data/calendar/dt=*.json") if x[-15:-5] < l1_cut), default=None)
 eod_day = dt.date.fromisoformat(D).weekday() < 5
+def _dq_items(v):
+    return ",".join(v) if v else "-"
+def _dq_map(m, keys):
+    return ",".join(f"{k}:{m.get(k, 0)}" for k in keys)
+dq_report = None
+if eod_day and F:
+    try: dq_report = json.load(open(f"/app/data/manifest/dq/{F}.json")).get("partitions", [])
+    except (OSError, ValueError): dq_report = None
+first_built = 0
 rewritten_older = rows_mismatch = rewritten_non_pass = 0
 for f in sorted(glob.glob("/app/data/l1/*/*/*/H0*/dt=*.parquet")):
     if os.path.getmtime(f) < t0: continue
@@ -265,7 +274,18 @@ for f in sorted(glob.glob("/app/data/l1/*/*/*/H0*/dt=*.parquet")):
     if not (eod_day and F and f.endswith(f"dt={F}.parquet")):
         rewritten_older += 1; rows_mismatch += int(t.get("rows") != n); rewritten_non_pass += int(dq.get("status", "PASS") != "PASS")
         continue
-    print(f"Q4 {dq.get('status', 'NONE') if dq.get('status') in ('PASS', 'WARN', 'FAIL') else 'UNKNOWN'} part={f.split('/l1/')[1]} rows={n} footer_rows={t.get('rows')} nonzero={ {k: x for k, x in t.items() if x and k != 'rows'} } reasons={dq.get('reasons') or '-'}")
+    first_built += 1
+    rel = f.split('/l1/')[1]
+    e = next((p for p in dq_report if p["root"] == "l1" and p["part"] == rel), None) if dq_report is not None else None
+    if e is None:
+        print(f"Q4 {dq.get('status', 'NONE') if dq.get('status') in ('PASS', 'WARN', 'FAIL') else 'UNKNOWN'} part={rel} rows={n} footer_rows={t.get('rows')} nonzero={ {k: x for k, x in t.items() if x and k != 'rows'} } reasons={dq.get('reasons') or '-'} report=missing")
+        continue
+    print(f"Q4 {e['grade']} part={rel} rows={n} footer_rows={t.get('rows')} loss={_dq_map(e['loss'], ('cross_conn', 'source', 'ours', 'unattributed'))} regression={_dq_map(e['regression'], ('reorder', 'other'))} info={_dq_items(e['info'])} warn={_dq_items(e['warn'])}")
+for p in dq_report or []:
+    if p["root"] == "l1_local":
+        print(f"Q4 {p['grade']} part=l1_local/{p['part']} loss={_dq_map(p['loss'], ('cross_conn', 'source', 'ours', 'unattributed'))} regression={_dq_map(p['regression'], ('reorder', 'other'))} warn={_dq_items(p['warn'])}")
+if eod_day and F and dq_report is None and first_built:
+    print(f"Q4 WARN dq_report_missing day={F}")
 print(f"Q4 {'WARN' if rows_mismatch else 'INFO'} first_build_day={(F or '-') if eod_day else '-'} rewritten_older={rewritten_older} rows_mismatch={rows_mismatch} rewritten_non_pass={rewritten_non_pass}")
 def acked_syms(day, g):
     fs = {"ls/krx/regular": [f"/app/data/manifest/{day}.json", *glob.glob(f"/app/data/manifest/ls/{day}.krx.shard-*.json")], "kis/krx/regular": glob.glob(f"/app/data/manifest/regular_kis/{day}.krx.shard-*.json"),
