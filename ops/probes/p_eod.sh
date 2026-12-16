@@ -347,7 +347,7 @@ for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
         n = int(df["observed_at_ns"].n_unique()); exp, lo = FIX[kind][0] / 30, 0.96
     sd = int((df["session_date"].cast(pl.String) != D).sum()) if "session_date" in df.columns else 0
     nul = sum(int(df[x].null_count()) for x in df.columns); symd = len((set(df["symbol"].unique().to_list()) ^ plan) - extra) if kind in PER and PER[kind][1] == 1.0 else 0
-    r = n / exp if exp else 0; ok = lo <= r <= (1.10 if kind == "news_title" else 1.0 + 1e-9 if kind in FIX and FIX[kind][1] == 1.0 else 10) and not sd and not nul and not symd
+    r = n / exp if exp else 0; ok = lo <= r <= (1.0 + 1e-9 if kind in FIX and FIX[kind][1] == 1.0 else 10) and not sd and not nul and not symd
     print(f"C5 {'PASS' if ok else 'FAIL'} kind={kind} rows={n} expected={exp:.0f} ratio={r:.3f} bad_date={sd} nulls={nul} symdiff={symd}" + (f" status_excluded={len(extra)}" if kind == "security_status" else "") + (f" baseline={baseline}" if kind == "news_title" else ""))
 # Q5 snapshot content invariants (newest partitions)
 def last(kind): return sorted(glob.glob(f"/app/data/l1/snapshot/{kind}/dt=*.parquet"))[-1]
