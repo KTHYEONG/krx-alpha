@@ -77,6 +77,9 @@ jobs:
       - name: Sync dependencies
         run: uv sync --frozen
 
+      - name: Type check
+        run: uv run mypy src
+
       - name: Run test suite
         run: uv run pytest -q -n auto
 
