@@ -389,7 +389,7 @@ def normalize_l0_partition(
             if tick_summary is not None:
                 quality = tick_summary
                 dq_log(
-                    "[DATA] stage=quality tr_id=%s vendor=%s rows=%d decode_fail=%d zero_volume=%d price_band_violation=%d cum_volume_regression=%d schema_disagree=%d tick_loss=%d lost_volume=%d part=%s listing_symbols=%d status=%s reasons=%s",
+                    "[DATA] stage=quality tr_id=%s vendor=%s rows=%d decode_fail=%d zero_volume=%d price_band_violation=%d cum_volume_regression=%d schema_disagree=%d tick_loss=%d lost_volume=%d tick_loss_cross_conn=%d cum_volume_regression_reorder=%d loss_gaps=%d part=%s listing_symbols=%d status=%s reasons=%s",
                     stream_name,
                     vendor_label,
                     quality.rows,
@@ -400,6 +400,9 @@ def normalize_l0_partition(
                     quality.schema_disagree,
                     quality.tick_loss,
                     quality.lost_volume,
+                    quality.tick_loss_cross_conn,
+                    quality.cum_volume_regression_reorder,
+                    len(quality.loss_gaps),
                     str(part),
                     len(listing_symbols),
                     verdict.status.value,

@@ -50,6 +50,7 @@ _QUOTE_LEVELS: int = 10
 _QUOTE_CHUNK_ROWS: int = 20_000
 _TICK_CHUNK_ROWS: int = 20_000
 _TICK_CONN_KEY: str = "conn_id"
+_EVENT_TIME_COLUMN: str = "exchange_event_time"
 _BUCKET_HASH_SEED: int = 0x9E3779B1
 _LEGACY_AUCTION_HOTIME_WINDOWS: tuple[tuple[int, int], ...] = ((83000, 90000), (152000, 153000))
 _AUCTION_PHASES: tuple[str, ...] = (MarketPhase.OPENING_AUCTION.value, MarketPhase.CLOSING_AUCTION.value)
@@ -85,6 +86,16 @@ _QUOTE_BODY_FIELDS: tuple[str, ...] = (
 
 
 @dataclass(frozen=True)
+class LossGap:
+    shcode: str
+    conn_id: str
+    lo: int
+    hi: int
+    v1: int
+    event_time: str | None
+
+
+@dataclass(frozen=True)
 class TickQualitySummary:
     rows: int
     decode_fail: int
@@ -94,6 +105,10 @@ class TickQualitySummary:
     schema_disagree: int
     tick_loss: int
     lost_volume: int
+    tick_loss_cross_conn: int = 0
+    cum_volume_regression_reorder: int = 0
+    loss_gaps: tuple[LossGap, ...] = ()
+    loss_gaps_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,7 +141,7 @@ class DqVerdict:
 
     def to_metadata(self) -> dict[str, str]:
         """Serialize into parquet footer key-value metadata under key ``krx_alpha.dq``."""
-        payload = {
+        payload: dict[str, object] = {
             "quote": None if self.quote is None else {
                 "crossed_book": self.quote.crossed_book,
                 "decode_fail": self.quote.decode_fail,
@@ -146,9 +161,16 @@ class DqVerdict:
                 "rows": self.tick.rows,
                 "schema_disagree": self.tick.schema_disagree,
                 "tick_loss": self.tick.tick_loss,
+                "tick_loss_cross_conn": self.tick.tick_loss_cross_conn,
+                "cum_volume_regression_reorder": self.tick.cum_volume_regression_reorder,
                 "zero_volume": self.tick.zero_volume,
             },
         }
+        if self.tick is not None:
+            payload["loss_gaps"] = [
+                [g.shcode, g.conn_id, g.lo, g.hi, g.v1, g.event_time] for g in self.tick.loss_gaps
+            ]
+            payload["loss_gaps_truncated"] = self.tick.loss_gaps_truncated
         if self.skipped:
             payload["skipped"] = list(self.skipped)
         return {DQ_METADATA_KEY: json.dumps(payload, sort_keys=True)}
@@ -229,13 +251,21 @@ def _split_by_vendor(chunk: pl.DataFrame) -> dict[str, pl.DataFrame]:
 
 
 def _decode_tick_chunk_mixed(chunk: pl.DataFrame) -> pl.DataFrame:
-    # Vendor tick decoders are 1:1 per row, so the connection id is carried positionally.
+    # Vendor tick decoders are 1:1 per row, so the connection id and event time are carried positionally.
     return pl.concat([
         _VENDOR_DECODERS[vendor][0](part).with_columns(
-            _connection_key(part), pl.lit(vendor not in _NO_CUMULATIVE_VENDORS).alias(_CUM_APPLICABLE_COLUMN)
+            _connection_key(part),
+            pl.lit(vendor not in _NO_CUMULATIVE_VENDORS).alias(_CUM_APPLICABLE_COLUMN),
+            *_event_time_column(part),
         )
         for vendor, part in _split_by_vendor(chunk).items()
     ])
+
+
+def _event_time_column(part: pl.DataFrame) -> list[pl.Series]:
+    if _EVENT_TIME_COLUMN not in part.columns:
+        return []
+    return [part.get_column(_EVENT_TIME_COLUMN).cast(pl.String).alias(_EVENT_TIME_COLUMN)]
 
 
 def _connection_key(part: pl.DataFrame) -> pl.Series:
@@ -333,6 +363,7 @@ def _summarize_tick_fields(
         .then(pl.col("vol_delta") - pl.col("cvolume"))
         .otherwise(0),
     )
+    reorder, cross_conn, gaps, gaps_truncated = _classify_delivery_anomalies(flagged, series=series, settings=settings)
     return TickQualitySummary(
         rows=rows,
         decode_fail=int(flagged["dq_decode_fail"].sum()),
@@ -342,6 +373,70 @@ def _summarize_tick_fields(
         schema_disagree=int(flagged["dq_schema_disagree"].sum()),
         tick_loss=int(flagged["dq_tick_loss"].sum()),
         lost_volume=int(flagged["lost_volume"].sum()),
+        tick_loss_cross_conn=cross_conn,
+        cum_volume_regression_reorder=reorder,
+        loss_gaps=gaps,
+        loss_gaps_truncated=gaps_truncated,
+    )
+
+
+def _classify_delivery_anomalies(
+    flagged: pl.DataFrame,
+    *,
+    series: list[str],
+    settings: DataQualitySettings,
+) -> tuple[int, int, tuple[LossGap, ...], bool]:
+    """Split regressions into vendor reorders and tick losses into cross-connection covered vs uncovered gaps.
+
+    Returns (reorder_count, cross_conn_count, uncovered_gaps_sorted_capped, truncated).
+    """
+    conn = pl.col(_TICK_CONN_KEY) if _TICK_CONN_KEY in flagged.columns else pl.lit("")
+    event_time = pl.col(_EVENT_TIME_COLUMN).cast(pl.String) if _EVENT_TIME_COLUMN in flagged.columns else pl.lit(None, dtype=pl.String)
+    recv_gap_ns = pl.col("recv_wall_ns") - pl.col("recv_wall_ns").shift(1).over(series)
+    duplicated = pl.len().over([*series, "volume"]) > 1
+    reorder = pl.col("dq_cum_volume_regression") & ~duplicated & (recv_gap_ns <= settings.reorder_window_ms * 1_000_000)
+    flagged = flagged.with_columns(dq_cum_volume_regression_reorder=reorder.fill_null(False))
+    reorder_count = int(flagged["dq_cum_volume_regression_reorder"].sum())
+
+    gap_key = ["shcode", _TICK_CONN_KEY]
+    losses = flagged.filter(pl.col("dq_tick_loss")).select(
+        pl.col("shcode"),
+        conn.cast(pl.String).alias(_TICK_CONN_KEY),
+        pl.col("volume_prev").alias("lo"),
+        (pl.col("volume") - pl.col("cvolume")).alias("hi"),
+        pl.col("volume").alias("v1"),
+        event_time.alias(_EVENT_TIME_COLUMN),
+    )
+    cap = settings.max_loss_gaps
+    if losses.height > cap:
+        kept = losses.sort([*gap_key, "lo"]).head(cap)
+        return reorder_count, 0, _to_loss_gaps(kept), True
+
+    frame_volumes = flagged.filter(pl.col("volume").is_not_null()).select(
+        pl.col("shcode"), pl.col("volume").alias("v")
+    ).sort("v")
+    # The first frame volume >= lo + 1 on the symbol decides coverage of (lo, hi]; no frame x frame product.
+    probed = losses.with_columns((pl.col("lo") + 1).alias("probe")).sort("probe").join_asof(
+        frame_volumes, left_on="probe", right_on="v", by="shcode", strategy="forward", check_sortedness=False
+    )
+    covered = (pl.col("v").is_not_null() & (pl.col("v") <= pl.col("hi"))).fill_null(False)
+    uncovered = probed.filter(~covered).sort([*gap_key, "lo"])
+    kept = uncovered.head(cap)
+    cross_conn = int(probed.select(covered.sum()).item())
+    return reorder_count, cross_conn, _to_loss_gaps(kept), uncovered.height > cap
+
+
+def _to_loss_gaps(frame: pl.DataFrame) -> tuple[LossGap, ...]:
+    return tuple(
+        LossGap(
+            shcode=str(row["shcode"]),
+            conn_id=str(row[_TICK_CONN_KEY]),
+            lo=int(row["lo"]),
+            hi=int(row["hi"]),
+            v1=int(row["v1"]),
+            event_time=row[_EVENT_TIME_COLUMN],
+        )
+        for row in frame.select("shcode", _TICK_CONN_KEY, "lo", "hi", "v1", _EVENT_TIME_COLUMN).iter_rows(named=True)
     )
 
 
@@ -410,7 +505,10 @@ def summarize_tick_fields_bucketed(
         buckets: Number of hash buckets; must be positive.
 
     Returns:
-        TickQualitySummary whose counters equal the unbucketed computation.
+        TickQualitySummary whose counters equal the unbucketed computation. When the partition's tick_loss
+        rows exceed ``max_loss_gaps`` the cross-connection skip is decided per bucket, so
+        ``tick_loss_cross_conn`` and ``loss_gaps`` may differ from the unbucketed path; ``loss_gaps_truncated``
+        is True on both paths in that case.
 
     Raises:
         ValueError: If buckets is not positive.
@@ -426,6 +524,10 @@ def summarize_tick_fields_bucketed(
     schema_disagree = 0
     tick_loss = 0
     lost_volume = 0
+    tick_loss_cross_conn = 0
+    cum_volume_regression_reorder = 0
+    loss_gaps: list[LossGap] = []
+    loss_gaps_truncated = False
     for b in range(buckets):
         frame = fields.filter((pl.col("shcode").hash(_BUCKET_HASH_SEED) % buckets) == b).collect()
         if frame.height == 0:
@@ -439,6 +541,15 @@ def summarize_tick_fields_bucketed(
         schema_disagree += s.schema_disagree
         tick_loss += s.tick_loss
         lost_volume += s.lost_volume
+        tick_loss_cross_conn += s.tick_loss_cross_conn
+        cum_volume_regression_reorder += s.cum_volume_regression_reorder
+        loss_gaps.extend(s.loss_gaps)
+        loss_gaps_truncated = loss_gaps_truncated or s.loss_gaps_truncated
+    merged_gaps = sorted(loss_gaps, key=lambda g: (g.shcode, g.conn_id, g.lo))
+    cap = resolved.max_loss_gaps
+    if len(merged_gaps) > cap:
+        merged_gaps = merged_gaps[:cap]
+        loss_gaps_truncated = True
     return TickQualitySummary(
         rows=rows,
         decode_fail=decode_fail,
@@ -448,6 +559,10 @@ def summarize_tick_fields_bucketed(
         schema_disagree=schema_disagree,
         tick_loss=tick_loss,
         lost_volume=lost_volume,
+        tick_loss_cross_conn=tick_loss_cross_conn,
+        cum_volume_regression_reorder=cum_volume_regression_reorder,
+        loss_gaps=tuple(merged_gaps),
+        loss_gaps_truncated=loss_gaps_truncated,
     )
 
 

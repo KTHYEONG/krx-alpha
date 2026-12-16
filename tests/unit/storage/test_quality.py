@@ -1708,3 +1708,265 @@ def test_quality_split_orders_kis_ls_db_and_null_vendor_is_ls() -> None:
     assert list(parts) == ['kis', 'ls', 'db']
     assert parts['ls']['raw'].to_list() == ['n', 'l']
     assert sum(p.height for p in parts.values()) == chunk.height
+
+
+def _dq1_tick(symbol, conn, wall, volume, cvolume, mdchecnt, event_time=None):
+    import json
+
+    body = {'shcode': symbol, 'price': '70000', 'cvolume': str(cvolume), 'volume': str(volume),
+            'change': '0', 'sign': '3', 'drate': '0.00', 'mdchecnt': str(mdchecnt), 'mschecnt': '0'}
+    row = {'raw': json.dumps({'header': {'tr_cd': 'S3_', 'tr_key': symbol}, 'body': body}),
+           'tr_id': 'H0STCNT0', 'recv_wall_ns': wall, 'conn_id': conn}
+    if event_time is not None:
+        row['exchange_event_time'] = event_time
+    return row
+
+
+def test_cross_conn_gap_is_covered() -> None:
+    import polars as pl
+
+    from src.storage.quality import decode_and_flag_ticks
+
+    # Given: conn-a 누적 34->62->501 에서 62~501 사이 체결이 conn-b 프레임(491)에 존재
+    df = pl.DataFrame([
+        _dq1_tick('005930', 'ls-a', 100, 34, 5, 1),
+        _dq1_tick('005930', 'ls-a', 200, 62, 28, 2),
+        _dq1_tick('005930', 'ls-a', 300, 501, 10, 3),
+        _dq1_tick('005930', 'ls-b', 250, 491, 429, 1),
+    ])
+
+    # When
+    summary = decode_and_flag_ticks(df)
+
+    # Then
+    assert summary is not None
+    assert summary.tick_loss == 1
+    assert summary.tick_loss_cross_conn == 1
+    assert summary.loss_gaps == ()
+
+
+def test_uncovered_gap_is_recorded() -> None:
+    import polars as pl
+
+    from src.storage.quality import LossGap, decode_and_flag_ticks
+
+    # Given: 단일 연결 누적 100 -> 130, (100,125] 구간을 덮는 다른 프레임 없음
+    df = pl.DataFrame([
+        _dq1_tick('005930', 'ls-a', 100, 100, 5, 1, '101500'),
+        _dq1_tick('005930', 'ls-a', 200, 130, 5, 2, '101501'),
+    ])
+
+    # When
+    summary = decode_and_flag_ticks(df)
+
+    # Then
+    assert summary is not None
+    assert summary.tick_loss == 1
+    assert summary.tick_loss_cross_conn == 0
+    assert summary.loss_gaps == (LossGap('005930', 'ls-a', 100, 125, 130, '101501'),)
+    assert summary.loss_gaps_truncated is False
+
+
+def test_reorder_regression_classified() -> None:
+    import polars as pl
+
+    from src.storage.quality import decode_and_flag_ticks
+
+    # Given: 같은 연결에서 200 다음 190 (5 ms 간격, 값 고유)
+    df = pl.DataFrame([
+        _dq1_tick('005930', 'ls-a', 0, 200, 5, 1),
+        _dq1_tick('005930', 'ls-a', 5_000_000, 190, 5, 2),
+    ])
+
+    # When
+    summary = decode_and_flag_ticks(df)
+
+    # Then
+    assert summary is not None
+    assert summary.cum_volume_regression == 1
+    assert summary.cum_volume_regression_reorder == 1
+
+
+def test_duplicate_regression_not_reorder() -> None:
+    import polars as pl
+
+    from src.storage.quality import decode_and_flag_ticks
+
+    # Given: 같은 연결에서 200, 210, 200 (누적값 중복)
+    df = pl.DataFrame([
+        _dq1_tick('005930', 'ls-a', 0, 200, 5, 1),
+        _dq1_tick('005930', 'ls-a', 1_000_000, 210, 5, 2),
+        _dq1_tick('005930', 'ls-a', 2_000_000, 200, 5, 3),
+    ])
+
+    # When
+    summary = decode_and_flag_ticks(df)
+
+    # Then
+    assert summary is not None
+    assert summary.cum_volume_regression == 1
+    assert summary.cum_volume_regression_reorder == 0
+
+
+def test_slow_regression_not_reorder() -> None:
+    import polars as pl
+
+    from src.storage.quality import decode_and_flag_ticks
+
+    # Given: 역전 수신 간격 5 s (기본 reorder_window_ms=1000 초과)
+    df = pl.DataFrame([
+        _dq1_tick('005930', 'ls-a', 0, 200, 5, 1),
+        _dq1_tick('005930', 'ls-a', 5_000_000_000, 190, 5, 2),
+    ])
+
+    # When
+    summary = decode_and_flag_ticks(df)
+
+    # Then
+    assert summary is not None
+    assert summary.cum_volume_regression == 1
+    assert summary.cum_volume_regression_reorder == 0
+
+
+def test_loss_gap_cap_truncates() -> None:
+    import polars as pl
+
+    from src.core.config import DataQualitySettings
+    from src.storage.quality import decode_and_flag_ticks
+
+    # Given: 미커버 손실 구간 2개, 상한 1
+    df = pl.DataFrame([
+        _dq1_tick('005930', 'ls-a', 0, 100, 5, 1),
+        _dq1_tick('005930', 'ls-a', 1, 130, 5, 2),
+        _dq1_tick('005930', 'ls-a', 2, 200, 5, 3),
+    ])
+
+    # When
+    summary = decode_and_flag_ticks(df, settings=DataQualitySettings(max_loss_gaps=1))
+
+    # Then
+    assert summary is not None
+    assert summary.tick_loss == 2
+    assert len(summary.loss_gaps) == 1
+    assert summary.loss_gaps_truncated is True
+
+
+def test_bucketed_equals_unbucketed_with_loss_gaps() -> None:
+    import polars as pl
+
+    from src.storage.quality import decode_and_flag_ticks, decode_tick_raw_fields, summarize_tick_fields_bucketed
+
+    # Given: 종목 3개 x 연결 2개, 커버된 손실과 미커버 손실, 역전 혼재
+    rows = []
+    for k, symbol in enumerate(['005930', '000660', '035720']):
+        rows += [
+            _dq1_tick(symbol, 'ls-a', 10 + k, 100, 5, 1, '090000'),
+            _dq1_tick(symbol, 'ls-a', 20 + k, 130, 5, 2, '090001'),
+            _dq1_tick(symbol, 'ls-a', 30 + k, 300, 5, 3, '090002'),
+            _dq1_tick(symbol, 'ls-a', 50 + k, 295, 5, 4, '090004'),
+        ]
+        if symbol != '035720':
+            rows.append(_dq1_tick(symbol, 'ls-b', 40 + k, 120, 5, 1, '090003'))
+    df = pl.DataFrame(rows)
+
+    # When
+    expected = decode_and_flag_ticks(df)
+    fields = decode_tick_raw_fields(df)
+    assert fields is not None
+    actual = summarize_tick_fields_bucketed(fields.lazy(), rows=fields.height, buckets=4)
+
+    # Then
+    assert expected is not None
+    assert actual == expected
+    assert len(expected.loss_gaps) > 0
+
+
+def test_metadata_carries_new_keys() -> None:
+    import json
+
+    from src.storage.quality import DqStatus, DqVerdict, LossGap, QuoteQualitySummary, TickQualitySummary
+
+    # Given: 손실 구간 1개를 가진 tick 요약
+    tick = TickQualitySummary(
+        rows=3, decode_fail=0, zero_volume=0, price_band_violation=0, cum_volume_regression=1,
+        schema_disagree=0, tick_loss=1, lost_volume=25, tick_loss_cross_conn=0,
+        cum_volume_regression_reorder=1, loss_gaps=(LossGap('005930', 'ls-a', 100, 125, 130, '101501'),),
+    )
+
+    # When
+    tick_payload = json.loads(DqVerdict(DqStatus.WARN, tick, None, ('tick_loss',)).to_metadata()['krx_alpha.dq'])
+    quote_payload = json.loads(DqVerdict(
+        DqStatus.PASS, None, QuoteQualitySummary(rows=1, decode_fail=0, ladder_disorder=0, crossed_book=0,
+                                                 negative_remain=0, total_remain_short=0), (),
+    ).to_metadata()['krx_alpha.dq'])
+
+    # Then
+    assert tick_payload['tick']['tick_loss_cross_conn'] == 0
+    assert tick_payload['tick']['cum_volume_regression_reorder'] == 1
+    assert tick_payload['loss_gaps'] == [['005930', 'ls-a', 100, 125, 130, '101501']]
+    assert tick_payload['loss_gaps_truncated'] is False
+    assert 'loss_gaps' not in quote_payload
+
+
+def test_bucketed_loss_gap_cap_applies_across_buckets() -> None:
+    import polars as pl
+
+    from src.core.config import DataQualitySettings
+    from src.storage.quality import decode_tick_raw_fields, summarize_tick_fields_bucketed
+
+    # Given: 종목 8개 각각 미커버 손실 1개, 4 버킷 중 최소 2개 버킷에 분산, 상한 1
+    rows = []
+    for k in range(8):
+        symbol = f'{k:06d}'
+        rows += [
+            _dq1_tick(symbol, 'ls-a', 10 * k, 100, 5, 1),
+            _dq1_tick(symbol, 'ls-a', 10 * k + 1, 130, 5, 2),
+        ]
+    fields = decode_tick_raw_fields(pl.DataFrame(rows))
+    assert fields is not None
+
+    # When
+    summary = summarize_tick_fields_bucketed(
+        fields.lazy(), rows=fields.height, buckets=4, settings=DataQualitySettings(max_loss_gaps=1),
+    )
+
+    # Then
+    assert summary.tick_loss == 8
+    assert len(summary.loss_gaps) == 1
+    assert summary.loss_gaps_truncated is True
+
+
+def test_cap_exceeded_both_paths_truncated() -> None:
+    import polars as pl
+
+    from src.core.config import DataQualitySettings
+    from src.storage.quality import decode_and_flag_ticks, decode_tick_raw_fields, summarize_tick_fields_bucketed
+
+    # Given: 손실 행 총합이 상한(1)을 넘는 partition, 종목 일부는 커버된 손실을 가짐
+    rows = []
+    for k in range(8):
+        symbol = f'{k:06d}'
+        rows += [
+            _dq1_tick(symbol, 'ls-a', 10 * k, 100, 5, 1),
+            _dq1_tick(symbol, 'ls-a', 10 * k + 1, 130, 5, 2),
+        ]
+        if k % 2 == 0:
+            rows.append(_dq1_tick(symbol, 'ls-b', 10 * k + 2, 110, 5, 1))
+    df = pl.DataFrame(rows)
+    settings = DataQualitySettings(max_loss_gaps=1)
+
+    # When
+    unbucketed = decode_and_flag_ticks(df, settings=settings)
+    fields = decode_tick_raw_fields(df)
+    assert fields is not None
+    bucketed = summarize_tick_fields_bucketed(fields.lazy(), rows=fields.height, buckets=4, settings=settings)
+
+    # Then
+    assert unbucketed is not None
+    for summary in (unbucketed, bucketed):
+        assert summary.tick_loss == 8
+        assert summary.loss_gaps_truncated is True
+        assert len(summary.loss_gaps) <= 1
+    for name in ('rows', 'decode_fail', 'zero_volume', 'price_band_violation', 'cum_volume_regression',
+                 'schema_disagree', 'tick_loss', 'lost_volume', 'cum_volume_regression_reorder'):
+        assert getattr(bucketed, name) == getattr(unbucketed, name), name

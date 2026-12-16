@@ -956,6 +956,8 @@ class DataQualitySettings(BaseSettings):
     price_band_ratio: float = Field(default=0.30, gt=0.0, lt=1.0)
     listing_day_lower_ratio: float = Field(default=0.60, gt=0.0, lt=1.0)
     listing_day_upper_ratio: float = Field(default=4.00, gt=1.0, allow_inf_nan=False)
+    reorder_window_ms: float = Field(default=1000.0, gt=0.0)
+    max_loss_gaps: int = Field(default=2000, ge=0)
 
 
 class AlertSettings(BaseSettings):
