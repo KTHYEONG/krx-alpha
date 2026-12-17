@@ -1633,7 +1633,7 @@ def test_housekeeping_preserves_invalidated_inputs_until_reverified(tmp_path, mo
                 return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(listing), stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
 
-        def sync_l1_tree(self, root, *, progress=None):
+        def sync_l1_tree(self, root, *, progress=None, md5_cache_path=None, today=None):
             self.l1_bytes = {
                 "l1/" + path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*.parquet")
             }

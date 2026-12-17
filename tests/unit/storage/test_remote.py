@@ -1708,8 +1708,8 @@ def test_sync_l1_tree_logs_substep_timing_and_counts_only_cache_miss_md5(tmp_pat
         "[DATA] stage=substep_timing step=offload_l1_scan",
     ] * 2
     assert lines[0].endswith("files=1")
-    assert lines[1].endswith("files=1 md5_files=1 md5_bytes=4 md5_s=0.5")
-    assert lines[3].endswith("files=1 md5_files=0 md5_bytes=0 md5_s=0.0")
+    assert lines[1].endswith("files=1 md5_files=1 md5_bytes=4 md5_s=0.5 cache_hits=0")
+    assert lines[3].endswith("files=1 md5_files=0 md5_bytes=0 md5_s=0.0 cache_hits=0")
 
 
 def test_sync_l1_tree_logs_copy_substep_only_when_uploading(tmp_path, caplog, monkeypatch, fake_rclone) -> None:

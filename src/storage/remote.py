@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import functools
 import hashlib
 import json
 import logging
@@ -14,16 +16,20 @@ import tempfile
 import time
 from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from src.core.config import RcloneArchiveSettings
 from src.core.errors import KrxAlphaError
+from src.core.observability import EVENT
 from src.storage.layout import L0_REPO_PREFIX, L1_REPO_PREFIX, l0_partition_for_l1, l1_repo_path
 
 logger = logging.getLogger(__name__)
 
 _clock: Callable[[], float] = time.monotonic
+_KST = ZoneInfo("Asia/Seoul")
 
 
 def _log_substep(step: str, started: float, **fields: object) -> None:
@@ -33,6 +39,7 @@ def _log_substep(step: str, started: float, **fields: object) -> None:
         step,
         _clock() - started,
         "".join(f" {key}={value}" for key, value in fields.items()),
+        extra=EVENT,
     )
 
 
@@ -60,6 +67,8 @@ class SyncStats:
     remote_verified: frozenset[str] | None = None
     # Every remote path under the synced prefix from the final listing (plus recovered uploads).
     remote_paths: frozenset[str] | None = None
+    # Authorizes a local L0/L1 deletion for one repo path; None when the sync does not vouch for local files.
+    deletion_guard: Callable[[str], bool] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -94,6 +103,108 @@ def _brief(stderr: str | None) -> str:
     return text[-_STDERR_BRIEF_CHARS:] if text else "-"
 
 
+_StatKey = tuple[int, int, int]
+_MD5_CACHE_VERSION = 1
+
+
+def _stat_key(path: pathlib.Path) -> _StatKey:
+    st = path.stat()
+    return (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _stat_key_or_none(path: pathlib.Path) -> _StatKey | None:
+    try:
+        return _stat_key(path)
+    except FileNotFoundError:
+        return None
+
+
+def _md5_file(path: pathlib.Path) -> str:
+    """md5 hex digest read from disk, bypassing any in-process cache."""
+    digest = hashlib.md5(usedforsecurity=False)
+    with path.open("rb") as handle:
+        while chunk := handle.read(_MD5_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class _Md5Entry:
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    md5: str
+    hashed_on: dt.date
+
+    @property
+    def stat(self) -> _StatKey:
+        return (self.size, self.mtime_ns, self.ctime_ns)
+
+
+class _Md5Cache:
+    """Persistent repo path -> local md5, valid only while the file stat is unchanged. Unreadable input means empty."""
+
+    def __init__(self, path: pathlib.Path, entries: dict[str, _Md5Entry]) -> None:
+        self._path = path
+        self.entries = entries
+
+    @classmethod
+    def load(cls, path: pathlib.Path) -> _Md5Cache:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return cls(path, {})
+        except (OSError, UnicodeDecodeError):
+            logger.warning("[DATA] stage=l1_md5_cache status=UNREADABLE path=%s", path)
+            return cls(path, {})
+        try:
+            payload = json.loads(raw)
+            raw_entries = payload["entries"]
+            if not isinstance(raw_entries, dict):
+                raise TypeError("entries is not an object")
+        except (ValueError, KeyError, TypeError):
+            logger.warning("[DATA] stage=l1_md5_cache status=MALFORMED path=%s", path)
+            return cls(path, {})
+        entries: dict[str, _Md5Entry] = {}
+        skipped = 0
+        for repo_path, value in raw_entries.items():
+            try:
+                entries[repo_path] = _Md5Entry(
+                    size=int(value["size"]),
+                    mtime_ns=int(value["mtime_ns"]),
+                    ctime_ns=int(value["ctime_ns"]),
+                    md5=str(value["md5"]),
+                    hashed_on=dt.date.fromisoformat(str(value["hashed_on"])),
+                )
+            except (KeyError, TypeError, ValueError, OverflowError):
+                skipped += 1
+        if skipped:
+            logger.warning("[DATA] stage=l1_md5_cache status=MALFORMED_ENTRIES skipped=%d path=%s", skipped, path)
+        return cls(path, entries)
+
+    def persist(self) -> None:
+        payload = {
+            "version": _MD5_CACHE_VERSION,
+            "entries": {
+                repo_path: {
+                    "size": entry.size,
+                    "mtime_ns": entry.mtime_ns,
+                    "ctime_ns": entry.ctime_ns,
+                    "md5": entry.md5,
+                    "hashed_on": entry.hashed_on.isoformat(),
+                }
+                for repo_path, entry in sorted(self.entries.items())
+            },
+        }
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError:
+            logger.warning("[DATA] stage=l1_md5_cache status=WRITE_FAILED path=%s", self._path, exc_info=True)
+
+
 class GDriveArchiver:
     """L1 파티션을 rclone CLI 서브프로세스로 원격에 업로드하고 원격 크기로 검증한다."""
 
@@ -107,6 +218,8 @@ class GDriveArchiver:
         timeout_s: float = 600.0,
         io_idle_timeout_s: float | None = None,
         transfers: int = 4,
+        md5_rehash_days: int = 7,
+        purge_concurrency: int = 4,
     ) -> None:
         cfg_name = getattr(config, "remote_name", None) if config is not None else None
         cfg_path = getattr(config, "remote_path", None) if config is not None else None
@@ -118,6 +231,8 @@ class GDriveArchiver:
         self._runner = runner if runner is not None else (cfg_runner or subprocess.run)
         self._timeout_s = timeout_s
         self._transfers = transfers
+        self._md5_rehash_days = md5_rehash_days
+        self._purge_concurrency = purge_concurrency
         self._idle_flags = [] if io_idle_timeout_s is None else ["--timeout", f"{io_idle_timeout_s:g}s"]
         self._progress: Callable[[], None] | None = None
         self._md5_cache: dict[pathlib.Path, tuple[int, int, str]] = {}
@@ -138,10 +253,17 @@ class GDriveArchiver:
             timeout_s=settings.rclone_timeout_s,
             io_idle_timeout_s=settings.rclone_io_idle_timeout_s,
             transfers=settings.rclone_transfers,
+            md5_rehash_days=settings.l1_md5_rehash_days,
+            purge_concurrency=settings.rclone_purge_concurrency,
         )
 
-    def _run(self, cmd: list[str], *, timeout_s: float | None = None, text: bool = True) -> Any:
-        """Run one rclone call; a timeout surfaces as a non-zero result. ``text=False`` keeps stdout as bytes."""
+    def _run(
+        self, cmd: list[str], *, timeout_s: float | None = None, text: bool = True, report: bool = True
+    ) -> Any:
+        """Run one rclone call; a timeout surfaces as a non-zero result. ``text=False`` keeps stdout as bytes.
+
+        ``report=False`` skips the liveness callback, which is bound to the calling thread only.
+        """
         cmd = [*cmd, *self._idle_flags]
         timeout = self._timeout_s if timeout_s is None else timeout_s
         try:
@@ -150,7 +272,7 @@ class GDriveArchiver:
             empty: str | bytes = "" if text else b""
             return subprocess.CompletedProcess(cmd, 124, stdout=empty, stderr=f"rclone timed out after {exc.timeout}s")
         finally:
-            if self._progress is not None:
+            if report and self._progress is not None:
                 self._progress()
 
     def repo_path_for(self, archive_root: pathlib.Path, local_parquet: pathlib.Path) -> str:
@@ -284,17 +406,24 @@ class GDriveArchiver:
 
     def _upload_verified(self, local: pathlib.Path, repo_path: str, local_size: int) -> str | None:
         """Upload one object and verify its remote size and md5; return a failure reason or None when verified."""
+        reason, _ = self._upload_verified_remote(local, repo_path, local_size)
+        return reason
+
+    def _upload_verified_remote(
+        self, local: pathlib.Path, repo_path: str, local_size: int
+    ) -> tuple[str | None, RemoteObject | None]:
+        """Like ``_upload_verified``, also returning the remote entry that was checked (None when unavailable)."""
         dest = f"{self._remote_name}:{self._remote_path}/{repo_path}"
         result = self._run(["rclone", "copyto", str(local), dest])
         if result.returncode != 0:
-            return f"upload_failed rc={result.returncode} detail={_brief(result.stderr)}"
+            return f"upload_failed rc={result.returncode} detail={_brief(result.stderr)}", None
         try:
             remote = self._remote_object(repo_path)
         except RemoteTransportError as exc:
-            return f"verify_transport rc={exc.returncode} detail={exc.detail}"
+            return f"verify_transport rc={exc.returncode} detail={exc.detail}", None
         except RemoteArchiveError:
-            return "verify_missing"
-        return self._verify_reason(remote, local, local_size)
+            return "verify_missing", None
+        return self._verify_reason(remote, local, local_size), remote
 
     def _copy_batch(
         self, local_root: pathlib.Path, remote_prefix: str, rel_paths: Sequence[str], *, stage: str
@@ -331,23 +460,140 @@ class GDriveArchiver:
         finally:
             pathlib.Path(list_name).unlink(missing_ok=True)
 
-    def sync_l1_tree(self, local_root: pathlib.Path, *, progress: Callable[[], None] | None = None) -> SyncStats:
-        """Batch-upload L1 objects not verified in size and md5; a failed object is retried once per file after the pass."""
+    def _record_verified(
+        self,
+        repo_path: str,
+        local: pathlib.Path,
+        *,
+        cache: _Md5Cache | None,
+        day: dt.date,
+        approved: dict[str, _StatKey],
+        expected: str | None,
+    ) -> None:
+        """Memoize a path whose fresh hash equals the expected remote md5, and refresh its cache entry."""
+        if expected is None:
+            return
+        before = _stat_key(local)
+        digest = self.local_md5(local)
+        if _stat_key(local) != before or digest != expected:
+            return
+        approved[repo_path] = before
+        if cache is not None:
+            size, mtime_ns, ctime_ns = before
+            cache.entries[repo_path] = _Md5Entry(size, mtime_ns, ctime_ns, digest, day)
+
+    def _cache_accepts(
+        self, cache: _Md5Cache, repo_path: str, local: pathlib.Path, remote: RemoteObject | None, day: dt.date
+    ) -> bool:
+        """True when the persistent entry proves the local file equals the unique remote object, without hashing."""
+        if remote is None or remote.duplicate or remote.md5 is None:
+            return False
+        entry = cache.entries.get(repo_path)
+        if entry is None or entry.stat != _stat_key(local) or remote.size != entry.size:
+            return False
+        age_days = (day - entry.hashed_on).days
+        return 0 <= age_days < self._md5_rehash_days and entry.md5 == remote.md5
+
+    def _authorize_deletion(
+        self,
+        root: pathlib.Path,
+        repo_path: str,
+        *,
+        listing: dict[str, RemoteObject],
+        approved: dict[str, _StatKey],
+        cache: _Md5Cache | None,
+    ) -> bool:
+        """Deletion guard: True only when the local L1 file was hashed from disk and equals this run's remote entry."""
+        reason = self._deletion_refusal(root, repo_path, listing=listing, approved=approved)
+        if reason is None:
+            return True
+        logger.critical("[DATA] stage=l1_reverify status=FAIL path=%s reason=%s", repo_path, reason)
+        if cache is not None and cache.entries.pop(repo_path, None) is not None:
+            cache.persist()
+        return False
+
+    def _deletion_refusal(
+        self,
+        root: pathlib.Path,
+        repo_path: str,
+        *,
+        listing: dict[str, RemoteObject],
+        approved: dict[str, _StatKey],
+    ) -> str | None:
+        """None when the guard approves ``repo_path``; otherwise the refusal reason."""
+        if not repo_path.startswith(L1_REPO_PREFIX):
+            return "not_l1"
+        local = root / repo_path[len(L1_REPO_PREFIX) :]
+        try:
+            stat = _stat_key_or_none(local)
+            if stat is None:
+                if repo_path in approved:
+                    return None
+                return "missing_unapproved"
+            if approved.get(repo_path) == stat:
+                return None
+            remote = listing.get(repo_path)
+            if remote is None:
+                return "verify_missing"
+            if remote.duplicate:
+                return "duplicate_remote_name"
+            if remote.md5 is None:
+                return "remote_md5_missing"
+            if remote.size != stat[0]:
+                return f"size_mismatch remote={remote.size} local={stat[0]}"
+            digest = _md5_file(local)
+            if _stat_key(local) != stat:
+                return "changed_during_hash"
+            if digest != remote.md5:
+                return f"md5_mismatch remote={remote.md5} local={digest}"
+            approved[repo_path] = stat
+            return None
+        except OSError as exc:
+            return f"io_error {exc}"
+
+    def sync_l1_tree(
+        self,
+        local_root: pathlib.Path,
+        *,
+        progress: Callable[[], None] | None = None,
+        md5_cache_path: pathlib.Path | None = None,
+        today: dt.date | None = None,
+    ) -> SyncStats:
+        """Batch-upload L1 objects not verified in size and md5; a failed object is retried once per file after the pass.
+
+        With ``md5_cache_path``, a local file whose persisted md5 is fresh and matches its remote object is accepted
+        without hashing; the returned ``deletion_guard`` still requires a disk hash before any deletion.
+        """
         root = pathlib.Path(local_root)
+        day = today or dt.datetime.now(_KST).date()
+        cache = _Md5Cache.load(pathlib.Path(md5_cache_path)) if md5_cache_path is not None else None
         started = _clock()
         objects = self.remote_objects(L1_REPO_PREFIX)
         _log_substep("offload_l1_list", started, files=len(objects))
         stats = SyncStats()
         verified: set[str] = set()
+        approved: dict[str, _StatKey] = {}
+        present: set[str] = set()
         pending: list[tuple[pathlib.Path, str, int]] = []
+        cache_hits = 0
         started = _clock()
         md5_before = self._md5_cost
         for pq in sorted(root.rglob("*.parquet")):
             try:
                 repo_path = self.repo_path_for(root, pq)
-                if self.matches(objects.get(repo_path), pq):
+                present.add(repo_path)
+                remote = objects.get(repo_path)
+                if cache is not None and self._cache_accepts(cache, repo_path, pq, remote, day):
+                    stats.skipped_verified += 1
+                    cache_hits += 1
+                    verified.add(repo_path)
+                elif self.matches(remote, pq):
                     stats.skipped_verified += 1
                     verified.add(repo_path)
+                    self._record_verified(
+                        repo_path, pq, cache=cache, day=day, approved=approved,
+                        expected=remote.md5 if remote is not None else None,
+                    )
                 else:
                     pending.append((pq, repo_path, pq.stat().st_size))
             finally:
@@ -360,6 +606,7 @@ class GDriveArchiver:
             md5_files=self._md5_cost[0] - md5_before[0],
             md5_bytes=self._md5_cost[1] - md5_before[1],
             md5_s=f"{self._md5_cost[2] - md5_before[2]:.1f}",
+            cache_hits=cache_hits,
         )
         listing = objects
         if pending:
@@ -376,6 +623,9 @@ class GDriveArchiver:
                 if reason is None:
                     stats.uploaded += 1
                     verified.add(repo_path)
+                    self._record_verified(
+                        repo_path, pq, cache=cache, day=day, approved=approved, expected=listing[repo_path].md5
+                    )
                     continue
                 # Drive and network faults are often transient; retrying after the pass spaces the attempts apart.
                 logger.warning("[DATA] stage=rclone_offload status=RETRY path=%s reason=%s", repo_path, reason)
@@ -384,12 +634,17 @@ class GDriveArchiver:
                 if progress is not None:
                     progress()
         recovered: set[str] = set()
+        recovered_objects: dict[str, RemoteObject] = {}
         for pq, repo_path, local_size in retry:
             try:
-                reason = self._upload_verified(pq, repo_path, local_size)
-                if reason is None:
+                reason, remote = self._upload_verified_remote(pq, repo_path, local_size)
+                if reason is None and remote is not None:
                     stats.uploaded += 1
                     recovered.add(repo_path)
+                    recovered_objects[repo_path] = remote
+                    self._record_verified(
+                        repo_path, pq, cache=cache, day=day, approved=approved, expected=remote.md5
+                    )
                     logger.info("[DATA] stage=rclone_offload status=RECOVERED path=%s", repo_path)
                     continue
                 logger.critical("[DATA] stage=rclone_offload status=FAIL path=%s reason=%s", repo_path, reason)
@@ -397,8 +652,14 @@ class GDriveArchiver:
             finally:
                 if progress is not None:
                     progress()
+        if cache is not None:
+            cache.entries = {repo_path: entry for repo_path, entry in cache.entries.items() if repo_path in present}
+            cache.persist()
         stats.remote_verified = frozenset(verified | recovered)
         stats.remote_paths = frozenset(listing) | frozenset(recovered)
+        stats.deletion_guard = functools.partial(
+            self._authorize_deletion, root, listing={**listing, **recovered_objects}, approved=approved, cache=cache
+        )
         return stats
 
     def sync_manifest_tree(self, manifest_root: pathlib.Path) -> SyncStats:
@@ -447,6 +708,7 @@ class GDriveArchiver:
     def purge_superseded_l0(
         self, verified_remote_l1: AbstractSet[str], journal_root: pathlib.Path,
         *, progress: Callable[[], None] | None = None,
+        deletion_guard: Callable[[str], bool] | None = None,
     ) -> PurgeStats:
         """Remove remote L0 partitions made redundant by remote-verified L1 objects.
 
@@ -454,19 +716,24 @@ class GDriveArchiver:
         (b) the local journal partition ``journal_root/<parent>/dt=D`` no longer exists
         (so the nightly host copy cannot re-upload it), and (c) the remote directory exists.
         Purge moves objects to Drive trash (rclone drive default), keeping a manual undo window.
+        When ``deletion_guard`` is given, every verified L1 path of a partition must pass it too.
+        Approved purges run concurrently; the calling thread alone reports progress.
 
         Args:
             verified_remote_l1: Remote-relative L1 paths whose remote size equals the local size.
             journal_root: Local L0 journal root (``data/l0``).
+            deletion_guard: Per-L1-path authorization for the local-backed deletion decision.
 
         Returns:
             Counts of purged, skipped_local_present, skipped_absent, failed partitions.
         """
         started = _clock()
         stats = PurgeStats()
-        l0_dirs = sorted(
-            {l0_dir for path in verified_remote_l1 if (l0_dir := l0_partition_for_l1(path)) is not None}
-        )
+        sources: dict[str, list[str]] = {}
+        for path in verified_remote_l1:
+            if (l0_dir := l0_partition_for_l1(path)) is not None:
+                sources.setdefault(l0_dir, []).append(path)
+        l0_dirs = sorted(sources)
         base = pathlib.Path(journal_root)
         candidates = [
             l0_dir
@@ -476,6 +743,7 @@ class GDriveArchiver:
         list_started = _clock()
         remote_present = self._l0_remote_presence() if candidates else set()
         list_s = _clock() - list_started
+        approved: list[str] = []
         for l0_dir in l0_dirs:
             try:
                 if not l0_dir.startswith(L0_REPO_PREFIX):
@@ -490,17 +758,15 @@ class GDriveArchiver:
                     if l0_dir not in remote_present:
                         stats.skipped_absent += 1
                         continue
-                    dest = f"{self._remote_name}:{self._remote_path}/{l0_dir}"
-                    purged = self._run(["rclone", "purge", dest])
-                    if purged.returncode != 0:
+                    if deletion_guard is not None and not all(
+                        deletion_guard(path) for path in sorted(sources[l0_dir])
+                    ):
                         stats.failed += 1
                         logger.critical(
-                            "[DATA] stage=l0_remote_purge part=%s status=FAIL reason=purge rc=%d detail=%s",
-                            l0_dir, purged.returncode, _brief(purged.stderr),
+                            "[DATA] stage=l0_remote_purge part=%s status=FAIL reason=local_unverified", l0_dir,
                         )
                         continue
-                    stats.purged += 1
-                    logger.info("[DATA] stage=l0_remote_purge part=%s status=PURGED", l0_dir)
+                    approved.append(l0_dir)
                 except Exception:
                     stats.failed += 1
                     logger.critical(
@@ -510,8 +776,37 @@ class GDriveArchiver:
                     )
                     continue
             finally:
-                if progress is not None:
+                if progress is not None and l0_dir not in approved:
                     progress()
+        with ThreadPoolExecutor(max_workers=self._purge_concurrency) as pool:
+            futures = {pool.submit(self._purge_dir, l0_dir, base): l0_dir for l0_dir in approved}
+            for future in as_completed(futures):
+                l0_dir = futures[future]
+                try:
+                    purged = future.result()
+                    if purged is None:
+                        stats.skipped_local_present += 1
+                    elif purged.returncode != 0:
+                        stats.failed += 1
+                        logger.critical(
+                            "[DATA] stage=l0_remote_purge part=%s status=FAIL reason=purge rc=%d detail=%s",
+                            l0_dir, purged.returncode, _brief(purged.stderr),
+                        )
+                    else:
+                        stats.purged += 1
+                        logger.info("[DATA] stage=l0_remote_purge part=%s status=PURGED", l0_dir)
+                except Exception:
+                    stats.failed += 1
+                    logger.critical(
+                        "[DATA] stage=l0_remote_purge part=%s status=FAIL reason=exception",
+                        l0_dir,
+                        exc_info=True,
+                    )
+                finally:
+                    if progress is not None:
+                        progress()
+                    if self._progress is not None:
+                        self._progress()
         logger.info(
             "[DATA] stage=l0_remote_purge purged=%d skipped_local_present=%d skipped_absent=%d failed=%d",
             stats.purged,
@@ -528,6 +823,13 @@ class GDriveArchiver:
             purged=stats.purged,
         )
         return stats
+
+    def _purge_dir(self, l0_dir: str, journal_root: pathlib.Path) -> Any | None:
+        """Run one remote purge unless the local partition reappeared; None means skipped as locally present."""
+        if (journal_root / l0_dir[len(L0_REPO_PREFIX) :]).exists():
+            return None
+        dest = f"{self._remote_name}:{self._remote_path}/{l0_dir}"
+        return self._run(["rclone", "purge", dest], report=False)
 
     def _l0_remote_presence(self) -> set[str] | None:
         """Remote L0 paths and their ancestor directories from one recursive listing; None when the listing failed."""

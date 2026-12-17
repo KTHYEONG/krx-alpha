@@ -782,6 +782,7 @@ def _run_eod_housekeeping(
                 reference_date=ref_day,
                 progress=progress,
                 journal_root=paths.journal_root,
+                md5_cache_path=paths.work_root / "l1_md5_cache.json",
             )
     except RemoteArchiveError as e:
         offload_ok = False
@@ -800,8 +801,11 @@ def _run_eod_housekeeping(
     if offload_ok:
         try:
             verified = offload.verified_remote_l1 if hasattr(offload, "verified_remote_l1") else frozenset()
+            guard: Callable[[str], bool] | None = getattr(getattr(offload, "l1", None), "deletion_guard", None)
             # 디스크 부족 시에도 원격 검증된 L0 는 정규화 없이 지워야 교착(수집 중단 + 공간 미확보)에서 스스로 회복한다.
             _kw2: dict[str, object] = {"hold": hold} if hold is not None else {}
+            if guard is not None:
+                _kw2["deletion_guard"] = guard
             with _eod_step(_EOD_STEP_HOUSEKEEPING_VERIFIED_MAINTENANCE):
                 post_deleted = run_eod_maintenance(
                     paths.journal_root,
@@ -830,6 +834,7 @@ def _run_eod_housekeeping(
                         verified,
                         progress=progress,
                         quarantine_root=paths.quarantine_root,
+                        **({"deletion_guard": guard} if guard is not None else {}),
                     )
             except Exception as exc:  # noqa: BLE001 - purge failure never fails EOD
                 logger.error("[DAEMON] stage=eod_l0_remote_purge status=FAIL error=%s", str(exc), exc_info=True)

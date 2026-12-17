@@ -589,6 +589,10 @@ class RcloneArchiveSettings(BaseSettings):
     rclone_io_idle_timeout_s: float = Field(default=60.0, gt=0)
     # Parallel uploads per batched copy; matches the host backup's transfer count.
     rclone_transfers: int = Field(default=4, ge=1, le=16)
+    # Days a locally cached L1 md5 may stand in for a fresh hash; bounds silent local corruption.
+    l1_md5_rehash_days: int = Field(default=7, ge=1)
+    # Concurrent remote L0 purges; matches rclone_transfers against the same Drive quota.
+    rclone_purge_concurrency: int = Field(default=4, ge=1, le=16)
 
 
 class SecondaryPatchSettings(BaseSettings):

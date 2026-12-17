@@ -64,10 +64,13 @@ def run_eod_maintenance(
     reuse_fresh_l1: bool = False,
     hold: Callable[[pathlib.Path], str | None] | None = None,
     data_paths: DataPaths | None = None,
+    deletion_guard: Callable[[str], bool] | None = None,
 ) -> int:
     kwargs: dict[str, object] = {}
     if hold is not None:
         kwargs["hold"] = hold
+    if deletion_guard is not None:
+        kwargs["deletion_guard"] = deletion_guard
     if data_paths is not None:
         kwargs["data_paths"] = data_paths
         kwargs["secondary"] = SecondaryPatchSettings()
@@ -128,6 +131,7 @@ def run_eod_offload(
     retain_days: int = 30,
     progress: Callable[[], None] | None = None,
     journal_root: pathlib.Path | None = None,
+    md5_cache_path: pathlib.Path | None = None,
 ) -> EodOffloadResult:
     arc = remote if remote is not None else archiver
     if arc is None:
@@ -141,7 +145,10 @@ def run_eod_offload(
         return EodOffloadResult(l1=empty, manifests=SyncStats(), verified_remote_l1=frozenset(), purged=0)
     if progress is not None and hasattr(arc, "bind_progress"):
         arc.bind_progress(progress)
-    l1_stats = arc.sync_l1_tree(archive_root, progress=progress)
+    cache_kwargs: dict[str, object] = (
+        {"md5_cache_path": md5_cache_path, "today": reference_date} if md5_cache_path is not None else {}
+    )
+    l1_stats = arc.sync_l1_tree(archive_root, progress=progress, **cache_kwargs)
     manifest_path = (
         pathlib.Path(manifest_root) if manifest_root is not None else pathlib.Path(archive_root).parent / "manifest"
     )
@@ -167,7 +174,11 @@ def run_eod_offload(
             or not (journal_root / l0_dir.removeprefix(L0_REPO_PREFIX)).exists()
         }
     purged = prune_local_l1(
-        archive_root, retain_days=retain_days, reference_date=reference_date, confirmed_remote=confirmed
+        archive_root,
+        retain_days=retain_days,
+        reference_date=reference_date,
+        confirmed_remote=confirmed,
+        deletion_guard=getattr(l1_stats, "deletion_guard", None),
     )
     _write_prune_backlog(
         pathlib.Path(archive_root),
@@ -188,6 +199,7 @@ def run_eod_remote_l0_purge(
     archiver: Any = None,
     progress: Callable[[], None] | None = None,
     quarantine_root: pathlib.Path | None = None,
+    deletion_guard: Callable[[str], bool] | None = None,
 ) -> PurgeStats:
     """Purge Drive L0 partitions superseded by remote-verified L1 after local L0 pruning.
 
@@ -210,7 +222,11 @@ def run_eod_remote_l0_purge(
             if (l0_dir := l0_partition_for_l1(path)) is None
             or not (quarantine_root / l0_dir.removeprefix(L0_REPO_PREFIX)).exists()
         }
-    return arc.purge_superseded_l0(verified_remote_l1, pathlib.Path(journal_root), progress=progress)
+    if deletion_guard is None:
+        return arc.purge_superseded_l0(verified_remote_l1, pathlib.Path(journal_root), progress=progress)
+    return arc.purge_superseded_l0(
+        verified_remote_l1, pathlib.Path(journal_root), progress=progress, deletion_guard=deletion_guard
+    )
 
 
 class GapBudgetStatus(StrEnum):

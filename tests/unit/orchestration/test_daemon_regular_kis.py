@@ -394,7 +394,7 @@ def test_generic_l0_lifecycle_covers_kis_regular(tmp_path, monkeypatch) -> None:
     remote_bytes = {}
 
     class _FakeArchiver:
-        def sync_l1_tree(self, root, *, progress=None):
+        def sync_l1_tree(self, root, *, progress=None, md5_cache_path=None, today=None):
             assert part.is_dir()
             assert produced.is_file()
             remote_bytes[rel] = produced.read_bytes()

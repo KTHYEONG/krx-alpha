@@ -242,6 +242,7 @@ def prune_old_journals(
     hold: Callable[[pathlib.Path], str | None] | None = None,
     data_paths: DataPaths | None = None,
     secondary: SecondaryPatchSettings | None = None,
+    deletion_guard: Callable[[str], bool] | None = None,
 ) -> PruneStats:
     """Normalize eligible L0 partitions and delete only remotely verified inputs.
 
@@ -267,6 +268,7 @@ def prune_old_journals(
         hold: Optional repair-gate callback returning a hold reason for a partition.
         data_paths: Enables secondary-feed patch backup when given together with ``secondary``.
         secondary: Secondary-feed patch settings; None keeps every partition on the full-L1 rule.
+        deletion_guard: Per-L1-path check run before each partition deletion; False keeps the partition.
 
     Returns:
         Prune counts and L1 paths whose prior remote verification was invalidated.
@@ -308,6 +310,8 @@ def prune_old_journals(
                                 "[DATA] stage=repair_hold status=OVERRIDDEN reason=low_disk part=%s",
                                 str(part.relative_to(journal_base).as_posix()),
                             )
+                    if deletion_guard is not None and not deletion_guard(gate_rel):
+                        continue
                     deleted += sum(1 for f in part.rglob("*") if f.is_file())
                     shutil.rmtree(part)
                 continue
@@ -326,6 +330,8 @@ def prune_old_journals(
                         if reason is not None:
                             held.add(gate_rel)
                             continue
+                    if deletion_guard is not None and not deletion_guard(gate_rel):
+                        continue
                     deleted += sum(1 for f in part.rglob("*") if f.is_file())
                     shutil.rmtree(part)
                     continue
@@ -395,6 +401,8 @@ def prune_old_journals(
                 if reason is not None:
                     held.add(gate_rel)
                     continue
+            if deletion_guard is not None and not deletion_guard(gate_rel):
+                continue
             deleted += sum(1 for f in part.rglob("*") if f.is_file())
             shutil.rmtree(part)
         finally:
@@ -436,6 +444,7 @@ def prune_local_l1(
     retain_days: int = 30,
     reference_date: dt.date | None = None,
     confirmed_remote: set[str] | None = None,
+    deletion_guard: Callable[[str], bool] | None = None,
 ) -> int:
     if confirmed_remote is None:
         return 0
@@ -445,6 +454,8 @@ def prune_local_l1(
     for pq_file, _ in _expired_l1_files(root, retain_days=retain_days, ref=ref):
         rel = l1_repo_path(pq_file.relative_to(root))
         if rel not in confirmed_remote:
+            continue
+        if deletion_guard is not None and not deletion_guard(rel):
             continue
         pq_file.unlink()
         purged += 1

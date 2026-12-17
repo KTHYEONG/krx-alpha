@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Sequence
 
 from src.core.config import CollectorSettings, DataQualitySettings, ObservabilitySettings, child_process_env
-from src.core.observability import configure_logging
+from src.core.observability import EVENT, configure_logging
 from src.core.session_anchors import resolve_session_anchors
 from src.storage.listing_days import resolve_listing_context
 from src.storage.market_phase import MARKET_PHASE_WINDOWS, phase_windows_for
@@ -152,6 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rows,
         time.process_time(),
         _peak_rss_mb(),
+        extra=EVENT,
     )
     print(json.dumps({"rows": rows}), flush=True)  # noqa: T201 - child stdout protocol, read by parent
     return 0
