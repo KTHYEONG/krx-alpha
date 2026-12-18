@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pathlib
 
+import pytest
+
 
 def _marker(cache: pathlib.Path) -> None:
     (cache / ".host-admission").touch()
@@ -165,3 +167,85 @@ def test_unparsable_state_resets_with_warning(tmp_path, caplog) -> None:
     # Then: 예약이 성공하고 STATE_RESET 경고가 1회 기록된다
     assert float(state.read_text(encoding="utf-8")) == 1790000000.0 + 1.0 / 18.0
     assert sum("STATE_RESET" in rec.message for rec in caplog.records) == 1
+
+
+def test_host_penalize_writes_kca_compatible_float(tmp_path) -> None:
+    # Given: 빈 상태 파일과 고정된 가짜 벽시계
+    from src.brokers.kis.rate import HostPacedRateLimiter
+
+    _marker(tmp_path)
+    state = tmp_path / "tps_penalty.state"
+    limiter = HostPacedRateLimiter(state, 18.0, clock=lambda: 1790000001.0, sleep=lambda s: None)
+
+    # When
+    applied = limiter.penalize()
+
+    # Then: 기본 페널티 0.3초가 KCA가 읽는 float 텍스트로 기록된다
+    assert applied == pytest.approx(0.3)
+    assert float(state.read_text(encoding="utf-8")) == 1790000001.3
+
+
+def test_host_penalize_then_acquire_waits(tmp_path) -> None:
+    # Given: 페널티가 기록된 상태 파일과 같은 가짜 시계
+    from src.brokers.kis.rate import HostPacedRateLimiter
+
+    _marker(tmp_path)
+    state = tmp_path / "tps_penalty_wait.state"
+    now = [1790000001.0]
+    sleeps: list[float] = []
+    limiter = HostPacedRateLimiter(state, 18.0, clock=lambda: now[0], sleep=sleeps.append)
+    limiter.penalize()
+
+    # When
+    limiter.acquire()
+
+    # Then: 다음 획득은 페널티만큼 대기한다
+    assert sleeps == [pytest.approx(0.3)]
+
+
+def test_host_penalize_budget_exhausts(tmp_path) -> None:
+    # Given: 호출마다 0.6초 전진하는 시계와 누적 예산 1.0초
+    from deploy.shared.host_broker_contract import RejectPenalty
+    from src.brokers.kis.rate import HostPacedRateLimiter
+
+    _marker(tmp_path)
+    state = tmp_path / "tps_budget.state"
+    now = [1790000000.0]
+    limiter = HostPacedRateLimiter(
+        state,
+        18.0,
+        clock=lambda: now[0],
+        sleep=lambda s: None,
+        reject_penalty=RejectPenalty(0.5, 1.0, 10.0),
+    )
+
+    # When
+    applied: list[float] = []
+    for _ in range(4):
+        applied.append(limiter.penalize())
+        now[0] += 0.6
+
+    # Then: 누적 페널티는 예산을 넘지 않고 소진 후 0을 반환한다
+    assert sum(applied) <= 1.0 + 1e-9
+    assert applied[3] == 0.0
+
+
+def test_kca_pacer_sees_krx_penalty(tmp_path) -> None:
+    # Given: 하나의 상태 파일을 공유하는 krx 리미터와 계약 pacer
+    from deploy.shared.host_broker_contract import HostPacer
+    from src.brokers.kis.rate import HostPacedRateLimiter
+
+    _marker(tmp_path)
+    state = tmp_path / "tps_cross.state"
+    now = [1790000001.0]
+    krx = HostPacedRateLimiter(state, 18.0, clock=lambda: now[0], sleep=lambda s: None)
+    applied = krx.penalize()
+
+    sleeps: list[float] = []
+    kca = HostPacer(state, 18.0, clock=lambda: now[0], sleep=sleeps.append)
+
+    # When
+    kca.acquire()
+
+    # Then: KCA pacer는 krx가 기록한 페널티만큼 대기한다
+    assert sleeps == [pytest.approx(applied)]

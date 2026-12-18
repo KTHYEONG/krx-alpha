@@ -138,6 +138,22 @@ class KisGetTransport:
             msg_cd = str(body.get("msg_cd", ""))
             decision = classify_kis_retry(msg_cd, retries=retries, refreshed=refreshed)
             if decision is KisRetryDecision.RETRY_RATE_LIMITED:
+                try:
+                    applied = self._limiter.penalize()
+                except OSError as exc:
+                    logger.warning(
+                        "[SYS] stage=kis_rate_limited status=PENALTY_FAILED tr_id=%s error=%s",
+                        tr_id,
+                        type(exc).__name__,
+                    )
+                else:
+                    logger.info(
+                        "[DATA] stage=kis_rate_limited tr_id=%s msg_cd=%s retry=%d penalty_s=%.2f",
+                        tr_id,
+                        msg_cd,
+                        retries + 1,
+                        applied,
+                    )
                 retries += 1
                 continue
             if decision is KisRetryDecision.RETRY_AFTER_TOKEN_REFRESH:

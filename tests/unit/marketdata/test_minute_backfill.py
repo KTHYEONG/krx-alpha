@@ -580,6 +580,9 @@ def wire_run(tmp_path, monkeypatch):
         def acquire(self):
             admissions.append(1)
 
+        def penalize(self):
+            return 0.0
+
     monkeypatch.setattr(stack_mod, "HostPacedRateLimiter", Limiter)
 
     def run(session, *, budget=10, cached=True, now=None):

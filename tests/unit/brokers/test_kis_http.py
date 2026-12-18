@@ -23,9 +23,12 @@ class _Limiter:
     def acquire(self) -> None:
         self.acquired += 1
 
+    def penalize(self) -> float:
+        return 0.0
 
-def _transport(session, sleeps: list) -> tuple[KisGetTransport, _Limiter]:
-    limiter = _Limiter()
+
+def _transport(session, sleeps: list, limiter: _Limiter | None = None) -> tuple[KisGetTransport, _Limiter]:
+    limiter = limiter or _Limiter()
     transport = KisGetTransport(
         auth=KisAppAuth(app_key="k", app_secret="s"),
         tokens=_Tokens(),  # type: ignore[arg-type]
@@ -107,3 +110,54 @@ def test_token_connection_error_is_not_retried() -> None:
     assert limiter.acquired == 1
     assert session.calls == []
     assert sleeps == []
+
+
+class _PenalizingLimiter(_Limiter):
+    def __init__(self, error: Exception | None = None) -> None:
+        super().__init__()
+        self.penalized = 0
+        self._error = error
+
+    def penalize(self) -> float:
+        self.penalized += 1
+        if self._error is not None:
+            raise self._error
+        return 0.25
+
+
+def test_rate_limit_penalizes_once_per_rejection(caplog) -> None:
+    caplog.set_level(logging.INFO, logger="src.brokers.kis.http")
+    rate = FakeResponse({"rt_cd": "1", "msg_cd": "EGW00201", "msg1": "limited"})
+    session = FakeSession([rate, _ok()])
+    limiter = _PenalizingLimiter()
+    transport, _ = _transport(session, [], limiter)
+    body = transport.get("/p", "TR", {})[0]
+    assert body["rt_cd"] == "0"
+    assert limiter.acquired == 2
+    assert limiter.penalized == 1
+    records = [r for r in caplog.records if "stage=kis_rate_limited" in r.message]
+    assert len(records) == 1
+    assert records[0].levelno == logging.INFO
+    assert "penalty_s=0.25" in records[0].message
+
+
+def test_transport_error_does_not_penalize() -> None:
+    session = FakeSession([requests.ConnectionError("down"), _ok()])
+    limiter = _PenalizingLimiter()
+    transport, _ = _transport(session, [], limiter)
+    transport.get("/p", "TR", {})
+    assert limiter.penalized == 0
+
+
+def test_penalty_oserror_non_fatal(caplog) -> None:
+    caplog.set_level(logging.WARNING, logger="src.brokers.kis.http")
+    rate = FakeResponse({"rt_cd": "1", "msg_cd": "EGW00215", "msg1": "limited"})
+    session = FakeSession([rate, _ok()])
+    limiter = _PenalizingLimiter(error=OSError("state busy"))
+    transport, _ = _transport(session, [], limiter)
+    body = transport.get("/p", "TR", {})[0]
+    assert body["rt_cd"] == "0"
+    warnings = [r for r in caplog.records if "PENALTY_FAILED" in r.message]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    assert "error=OSError" in warnings[0].message

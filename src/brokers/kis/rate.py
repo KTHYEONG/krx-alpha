@@ -13,6 +13,12 @@ import time
 from collections.abc import Callable
 from typing import Protocol
 
+from deploy.shared.host_broker_contract import (
+    DEFAULT_REJECT_PENALTY,
+    RejectPenalty,
+    RejectPenaltyBudget,
+    penalize_admission_state,
+)
 from src.core.errors import KrxAlphaError
 
 logger = logging.getLogger(__name__)
@@ -31,6 +37,10 @@ class Pacer(Protocol):
 
     def acquire(self) -> None: ...
 
+    def penalize(self) -> float:
+        """Push this key's pacing forward after a vendor rate-limit reply; return seconds applied."""
+        ...
+
 
 class RateLimiter:
     """Process-private minimum-interval pacer for isolated environments."""
@@ -41,11 +51,13 @@ class RateLimiter:
         *,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        reject_penalty: RejectPenalty = DEFAULT_REJECT_PENALTY,
     ) -> None:
         self._interval = 1.0 / rate_per_s
         self._clock = clock
         self._sleep = sleep
         self._next_allowed = float("-inf")
+        self._penalty_budget = RejectPenaltyBudget(reject_penalty, clock)
 
     def acquire(self) -> None:
         """Wait until this configured KIS key may send its next REST request."""
@@ -54,6 +66,21 @@ class RateLimiter:
             self._sleep(self._next_allowed - now)
             now = self._next_allowed
         self._next_allowed = now + self._interval
+
+    def penalize(self) -> float:
+        """Push this key's pacing forward after a vendor rate-limit reply; return seconds applied."""
+        allowance = self._penalty_budget.allowance()
+        if allowance <= 0:
+            return 0.0
+        now = self._clock()
+        base = max(now, self._next_allowed)
+        target = now + allowance
+        if target <= base:
+            return 0.0
+        self._next_allowed = target
+        applied = target - base
+        self._penalty_budget.charge(applied)
+        return applied
 
 
 class HostPacingNotSharedError(KrxAlphaError):
@@ -118,6 +145,7 @@ class HostPacedRateLimiter:
         *,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
+        reject_penalty: RejectPenalty = DEFAULT_REJECT_PENALTY,
     ) -> None:
         if rate_per_s <= 0:
             raise ValueError("rate_per_s must be positive")
@@ -132,6 +160,7 @@ class HostPacedRateLimiter:
         self._clock = clock
         self._sleep = sleep
         self._lock = threading.Lock()
+        self._penalty_budget = RejectPenaltyBudget(reject_penalty, clock)
 
     def _read_next_free_locked(self, fd: int) -> float:
         raw = os.read(fd, 64).decode("ascii", errors="replace").strip()
@@ -200,3 +229,12 @@ class HostPacedRateLimiter:
                 self._sleep(wait)
             if booked:
                 return
+
+    def penalize(self) -> float:
+        """Push this key's shared ledger forward after a vendor rate-limit reply; return seconds applied."""
+        allowance = self._penalty_budget.allowance()
+        if allowance <= 0:
+            return 0.0
+        applied = penalize_admission_state(self._state_path, allowance, self._clock)
+        self._penalty_budget.charge(applied)
+        return applied
