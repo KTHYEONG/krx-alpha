@@ -33,6 +33,7 @@ from src.core.log_format import (
     format_record_timestamp,
     process_identity,
     process_identity_tags,
+    quote_value,
     set_process_identity,
 )
 
@@ -67,6 +68,7 @@ __all__ = [
     "page_resolved",
     "process_identity",
     "process_identity_tags",
+    "quote_value",
     "reset_once_per_day",
     "set_process_identity",
     "shutdown_logging",

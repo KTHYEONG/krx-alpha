@@ -1,3 +1,8 @@
+import json
+import logging
+import sys
+
+
 
 
 def test_new_run_id_uses_component_and_epoch_ms() -> None:
@@ -57,9 +62,8 @@ def test_jsonl_event_formatter_parses_key_value_fields() -> None:
         "run_id": "daemon-9",
         "pid": os.getpid(),
         "logger": "src.storage.retention",
-        "msg": "[DATA] stage=prune status=FAIL part=p1",
+        "msg": "[DATA]",
         "fields": {"stage": "prune", "status": "FAIL", "part": "p1"},
-        "exc": None,
     }
 
 
@@ -78,7 +82,7 @@ def test_jsonl_has_pid_and_no_ctx_by_default() -> None:
     assert "ctx" not in payload
 
 
-def test_jsonl_ctx_present_after_set_and_msg_unchanged() -> None:
+def test_jsonl_ctx_present_after_set_and_msg_is_tag_only() -> None:
     import json
     import logging
 
@@ -96,7 +100,7 @@ def test_jsonl_ctx_present_after_set_and_msg_unchanged() -> None:
         "slot": "2",
         "key_id": "abcdef012345",
     }
-    assert payload["msg"] == "[SYS] stage=x"
+    assert payload["msg"] == "[SYS]"
 
 
 def test_identity_tags_only_dedup_keys() -> None:
@@ -177,7 +181,8 @@ def test_configure_logging_writes_stream_and_persistent_event_file(tmp_path, mon
 
     events = [json.loads(line) for line in (log_dir / "events-daemon.jsonl").read_text(encoding="utf-8").splitlines()]
     assert run_id == "run-fixed"
-    assert [e["msg"] for e in events] == ["[DAEMON] stage=start status=ONLINE", "[DATA] stage=prune status=FAIL part=p"]
+    assert [e["msg"] for e in events] == ["[DAEMON]", "[DATA]"]
+    assert [e["fields"]["stage"] for e in events] == ["start", "prune"]
     assert all(e["run_id"] == "run-fixed" for e in events)
     assert len(file_handlers) == 1
     assert file_handlers[0].maxBytes == 5 * 2**20
@@ -507,3 +512,179 @@ def test_once_per_day_bounded() -> None:
         assert len(observability._ONCE_SEEN) <= 256
     assert once_per_day("key-0", day) is True
     reset_once_per_day()
+
+
+def _jsonl(msg: str, *, level: int = logging.INFO, exc_info=None, name: str = "x") -> dict:
+    from src.core.observability import JsonlEventFormatter
+
+    record = logging.LogRecord(name, level, __file__, 1, msg, (), exc_info)
+    return json.loads(JsonlEventFormatter(component="c", run_id="r").format(record))
+
+
+def test_quoted_value_round_trip() -> None:
+    from src.core.observability import quote_value
+
+    original = "krx request failed: Read timed out. (read timeout=15)"
+
+    payload = _jsonl(f"[DAEMON] stage=x reason={quote_value(original)}")
+
+    assert payload["fields"]["reason"] == original
+    assert "timeout" not in payload["fields"]
+    assert payload["msg"] == "[DAEMON]"
+
+
+def test_unquoted_free_text_kept_as_residual() -> None:
+    payload = _jsonl("[DATA] stage=x reason=krx request failed")
+
+    assert payload["fields"] == {"stage": "x", "reason": "krx"}
+    assert payload["msg"] == "[DATA] request failed"
+
+
+def test_duplicate_key_last_wins_earlier_in_residual() -> None:
+    payload = _jsonl("[DATA] a=1 b=2 a=3")
+
+    assert payload["fields"]["a"] == "3"
+    assert payload["msg"] == "[DATA] a=1"
+
+
+def test_midtoken_key_not_a_field() -> None:
+    payload = _jsonl("[DATA] stage=x err=Pool(host='h', port=1)")
+
+    assert "host" not in payload["fields"]
+    assert payload["fields"]["port"] == "1)"
+
+
+def test_multiline_message_kept_verbatim() -> None:
+    message = "[DATA] stage=x\nTraceback line a=1"
+
+    payload = _jsonl(message)
+
+    assert payload["msg"] == message
+    assert payload["fields"] == {"stage": "x", "a": "1"}
+
+
+def test_first_traceback_full_then_ref() -> None:
+    from src.core.observability import JsonlEventFormatter
+
+    def raiser(tag: str) -> None:
+        raise ValueError(tag)
+
+    def capture(fn) -> tuple[logging.LogRecord, ...]:
+        try:
+            fn()
+        except Exception:
+            return (logging.LogRecord("x", logging.ERROR, __file__, 1, "[DATA] stage=q", (), sys.exc_info()),)
+        raise AssertionError("unreachable")
+
+    fmt = JsonlEventFormatter(component="c", run_id="r")
+    def boom() -> None:
+        raiser("a")
+
+    first = capture(boom)[0]
+    second = capture(boom)[0]
+    third = capture(lambda: [][0])[0]
+    p1, p2, p3 = (json.loads(fmt.format(r)) for r in (first, second, third))
+
+    assert p1["err"]["type"] == "ValueError"
+    assert p1["err"]["msg"] == "a"
+    assert p1["err"]["site"].startswith("test_observability.py:")
+    assert len(p1["err"]["trace_hash"]) == 12
+    assert "Traceback" in p1["exc"]
+    assert p2["err"]["trace_hash"] == p1["err"]["trace_hash"]
+    assert p2["trace_ref"] == p1["err"]["trace_hash"]
+    assert "exc" not in p2
+    assert "IndexError" in p3["err"]["type"]
+    assert "Traceback" in p3["exc"]
+
+
+def test_trace_seen_is_bounded(monkeypatch) -> None:
+    from src.core import log_format
+    from src.core.observability import JsonlEventFormatter
+
+    monkeypatch.setattr(log_format, "TRACE_SEEN_MAX", 2)
+    fmt = JsonlEventFormatter(component="c", run_id="r")
+
+    def make(index: int) -> logging.LogRecord:
+        errors: dict[int, Exception] = {0: KeyError("0"), 1: TypeError("1"), 2: OSError("2")}
+        try:
+            raise errors[index]
+        except Exception:
+            return logging.LogRecord("x", logging.ERROR, __file__, 1, "m", (), sys.exc_info())
+
+    results = [json.loads(fmt.format(make(i))) for i in (0, 1, 2, 0)]
+
+    assert ["exc" in result for result in results] == [True, True, True, True]
+
+
+def test_cause_chain_and_message_cap() -> None:
+    class A(Exception):  # noqa: N818 - class name is the asserted cause label
+        pass
+
+    class B(Exception):  # noqa: N818 - class name is the asserted cause label
+        pass
+
+    try:
+        try:
+            raise A("a")
+        except A as a:
+            raise B("x" * 500) from a
+    except B:
+        exc_info = sys.exc_info()
+    payload = _jsonl("[DATA] stage=q", level=logging.ERROR, exc_info=exc_info)
+
+    assert len(payload["err"]["msg"]) == 300
+    assert payload["err"]["cause"] == ["A: a"]
+
+
+def test_exception_without_traceback() -> None:
+    class E(Exception):  # noqa: N818 - class name is the asserted exception label
+        pass
+
+    payload = _jsonl("[DATA] stage=q", level=logging.ERROR, exc_info=(E, E("m"), None))
+
+    assert payload["err"]["site"] == "na"
+    assert "E: m" in payload["exc"]
+
+
+def test_no_exception_omits_exc() -> None:
+    payload = _jsonl("[DATA] stage=q", level=logging.WARNING)
+
+    assert "exc" not in payload
+    assert "err" not in payload
+
+
+def test_stderr_ctx_token_after_message() -> None:
+    from src.core.observability import KeyValueFormatter, clear_process_identity, set_process_identity
+
+    record = logging.LogRecord("x", logging.CRITICAL, __file__, 1, "[DATA] stage=ingest_lag status=CRITICAL venue=krx", (), None)
+    fmt = KeyValueFormatter(component="c", run_id="r")
+    set_process_identity(vendor="ls", venue="krx", shard="ls-regular-0")
+    try:
+        assert fmt.format(record).endswith(" ctx=vendor:ls,venue:krx,shard:ls-regular-0")
+        clear_process_identity()
+        assert " ctx=" not in fmt.format(record)
+        set_process_identity(vendor="ls", venue="krx", shard="ls-regular-0")
+        try:
+            raise ValueError("v")
+        except ValueError:
+            with_exc = logging.LogRecord("x", logging.ERROR, __file__, 1, "[DATA] stage=q", (), sys.exc_info())
+        line = fmt.format(with_exc)
+        assert line.index(" ctx=") < line.index(' exc="Traceback')
+    finally:
+        clear_process_identity()
+
+
+def test_stderr_keeps_full_traceback_every_time() -> None:
+    from src.core.observability import KeyValueFormatter
+
+    fmt = KeyValueFormatter(component="c", run_id="r")
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        exc_info = sys.exc_info()
+    lines = [
+        fmt.format(logging.LogRecord("x", logging.ERROR, __file__, 1, "[DAEMON] stage=e", (), exc_info))
+        for _ in range(2)
+    ]
+
+    assert all(' exc="Traceback' in line for line in lines)
