@@ -21,7 +21,6 @@ def test_resolve_collector_runtime_uses_one_enabled_flag_and_data_root(tmp_path,
     assert matching.aftermarket.enabled is False
 
 
-
 def test_deploy_workflow_validates_shared_env_and_wires_kca() -> None:
     from pathlib import Path
 
@@ -746,9 +745,7 @@ def test_deploy_uses_verified_pull_and_promotion() -> None:
     assert workflow.index("vps_pull_verified ghcr.io/kthyeong/krx-collector") < workflow.index(
         "vps_promote_latest ghcr.io/kthyeong/krx-collector"
     )
-    assert workflow.index("vps_promote_latest ghcr.io/kthyeong/krx-collector") < workflow.index(
-        "--force-recreate"
-    )
+    assert workflow.index("vps_promote_latest ghcr.io/kthyeong/krx-collector") < workflow.index("--force-recreate")
 
 
 def test_deploy_never_prunes_images() -> None:
@@ -776,9 +773,7 @@ def test_kit_is_staged_promoted_and_gc_timer_enabled() -> None:
     assert "deploy/host/vps-deploy-lib.sh" in workflow
     assert "deploy/host/vps_image_gc.py" in workflow
     assert "enable --now vps-image-gc.timer" in workflow
-    assert workflow.index('source "\\$STAGING_DIR/vps-deploy-lib.sh"') < workflow.index(
-        'validate_shared_keypool "'
-    )
+    assert workflow.index('source "\\$STAGING_DIR/vps-deploy-lib.sh"') < workflow.index('validate_shared_keypool "')
 
 
 def test_runner_failures_are_annotated_with_stage() -> None:
@@ -1095,7 +1090,7 @@ def test_deploy_installs_window_gate_and_waits_before_pull() -> None:
     assert hook in workflow
     assert "~/.local/lib/vps-host/vps_window_gate.py.new" in workflow
     assert "~/.config/vps-windows/krx-alpha.json.new" in workflow
-    assert workflow.index("validate_runtime_env \"\\$RUNTIME_ENV_FILE\"") < workflow.index(hook)
+    assert workflow.index('validate_runtime_env "\\$RUNTIME_ENV_FILE"') < workflow.index(hook)
     assert workflow.index(hook) < workflow.index("vps_pull_verified ghcr.io/kthyeong/krx-collector")
     assert workflow.index("vps_pull_verified ghcr.io/kthyeong/krx-collector") < workflow.index(
         "~/.local/lib/vps-host/vps_window_gate.py.new"
@@ -1125,7 +1120,7 @@ def test_heavy_io_wrapper_staged_and_units_accept_deferred_exit() -> None:
     assert "ExecStart=%h/krx-alpha/deploy/host/krx-l1-reencode.sh 90" in reencode
     wrapper = Path("deploy/host/krx-l1-reencode.sh").read_text(encoding="utf-8")
     assert 'exec "$here/vps-heavy-io.sh" l1_reencode "$docker_bin"' in wrapper
-    assert "deploy/host/krx-l1-reencode.sh \"$REMOTE_USER@$HOST" in workflow
+    assert 'deploy/host/krx-l1-reencode.sh "$REMOTE_USER@$HOST' in workflow
     assert "~/krx-alpha/deploy/host/krx-l1-reencode.sh.new" in workflow
     assert "SuccessExitStatus=75" in reencode
     assert "SuccessExitStatus=75" not in backup
@@ -1140,3 +1135,36 @@ def test_oneshot_units_avoid_settings_systemd_refuses() -> None:
         text = unit.read_text(encoding="utf-8")
         if "Type=oneshot" in text:
             assert "RestartForceExitStatus=" not in text, f"{unit}: systemd refuses to load this on Type=oneshot"
+
+
+def test_deploy_ssh_multiplexed_and_pinned() -> None:
+    from pathlib import Path
+
+    workflow = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
+    ssh_opts = next(line for line in workflow.splitlines() if line.strip().startswith('SSH_OPTS="'))
+
+    for option in (
+        "ControlMaster=auto",
+        "ControlPath=$HOME/.ssh/cm-%C",
+        "ControlPersist=",
+        "StrictHostKeyChecking=yes",
+        "UserKnownHostsFile=$HOME/.ssh/known_hosts_vps",
+    ):
+        assert option in ssh_opts
+    exit_line = '          ssh $SSH_OPTS -O exit "$REMOTE_USER@$HOST" >/dev/null 2>&1 || true'
+    assert exit_line in workflow
+    assert workflow.index("          EOF\n") < workflow.index(exit_line)
+
+
+def test_deploy_workflow_has_no_node20_action_pins() -> None:
+    from pathlib import Path
+
+    workflow = Path(".github/workflows/deploy.yml").read_text(encoding="utf-8")
+    node20_pins = (
+        "d0cc045d04ccac9d8b7881df0226f9e82c39688e",
+        "8d2750c68a42422c14e847fe6c8ac0403b4cbd6f",
+        "c94ce9fb468520275223c153574b00df6fe4bcc9",
+        "10e90e3645eae34f1e60eeb005ba3a3d33f178e8",
+    )
+
+    assert not any(pin in workflow for pin in node20_pins)

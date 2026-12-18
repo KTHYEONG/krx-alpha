@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import importlib.util
+import itertools
 import json
 import sys
 from pathlib import Path
@@ -118,7 +120,9 @@ def test_weekdays_wrap_belongs_to_start_day(tmp_path: Path) -> None:
         json.dumps([]),
     ],
 )
-def test_malformed_file_is_named_and_never_waits(tmp_path: Path, content: str, capsys: pytest.CaptureFixture[str]) -> None:
+def test_malformed_file_is_named_and_never_waits(
+    tmp_path: Path, content: str, capsys: pytest.CaptureFixture[str]
+) -> None:
     gate = _load_gate()
     tmp_path.mkdir(exist_ok=True)
     bad = tmp_path / "bad.json"
@@ -137,9 +141,38 @@ def test_own_malformed_file_still_errors(tmp_path: Path) -> None:
     assert _run(gate, tmp_path, dt.datetime(2026, 12, 14, 12, 0, tzinfo=dt.UTC)) == 2
 
 
-def test_wait_times_out_with_75(tmp_path: Path) -> None:
+def test_wait_times_out_with_75(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     gate = _load_gate()
     _write(tmp_path, "crypto-pilot", [_window("22:45", "23:45")])
+    clock = [dt.datetime(2026, 12, 14, 23, 0, tzinfo=dt.UTC)]
+    polls = [0]
+
+    def _sleep(seconds: float) -> None:
+        clock[0] += dt.timedelta(seconds=seconds)
+        polls[0] += 1
+        slipped_end = (dt.datetime(2026, 12, 14, 23, 45) + dt.timedelta(minutes=15 * polls[0])).strftime("%H:%M")
+        _write(tmp_path, "crypto-pilot", [_window("22:45", slipped_end)])
+
+    rc = gate.main(
+        ["--exclude-project", "krx-alpha", "--windows-dir", str(tmp_path), "--wait", "--max-wait-s", "3600"],
+        now=lambda: clock[0],
+        sleep=_sleep,
+    )
+
+    out = capsys.readouterr().out
+    waiting_s = [int(line.split("waited_s=")[1].split()[0]) for line in out.splitlines() if "status=waiting" in line]
+    assert rc == 75
+    assert "status=deferred" in out.splitlines()[-1]
+    assert waiting_s[0] == 0
+    assert all(later - earlier <= 300 for earlier, later in itertools.pairwise(waiting_s))
+    assert clock[0] - dt.datetime(2026, 12, 14, 23, 0, tzinfo=dt.UTC) <= dt.timedelta(seconds=3600)
+
+
+def test_wait_defers_immediately_when_window_outlasts_budget(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    gate = _load_gate()
+    _write(tmp_path, "crypto-pilot", [_window("22:45", "23:45", name="w")])
     at = dt.datetime(2026, 12, 14, 23, 0, tzinfo=dt.UTC)
     slept: list[float] = []
 
@@ -149,8 +182,97 @@ def test_wait_times_out_with_75(tmp_path: Path) -> None:
         sleep=slept.append,
     )
 
+    out = capsys.readouterr().out
     assert rc == 75
-    assert sum(slept) == pytest.approx(60.0)
+    assert slept == []
+    assert "status=deferred" in out
+    assert "blocker=crypto-pilot/w" in out
+    assert "until=2026-12-15T08:45+09:00" in out
+    assert "wait_needed_s=2700" in out
+
+
+def test_waiting_line_first_and_every_5_min(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    gate = _load_gate()
+    _write(tmp_path, "crypto-pilot", [_window("22:45", "23:45")])
+    clock = [dt.datetime(2026, 12, 14, 23, 33, tzinfo=dt.UTC)]
+
+    def _sleep(seconds: float) -> None:
+        clock[0] += dt.timedelta(seconds=seconds)
+
+    rc = gate.main(
+        ["--exclude-project", "krx-alpha", "--windows-dir", str(tmp_path), "--wait", "--max-wait-s", "5400"],
+        now=lambda: clock[0],
+        sleep=_sleep,
+    )
+
+    lines = capsys.readouterr().out.splitlines()
+    waiting_s = [int(line.split("waited_s=")[1].split()[0]) for line in lines if "status=waiting" in line]
+    assert rc == 0
+    assert waiting_s == [0, 300, 600]
+    assert "status=clear" in lines[-1]
+
+
+def test_projected_clear_follows_chained_windows() -> None:
+    gate = _load_gate()
+    kst = dt.timezone(dt.timedelta(hours=9))
+    windows = [
+        gate.Window("k-stock-engine", "a", gate._REPORT_TZ, True, dt.time(8, 20), dt.time(9, 10)),
+        gate.Window("k-stock-engine", "b", gate._REPORT_TZ, True, dt.time(8, 50), dt.time(9, 40)),
+        gate.Window("k-closing-alpha", "c", gate._REPORT_TZ, True, dt.time(8, 30), dt.time(9, 40)),
+    ]
+    monday_0835 = dt.datetime(2026, 12, 14, 8, 35, tzinfo=kst)
+    saturday_0835 = dt.datetime(2026, 12, 19, 8, 35, tzinfo=kst)
+    clear_0940 = dt.datetime(2026, 12, 14, 9, 40, tzinfo=gate._REPORT_TZ)
+
+    assert gate.projected_clear(windows, monday_0835, exclude_project="krx-alpha") == clear_0940
+    assert gate.projected_clear(windows, monday_0835, exclude_project="k-stock-engine") == clear_0940
+    assert gate.projected_clear(windows, saturday_0835, exclude_project="krx-alpha") == saturday_0835
+
+
+def test_projected_clear_wrapping_window() -> None:
+    gate = _load_gate()
+    window = gate.Window("crypto-pilot", "w", gate.ZoneInfo("UTC"), False, dt.time(23, 0), dt.time(1, 0))
+
+    assert gate.projected_clear(
+        [window], dt.datetime(2026, 12, 14, 23, 30, tzinfo=dt.UTC), exclude_project="krx-alpha"
+    ) == dt.datetime(2026, 12, 15, 1, 0, tzinfo=dt.UTC)
+
+
+def test_projected_clear_unbounded_returns_none(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    gate = _load_gate()
+    _write(tmp_path, "crypto-pilot", [_window("00:00", "12:00", name="am"), _window("12:00", "00:00", name="pm")])
+    at = dt.datetime(2026, 12, 14, 6, 0, tzinfo=dt.UTC)
+
+    assert gate.projected_clear(gate.load_all(tmp_path), at, exclude_project="krx-alpha") is None
+    rc = gate.main(
+        ["--exclude-project", "krx-alpha", "--windows-dir", str(tmp_path), "--wait", "--max-wait-s", "5400"],
+        now=lambda: at,
+        sleep=lambda _s: None,
+    )
+    assert rc == 75
+    assert "until=na" in capsys.readouterr().out
+
+
+def test_inside_line_carries_until(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _write(tmp_path, "crypto-pilot", [_window("22:45", "23:45")])
+
+    assert _run(_load_gate(), tmp_path, dt.datetime(2026, 12, 14, 23, 0, tzinfo=dt.UTC)) == 3
+    assert capsys.readouterr().out.rstrip().endswith("until=2026-12-15T08:45+09:00")
+
+
+def test_every_print_is_flushed() -> None:
+    source = Path("deploy/host/vps_window_gate.py").read_text(encoding="utf-8")
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "print"
+    ]
+
+    assert calls
+    assert all(
+        any(kw.arg == "flush" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in call.keywords)
+        for call in calls
+    )
 
 
 def test_wait_returns_clear_when_window_ends(tmp_path: Path) -> None:
@@ -186,10 +308,6 @@ def test_repo_krx_windows_file_is_valid() -> None:
 def test_gate_script_is_stdlib_only() -> None:
     source = Path("deploy/host/vps_window_gate.py").read_text(encoding="utf-8")
     stdlib = set(sys.stdlib_module_names) | {"__future__"}
-    imported = {
-        line.split()[1].split(".")[0]
-        for line in source.splitlines()
-        if line.startswith(("import ", "from "))
-    }
+    imported = {line.split()[1].split(".")[0] for line in source.splitlines() if line.startswith(("import ", "from "))}
 
     assert imported <= stdlib

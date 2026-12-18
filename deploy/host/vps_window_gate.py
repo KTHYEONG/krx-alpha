@@ -27,6 +27,9 @@ EXIT_TIMEOUT: Final[int] = 75
 _DEFAULT_DIR: Final = "~/.config/vps-windows"
 _DIR_ENV: Final = "VPS_WINDOWS_DIR"
 _POLL_S: Final[float] = 30.0
+_WAITING_LOG_EVERY_S: Final[float] = 300.0
+_CLEAR_SEARCH_MAX_STEPS: Final[int] = 64
+_REPORT_TZ: Final = ZoneInfo("Asia/Seoul")
 _ALLOWED_TZ: Final[frozenset[str]] = frozenset({"UTC", "Asia/Seoul"})
 _ALLOWED_DAYS: Final[frozenset[str]] = frozenset({"daily", "weekdays"})
 _SATURDAY: Final[int] = 5
@@ -54,6 +57,14 @@ class Window:
         if clock < self.end:
             return self._day_ok(local.date() - dt.timedelta(days=1))
         return False
+
+    def occurrence_end(self, now: dt.datetime) -> dt.datetime:
+        """Aware end of the occurrence containing ``now``; the caller guarantees ``contains(now)``."""
+        local = now.astimezone(self.tz)
+        day = local.date()
+        if self.start >= self.end and local.time().replace(tzinfo=None) >= self.start:
+            day += dt.timedelta(days=1)
+        return dt.datetime.combine(day, self.end, tzinfo=self.tz)
 
     def _day_ok(self, day: dt.date) -> bool:
         return not self.weekdays_only or day.weekday() < _SATURDAY
@@ -136,6 +147,21 @@ def active_windows(windows: Sequence[Window], now: dt.datetime, *, exclude_proje
     return [w for w in windows if w.project != exclude_project and w.contains(now)]
 
 
+def projected_clear(windows: Sequence[Window], now: dt.datetime, *, exclude_project: str) -> dt.datetime | None:
+    """Earliest instant >= ``now`` with no other-project window active; None if not clear within the search bound."""
+    instant = now
+    for _ in range(_CLEAR_SEARCH_MAX_STEPS):
+        blockers = active_windows(windows, instant, exclude_project=exclude_project)
+        if not blockers:
+            return instant
+        instant = max(w.occurrence_end(instant) for w in blockers)
+    return None
+
+
+def _until_text(until: dt.datetime | None) -> str:
+    return "na" if until is None else until.astimezone(_REPORT_TZ).isoformat(timespec="minutes")
+
+
 def _utc_now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
@@ -164,25 +190,53 @@ def main(
     directory = args.windows_dir or Path(os.environ.get(_DIR_ENV, _DEFAULT_DIR)).expanduser()
     exclude: str = args.exclude_project
     waited = 0.0
+    last_logged: float | None = None
     while True:
         try:
             windows = load_all(directory)
         except MalformedWindowsError as exc:
-            print(f"[SYS] stage=window_gate status=malformed file={exc.path} reason={exc.reason}", file=sys.stderr)  # noqa: T201 - CLI protocol
+            print(  # noqa: T201 - CLI protocol
+                f"[SYS] stage=window_gate status=malformed file={exc.path} reason={exc.reason}",
+                file=sys.stderr,
+                flush=True,
+            )  # noqa: T201 - CLI protocol
             return EXIT_MALFORMED
-        inside = active_windows(windows, now(), exclude_project=exclude)
+        instant = now()
+        inside = active_windows(windows, instant, exclude_project=exclude)
         if not inside:
-            print(f"[SYS] stage=window_gate status=clear project={exclude} waited_s={waited:.0f}")  # noqa: T201 - CLI protocol
+            print(f"[SYS] stage=window_gate status=clear project={exclude} waited_s={waited:.0f}", flush=True)  # noqa: T201 - CLI protocol
             return EXIT_CLEAR
+        until = projected_clear(windows, instant, exclude_project=exclude)
+        until_text = _until_text(until)
         if not args.wait:
-            print(f"[SYS] stage=window_gate status=inside project={exclude} windows={_describe(inside)}")  # noqa: T201 - CLI protocol
+            print(  # noqa: T201 - CLI protocol
+                f"[SYS] stage=window_gate status=inside project={exclude} windows={_describe(inside)} until={until_text}",
+                flush=True,
+            )
             return EXIT_INSIDE
         remaining = float(args.max_wait_s) - waited
+        blocker = _describe(inside)
         if remaining <= 0:
             print(  # noqa: T201 - CLI protocol
-                f"[SYS] stage=window_gate status=timeout project={exclude} windows={_describe(inside)} waited_s={waited:.0f}"
+                f"[SYS] stage=window_gate status=timeout project={exclude} windows={blocker} waited_s={waited:.0f}",
+                flush=True,
             )
             return EXIT_TIMEOUT
+        if until is None or (until - instant).total_seconds() > remaining:
+            wait_needed = "na" if until is None else str(int((until - instant).total_seconds()))
+            print(  # noqa: T201 - CLI protocol
+                f"[SYS] stage=window_gate status=deferred project={exclude} blocker={blocker} until={until_text} "
+                f"wait_needed_s={wait_needed} max_wait_s={int(args.max_wait_s)} waited_s={waited:.0f}",
+                flush=True,
+            )
+            return EXIT_TIMEOUT
+        if last_logged is None or waited - last_logged >= _WAITING_LOG_EVERY_S:
+            print(  # noqa: T201 - CLI protocol
+                f"[SYS] stage=window_gate status=waiting project={exclude} blocker={blocker} until={until_text} "
+                f"waited_s={waited:.0f} remaining_s={remaining:.0f}",
+                flush=True,
+            )
+            last_logged = waited
         step = min(_POLL_S, remaining)
         sleep(step)
         waited += step
