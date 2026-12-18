@@ -15,6 +15,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from zoneinfo import ZoneInfo
 
 from src.core.config import (
     LS_MARKET_STATE_PAIRS,
@@ -28,7 +29,7 @@ from src.core.config import (
 )
 from src.core.errors import KrxAlphaError
 from src.core.observability import EVENT
-from src.core.session_anchors import resolve_session_anchors
+from src.core.session_anchors import SessionAnchors, resolve_session_anchors
 from src.realtime.adapters.json_ws import RejectedPairHold
 from src.realtime.adapters.ls import LS_NXT_STREAMS
 from src.realtime.adapters.registry import RegularAdapterContext, regular_vendor
@@ -263,6 +264,10 @@ def _pair_plan_streams(pair_plan: Mapping[str, tuple[str, ...]]) -> tuple[str, .
 
 def _profile_venue(profile: RegularStreamProfile) -> str:
     return profile.route.venue.value if profile.route is not None else "krx"
+
+
+def _regular_open_ns(anchors: SessionAnchors) -> int:
+    return int(dt.datetime.combine(anchors.date, anchors.regular_open, tzinfo=ZoneInfo("Asia/Seoul")).timestamp()) * 1_000_000_000
 
 
 def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -565,6 +570,7 @@ async def run_regular_stream(
                 # Only shard 0 may open standbys: the spare LS session is then never contended across shards.
                 on_exceeded=swap_request.request if profile.proactive_handover and shard_index == 0 else None,
                 session_close_ns=getattr(session.manifest, "expected_close_ns", 0) or None,
+                session_open_ns=_regular_open_ns(anchors) if venue == "krx" else None,
             ),
             frame_observers=(open_watch,),
             feed_health=FeedHealthConfig(

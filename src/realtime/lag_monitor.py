@@ -7,10 +7,13 @@ import logging
 import re
 import statistics
 import time
-from collections.abc import Callable
-from typing import Final
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Final, Literal
 from zoneinfo import ZoneInfo
 
+from src.core.observability import EVENT, process_identity_tags
 from src.realtime.contracts import L0Frame
 
 logger = logging.getLogger(__name__)
@@ -24,6 +27,11 @@ PLACEHOLDER_EVENT_TIME = "000000"
 # The random-end closing auction finishes within ~30 s of the close, so a backlog there still alerts for the first
 # 120 s; the DB closing-book resend arrives ~10 min after the close (15:40 on 11-23 and 12-11).
 LAG_POST_CLOSE_GRACE_S: Final = 120.0
+# The 12-18 open backlog built over the first ~60 s and cleared by cut-over at +58 s; 180 s covers shifted opens.
+LAG_OPEN_BURST_S: Final = 180.0
+LAG_RECOVER_WINDOWS: Final = 2
+
+ConnRole = Literal["primary", "standby", "draining", "unknown"]
 
 
 def _event_stamp(frame: L0Frame) -> str | None:
@@ -62,6 +70,100 @@ def event_second_of(frame: L0Frame) -> int | None:
     return hour * 3600 + minute * 60 + second
 
 
+def connect_ns_of(conn_id: str) -> int | None:
+    """Return the connect wall time in ns from an adapter id shaped `<vendor>-<time_ns>`, or None when absent."""
+    _, sep, suffix = conn_id.rpartition("-")
+    if not sep or not (suffix.isascii() and suffix.isdigit()):
+        return None
+    return int(suffix)
+
+
+def infer_conn_roles(symbols_of: dict[str, set[str]]) -> dict[str, ConnRole]:
+    """Return each connection's role from symbol overlap with other connections and connect age."""
+    roles: dict[str, ConnRole] = {}
+    for conn, owned in symbols_of.items():
+        overlap = [other for other, symbols in symbols_of.items() if other != conn and not owned.isdisjoint(symbols)]
+        if not overlap:
+            roles[conn] = "primary"
+            continue
+        ages = {member: connect_ns_of(member) for member in (conn, *overlap)}
+        if any(age is None for age in ages.values()):
+            roles[conn] = "unknown"
+            continue
+        known = [age for age in ages.values() if age is not None]
+        mine = ages[conn]
+        if mine == min(known):
+            roles[conn] = "primary"
+        elif mine == max(known):
+            roles[conn] = "standby"
+        else:
+            roles[conn] = "draining"
+    return roles
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowAttribution:
+    stream: str
+    conn: str
+    role: str
+    conn_age_s: str
+    dominant_share: float
+    stream_counts: str
+    conn_stats: str
+    phase: str
+    since_open_s: str
+
+
+def _group_medians(rows: Iterable[tuple[str, float]]) -> dict[str, tuple[int, float]]:
+    grouped: dict[str, list[float]] = {}
+    for key, lag in rows:
+        grouped.setdefault(key, []).append(lag)
+    return {key: (len(lags), statistics.median(lags)) for key, lags in grouped.items()}
+
+
+def _worst(medians: dict[str, tuple[int, float]]) -> str:
+    """Key with the highest median lag; ties go to more samples, then the name ascending."""
+    return min(medians, key=lambda key: (-medians[key][1], -medians[key][0], key))
+
+
+def _attribute(
+    *,
+    judged: list[tuple[str, str, float]],
+    kept: list[tuple[str, str, float]],
+    conns: list[str],
+    streams: list[str],
+    symbols_of: dict[str, set[str]],
+    recvs: list[float],
+    dominant: str,
+    session_open_s: float | None,
+) -> _WindowAttribution:
+    roles = infer_conn_roles(symbols_of)
+    stream = _worst(_group_medians((stream, lag) for stream, _, lag in judged))
+    conn = _worst(_group_medians((conn_id, lag) for _, conn_id, lag in judged))
+    age = connect_ns_of(conn)
+    conn_age = "na" if age is None else f"{max(recvs) - age / _NS:.0f}"
+    kept_by_conn = _group_medians((conn_id, lag) for _, conn_id, lag in kept)
+    ordered = sorted(set(conns), key=lambda c: (connect_ns_of(c) is None, connect_ns_of(c) or 0, c))
+    conn_stats = ",".join(
+        f"{c[-6:]}:{roles[c]}:{kept_by_conn[c][0]}:{kept_by_conn[c][1]:.1f}" if c in kept_by_conn else f"{c[-6:]}:{roles[c]}:0:na"
+        for c in ordered
+    )
+    stream_counts = ",".join(f"{name}:{count}" for name, count in sorted(Counter(streams).items()))
+    since = None if session_open_s is None else min(recvs) - session_open_s
+    phase = "open_burst" if since is not None and 0 <= since < LAG_OPEN_BURST_S else "regular"
+    return _WindowAttribution(
+        stream=stream,
+        conn=conn,
+        role=roles[conn],
+        conn_age_s=conn_age,
+        dominant_share=conns.count(dominant) / len(conns),
+        stream_counts=stream_counts,
+        conn_stats=conn_stats,
+        phase=phase,
+        since_open_s="na" if since is None else f"{since:.0f}",
+    )
+
+
 class LagMonitor:
     """Alerts once per episode when the windowed median delivery lag exceeds `threshold_s`, then calls `on_exceeded`.
 
@@ -83,11 +185,15 @@ class LagMonitor:
         wall_ns: Callable[[], int] = time.time_ns,
         on_exceeded: Callable[[], None] | None = None,
         session_close_ns: int | None = None,
+        session_open_ns: int | None = None,
+        recover_windows: int = LAG_RECOVER_WINDOWS,
     ) -> None:
         if threshold_s <= 0 or window_s <= 0:
             raise ValueError("threshold_s and window_s must be positive")
         if sample_every < 1 or min_samples < 1:
             raise ValueError("sample_every and min_samples must be >= 1")
+        if recover_windows < 1:
+            raise ValueError("recover_windows must be >= 1")
         self._threshold_s = threshold_s
         self._window_s = window_s
         self._sample_every = sample_every
@@ -95,6 +201,8 @@ class LagMonitor:
         self._wall_ns = wall_ns
         self._on_exceeded = on_exceeded
         self._session_close_s = None if session_close_ns is None else session_close_ns / _NS
+        self._session_open_s = None if session_open_ns is None else session_open_ns / _NS
+        self._recover_windows = recover_windows
         self._seen = 0
         self._window_id: int | None = None
         self._lags: list[float] = []
@@ -102,7 +210,9 @@ class LagMonitor:
         self._recv_s: list[float] = []
         self._lag_conns: list[str] = []
         self._lag_symbols: list[str] = []
+        self._lag_streams: list[str] = []
         self._alerted = False
+        self._healthy_streak = 0
 
     @property
     def alerted(self) -> bool:
@@ -118,14 +228,17 @@ class LagMonitor:
             if lag_s is None:
                 return
             window_id = int(frame.recv_wall_ns // (self._window_s * _NS))
-            if self._window_id is not None and window_id != self._window_id:
-                self._close_window(frame.stream)
-            self._window_id = window_id
+            if self._window_id is None:
+                self._window_id = window_id
+            elif window_id > self._window_id:
+                self._close_window()
+                self._window_id = window_id
             self._lags.append(lag_s)
             self._events_s.append(frame.recv_wall_ns / _NS - lag_s)
             self._recv_s.append(frame.recv_wall_ns / _NS)
             self._lag_conns.append(frame.conn_id)
             self._lag_symbols.append(frame.symbol)
+            self._lag_streams.append(frame.stream)
         except Exception:  # noqa: BLE001 - monitoring must never break the receive loop
             logger.debug("[DATA] stage=ingest_lag status=SKIP", exc_info=True)
 
@@ -138,17 +251,18 @@ class LagMonitor:
             return False
         return event_s >= self._session_close_s and recv_s >= self._session_close_s + LAG_POST_CLOSE_GRACE_S
 
-    def _close_window(self, stream: str) -> None:
+    def _close_window(self) -> None:
         all_lags, self._lags = self._lags, []
         events, self._events_s = self._events_s, []
         recvs, self._recv_s = self._recv_s, []
         conns, self._lag_conns = self._lag_conns, []
         symbols, self._lag_symbols = self._lag_symbols, []
+        streams, self._lag_streams = self._lag_streams, []
         dominant = max(set(conns), key=lambda conn: (conns.count(conn), conn))
         symbols_of: dict[str, set[str]] = {}
         for conn, symbol in zip(conns, symbols, strict=True):
             symbols_of.setdefault(conn, set()).add(symbol)
-        judged = {conn for conn, owned in symbols_of.items() if conn == dominant or owned.isdisjoint(symbols_of[dominant])}
+        judged_conns = {conn for conn, owned in symbols_of.items() if conn == dominant or owned.isdisjoint(symbols_of[dominant])}
         # A frame stamped far behind its connection's newest stamp in the window carries a frozen time, not its
         # delivery time (DB re-sends the closing book stamped 1530xx after 15:30; 11-23 15:40 read as 577 s lag).
         # A real backlog delays one connection's frames together, so their stamps stay close to each other.
@@ -156,32 +270,70 @@ class LagMonitor:
         newest: dict[str, float] = {}
         for conn, event in zip(conns, events, strict=True):
             newest[conn] = max(event, newest.get(conn, event))
-        lags = [
-            lag
-            for lag, conn, event, recv in zip(all_lags, conns, events, recvs, strict=True)
-            if conn in judged and event >= newest[conn] - self._threshold_s and not self._is_close_resend(event, recv)
+        kept = [
+            (stream, conn, lag)
+            for lag, conn, stream, event, recv in zip(all_lags, conns, streams, events, recvs, strict=True)
+            if event >= newest[conn] - self._threshold_s and not self._is_close_resend(event, recv)
         ]
-        if len(lags) < self._min_samples:
+        judged = [row for row in kept if row[1] in judged_conns]
+        if len(judged) < self._min_samples:
             return
-        p50 = statistics.median(lags)
+        p50 = statistics.median(lag for _, _, lag in judged)
         if not self._alerted and p50 > self._threshold_s:
             self._alerted = True
+            self._healthy_streak = 0
+            attribution = _attribute(
+                judged=judged, kept=kept, conns=conns, streams=streams, symbols_of=symbols_of,
+                recvs=recvs, dominant=dominant, session_open_s=self._session_open_s,
+            )
             logger.critical(
                 "[DATA] stage=ingest_lag status=CRITICAL reason=live_lag_exceeded stream=%s p50_s=%.1f max_s=%.1f "
-                "threshold_s=%.1f samples=%d",
-                stream,
+                "threshold_s=%.1f samples=%d conn=%s role=%s conn_age_s=%s dominant_share=%.2f stream_counts=%s "
+                "conn_stats=%s phase=%s since_open_s=%s%s",
+                attribution.stream,
                 p50,
-                max(lags),
+                max(lag for _, _, lag in judged),
                 self._threshold_s,
-                len(lags),
+                len(judged),
+                attribution.conn,
+                attribution.role,
+                attribution.conn_age_s,
+                attribution.dominant_share,
+                attribution.stream_counts,
+                attribution.conn_stats,
+                attribution.phase,
+                attribution.since_open_s,
+                process_identity_tags(),
             )
             if self._on_exceeded is not None:
                 self._on_exceeded()
         elif self._alerted and p50 <= self._threshold_s / 2:
-            self._alerted = False
-            logger.info(
-                "[DATA] stage=ingest_lag status=RECOVERED stream=%s p50_s=%.1f threshold_s=%.1f",
-                stream,
-                p50,
-                self._threshold_s,
+            self._healthy_streak += 1
+            if self._healthy_streak >= self._recover_windows:
+                self._alerted = False
+                self._healthy_streak = 0
+                attribution = _attribute(
+                judged=judged, kept=kept, conns=conns, streams=streams, symbols_of=symbols_of,
+                recvs=recvs, dominant=dominant, session_open_s=self._session_open_s,
             )
+                logger.info(
+                    "[DATA] stage=ingest_lag status=RECOVERED stream=%s p50_s=%.1f threshold_s=%.1f samples=%d "
+                    "conn=%s role=%s dominant_share=%.2f stream_counts=%s conn_stats=%s phase=%s since_open_s=%s "
+                    "recover_windows=%d%s",
+                    attribution.stream,
+                    p50,
+                    self._threshold_s,
+                    len(judged),
+                    attribution.conn,
+                    attribution.role,
+                    attribution.dominant_share,
+                    attribution.stream_counts,
+                    attribution.conn_stats,
+                    attribution.phase,
+                    attribution.since_open_s,
+                    self._recover_windows,
+                    process_identity_tags(),
+                    extra=EVENT,
+                )
+        elif self._alerted:
+            self._healthy_streak = 0

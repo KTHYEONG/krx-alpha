@@ -234,3 +234,156 @@ def test_pre_close_backlog_still_alerts_with_session_close() -> None:
     monitor = LagMonitor(threshold_s=10.0, window_s=5.0, sample_every=1, session_close_ns=_ns(_CLOSE_1530_S))
     _alert_after(monitor, [(15 * 3600 + 20 * 60 + 20 + i * 0.1, 15 * 3600 + 20 * 60 + i % 4) for i in range(20)])
     assert monitor.alerted
+
+
+def _rec(recv_s: float, event_s: int, *, stream: str = "H0STCNT0", conn: str = "c", symbol: str = "005930") -> L0Frame:
+    return L0Frame("ls", stream, symbol, "{}", 1, _ns(recv_s), 1, conn, exchange_event_time=_hms(event_s))
+
+
+def test_out_of_order_recv_does_not_close_window(caplog: pytest.LogCaptureFixture) -> None:
+    monitor = LagMonitor(threshold_s=10.0, sample_every=1)
+    window_ids: list[int | None] = []
+    with caplog.at_level(logging.CRITICAL):
+        for sec in range(32400, 32410):
+            for _ in range(6):
+                monitor.observe(_rec(sec + 0.5, sec - 40))
+                window_ids.append(monitor._window_id)
+        monitor.observe(_rec(32407.5, 32367))
+        window_ids.append(monitor._window_id)
+        for sec in range(32410, 32420):
+            for _ in range(6):
+                monitor.observe(_rec(sec + 0.5, sec - 40))
+                window_ids.append(monitor._window_id)
+    seen = [w for w in window_ids if w is not None]
+    assert seen == sorted(seen)
+    assert len([r for r in caplog.records if r.levelno == logging.CRITICAL]) == 1
+
+
+def test_handover_overlap_does_not_flap(caplog: pytest.LogCaptureFixture) -> None:
+    calls: list[int] = []
+    monitor = LagMonitor(threshold_s=10.0, sample_every=1, on_exceeded=lambda: calls.append(1))
+    with caplog.at_level(logging.INFO):
+        for sec in range(32400, 32420):
+            for _ in range(6):
+                monitor.observe(_rec(sec + 0.5, sec - 20, conn="ls-100"))
+        for sec in range(32420, 32450):
+            for _ in range(3):
+                monitor.observe(_rec(sec + 0.5, sec, conn="ls-200"))
+            for _ in range(3):
+                monitor.observe(_rec(sec - 6.5, sec - 20, conn="ls-100"))
+    critical = [r for r in caplog.records if r.levelno == logging.CRITICAL]
+    recovered = [r for r in caplog.records if "status=RECOVERED" in r.getMessage()]
+    assert len(critical) == 1
+    assert calls == [1]
+    assert len(recovered) <= 1
+
+
+def test_critical_names_lagging_stream_not_window_opener(caplog: pytest.LogCaptureFixture) -> None:
+    monitor = LagMonitor(threshold_s=10.0, sample_every=1)
+    with caplog.at_level(logging.CRITICAL):
+        for sec in range(32400, 32410):
+            for _ in range(3):
+                monitor.observe(_rec(sec + 0.5, sec, stream="H0STCNT0", conn="ls-200", symbol="005930"))
+            for _ in range(3):
+                monitor.observe(_rec(sec + 0.5, sec - 30, stream="H0STASP0", conn="ls-100", symbol="000660"))
+        monitor.observe(_rec(32410.5, 32410, stream="H0STCNT0", conn="ls-200", symbol="005930"))
+    assert len(caplog.records) == 1
+    assert "stream=H0STASP0" in caplog.records[0].getMessage()
+
+
+def test_critical_carries_attribution_fields(caplog: pytest.LogCaptureFixture) -> None:
+    from src.core.log_format import clear_process_identity, set_process_identity
+
+    set_process_identity(vendor="ls", venue="krx", shard="ls-regular-0")
+    try:
+        monitor = LagMonitor(threshold_s=10.0, sample_every=1)
+        with caplog.at_level(logging.CRITICAL):
+            for sec in range(32400, 32410):
+                for _ in range(8):
+                    monitor.observe(_rec(sec + 0.5, sec - 30, conn="ls-100"))
+                for _ in range(2):
+                    monitor.observe(_rec(sec + 0.5, sec, conn="ls-200"))
+            monitor.observe(_rec(32410.5, 32410, conn="ls-100"))
+        assert len(caplog.records) == 1
+        text = caplog.records[0].getMessage()
+        assert "conn=ls-100 role=primary" in text
+        assert "conn_age_s=" in text
+        assert "dominant_share=0.80" in text
+        assert "stream_counts=H0STCNT0:" in text
+        assert "conn_stats=ls-100:primary:" in text
+        assert ",ls-200:standby:" in text
+        assert text.endswith(" venue=krx shard=ls-regular-0")
+        assert "stage=ingest_lag status=CRITICAL reason=live_lag_exceeded stream=H0STCNT0 p50_s=" in text
+    finally:
+        clear_process_identity()
+
+
+def test_phase_open_burst_then_regular(caplog: pytest.LogCaptureFixture) -> None:
+    def _critical_text(open_ns: int | None, start: int) -> str:
+        monitor = LagMonitor(threshold_s=10.0, sample_every=1, session_open_ns=open_ns)
+        with caplog.at_level(logging.CRITICAL):
+            caplog.clear()
+            _feed(monitor, start, 10, lag_s=40)
+            monitor.observe(_rec(start + 10.5, start + 10 - 40))
+        return caplog.records[0].getMessage()
+
+    burst = _critical_text(_ns(32400), 32440)
+    assert "phase=open_burst since_open_s=40" in burst
+    regular = _critical_text(_ns(32400), 33000)
+    assert "phase=regular since_open_s=600" in regular
+    unopened = _critical_text(None, 32440)
+    assert "phase=regular since_open_s=na" in unopened
+
+
+def test_recovered_is_event_and_needs_consecutive_windows(caplog: pytest.LogCaptureFixture) -> None:
+    monitor = LagMonitor(threshold_s=10.0, sample_every=1)
+    with caplog.at_level(logging.INFO):
+        _feed(monitor, 32400, 10, lag_s=40)
+        _feed(monitor, 32410, 5, lag_s=1)
+        _feed(monitor, 32415, 5, lag_s=6)
+        _feed(monitor, 32420, 5, lag_s=1)
+        _feed(monitor, 32425, 5, lag_s=1)
+        assert not [r for r in caplog.records if "status=RECOVERED" in r.getMessage()]
+        monitor.observe(_rec(32430.5, 32430 - 1))
+    recovered = [r for r in caplog.records if "status=RECOVERED" in r.getMessage()]
+    assert len(recovered) == 1
+    assert getattr(recovered[0], "krx_event", False) is True
+    assert recovered[0].levelno == logging.INFO
+    assert "recover_windows=2" in recovered[0].getMessage()
+
+
+def test_sparse_window_keeps_streak(caplog: pytest.LogCaptureFixture) -> None:
+    monitor = LagMonitor(threshold_s=10.0, sample_every=1)
+    with caplog.at_level(logging.INFO):
+        _feed(monitor, 32400, 10, lag_s=40)
+        _feed(monitor, 32410, 5, lag_s=1)
+        for _ in range(2):
+            monitor.observe(_rec(32415.5, 32414))
+        _feed(monitor, 32420, 5, lag_s=1)
+        monitor.observe(_rec(32425.5, 32425))
+    assert len([r for r in caplog.records if "status=RECOVERED" in r.getMessage()]) == 1
+
+
+def test_invalid_recover_windows_raise() -> None:
+    with pytest.raises(ValueError, match=">= 1"):
+        LagMonitor(threshold_s=1.0, recover_windows=0)
+
+
+def test_infer_roles_rules() -> None:
+    from src.realtime.lag_monitor import infer_conn_roles
+
+    assert infer_conn_roles({"ls-1": {"A"}}) == {"ls-1": "primary"}
+    assert infer_conn_roles({"ls-100": {"A"}, "ls-200": {"A"}}) == {"ls-100": "primary", "ls-200": "standby"}
+    three = infer_conn_roles({"ls-100": {"A"}, "ls-200": {"A"}, "ls-300": {"A"}})
+    assert three == {"ls-100": "primary", "ls-200": "draining", "ls-300": "standby"}
+    assert infer_conn_roles({"ls-100": {"A"}, "x": {"A"}}) == {"ls-100": "unknown", "x": "unknown"}
+    assert infer_conn_roles({"ls-100": {"A"}, "ls-200": {"B"}}) == {"ls-100": "primary", "ls-200": "primary"}
+    assert infer_conn_roles({}) == {}
+
+
+def test_connect_ns_parse() -> None:
+    from src.realtime.lag_monitor import connect_ns_of
+
+    assert connect_ns_of("ls-1797519548683000000") == 1797519548683000000
+    assert connect_ns_of("c") is None
+    assert connect_ns_of("ls-abc") is None

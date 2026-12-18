@@ -786,3 +786,26 @@ def test_ls_subscription_budget_reserves_the_market_symbol() -> None:
 
     settings = CollectorSettings(vendor="ls", ls_active_sessions=2, ls_capacity_pairs=400)
     assert settings.subscription_symbol_budget == 399
+
+
+def test_krx_lag_monitor_gets_regular_open(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    from src.cli import collect_stream
+
+    seen: list[dict] = []
+    real_monitor = collect_stream.LagMonitor
+
+    def _monitor(**kwargs):
+        seen.append(kwargs)
+        return real_monitor(**kwargs)
+
+    monkeypatch.setattr(collect_stream, "LagMonitor", _monitor)
+    env = {"KRX_ALPHA_LS_ACTIVE_SESSIONS": "2", "KRX_ALPHA_LS_MAX_SESSIONS": "3"}
+
+    rc, _captured, _tags, _ledger = _run_shard(tmp_path, monkeypatch, index=0, symbols="005930", env=env)
+
+    assert rc == 0
+    expected = int(dt.datetime(2026, 9, 14, 9, 0, tzinfo=ZoneInfo("Asia/Seoul")).timestamp()) * 1_000_000_000
+    assert seen[0]["session_open_ns"] == expected
