@@ -87,6 +87,7 @@ def test_business_eod_emits_overdue_critical(tmp_path, monkeypatch, caplog) -> N
         host_backup_status_path=tmp_path / "host.json",
         host_backup_max_age_h=36,
         backup_page_stale_days=2,
+        bars_reconcile_lookback_days=14,
     )
     repair = RepairSettings(overdue_days=2)
     runner = object.__new__(daemon_mod.DaemonRunner)

@@ -1378,6 +1378,24 @@
           "INFO",
           "[DAEMON] stage=eod_step_timing step=%s status=START",
           [
+            "bars_reconcile"
+          ],
+          true
+        ],
+        [
+          "INFO",
+          "[DAEMON] stage=eod_step_timing step=%s status=%s elapsed_s=%.1f",
+          [
+            "bars_reconcile",
+            "OK",
+            0.0
+          ],
+          true
+        ],
+        [
+          "INFO",
+          "[DAEMON] stage=eod_step_timing step=%s status=START",
+          [
             "backup_check"
           ],
           true

@@ -7,20 +7,27 @@ import json
 import logging
 import pathlib
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 import polars as pl
 
 from src.brokers.kis.data import KisDataClient
 from src.core.errors import KrxAlphaError
+from src.core.observability import EVENT
 from src.execution.contracts import KisApiError
 from src.marketdata.bar_store import append_daily_bars, write_market_map
 from src.marketdata.krx_bars import (
+    KrxBarsError,
     backfill_bars,
     derive_market_map,
+    fetch_daily_bars,
     latest_trading_day,
 )
-from src.marketdata.partitioned_store import latest_partition_date
+from src.marketdata.partitioned_store import (
+    PartitionedStoreError,
+    latest_partition_date,
+    scan_month_partitions,
+)
 from src.marketdata.program_trade_service import (
     ProgramTradesBackfillResult,
     backfill_program_trades,
@@ -146,3 +153,133 @@ def refresh_bars_via_kis_fallback(
     appended = append_daily_bars(pathlib.Path(store_path), bars)
     logger.info("[DATA] stage=kis_fallback date=%s appended=%d status=OK", target_date.isoformat(), appended)
     return BarsRefreshResult(trading_day=target_date, appended_rows=appended, backfilled_days=0)
+
+
+BARS_RECONCILE_EXPIRY_MARGIN_DAYS: Final = 3
+
+
+@dataclass(frozen=True)
+class BarsReconcileResult:
+    candidates: tuple[dt.date, ...]
+    reconciled: tuple[dt.date, ...]
+    failed: tuple[dt.date, ...]
+    close_diff_rows: int
+    volume_diff_rows: int
+
+
+def fallback_bar_days(store_path: pathlib.Path, *, since: dt.date, until: dt.date) -> list[dt.date]:
+    """Return ascending dates in ``[since, until)`` whose stored rows all lack ``market_cap_krw``."""
+    try:
+        frame = (
+            scan_month_partitions(pathlib.Path(store_path), min_date=since, max_date=until)
+            .select("date", "market_cap_krw")
+            .filter(pl.col("date") < pl.lit(until))
+            .group_by("date")
+            .agg(pl.col("market_cap_krw").is_null().all().alias("fallback"))
+            .filter(pl.col("fallback"))
+            .sort("date")
+            .collect()
+        )
+    except PartitionedStoreError:
+        return []
+    return frame["date"].to_list()
+
+
+def reconcile_krx_bars(
+    *,
+    store_path: pathlib.Path,
+    market_map_path: pathlib.Path,
+    since: dt.date,
+    until: dt.date,
+    auth_key: str,
+    session: Any | None = None,
+) -> BarsReconcileResult:
+    """Re-fetch KRX bars for KIS-fallback dates in ``[since, until)`` and upsert them.
+
+    Per-date KRX or store failures are reported in ``failed``; they are never raised.
+    """
+    store = pathlib.Path(store_path)
+    candidates = tuple(fallback_bar_days(store, since=since, until=until))
+    if not candidates:
+        logger.info(
+            "[DATA] stage=bars_reconcile status=NOOP candidates=0 reconciled=0 failed=0 first=- last=- "
+            "close_diff_rows=0 volume_diff_rows=0",
+            extra=EVENT,
+        )
+        return BarsReconcileResult(
+            candidates=(), reconciled=(), failed=(), close_diff_rows=0, volume_diff_rows=0
+        )
+    reconciled: list[dt.date] = []
+    failed: list[dt.date] = []
+    close_diff_rows = 0
+    volume_diff_rows = 0
+    for day in candidates:
+        try:
+            bars = fetch_daily_bars(day, auth_key=auth_key, session=session)
+            stored = (
+                scan_month_partitions(store, min_date=day, max_date=day)
+                .filter(pl.col("date") == pl.lit(day))
+                .select("symbol", "close", "volume")
+                .collect()
+            )
+            joined = bars.select("symbol", "close", "volume").join(
+                stored, on="symbol", how="inner", suffix="_stored"
+            )
+            close_diff_rows += joined.filter(pl.col("close") != pl.col("close_stored")).height
+            volume_diff_rows += joined.filter(pl.col("volume") != pl.col("volume_stored")).height
+            append_daily_bars(store, bars, reference="nearest")
+        except (KrxBarsError, PartitionedStoreError) as exc:
+            logger.warning(
+                "[DATA] stage=bars_reconcile status=SKIP day=%s error_type=%s",
+                day.isoformat(),
+                type(exc).__name__,
+                exc_info=True,
+            )
+            failed.append(day)
+            continue
+        _merge_market_map(pathlib.Path(market_map_path), derive_market_map(bars))
+        reconciled.append(day)
+
+    expiring = [d for d in failed if d <= since + dt.timedelta(days=BARS_RECONCILE_EXPIRY_MARGIN_DAYS)]
+    if expiring:
+        logger.error(
+            "[DATA] stage=bars_reconcile status=EXPIRING days=%s",
+            ",".join(d.isoformat() for d in expiring),
+        )
+    status = "PARTIAL" if failed else "OK"
+    summary = (
+        "[DATA] stage=bars_reconcile status=%s candidates=%d reconciled=%d failed=%d first=%s last=%s "
+        "close_diff_rows=%d volume_diff_rows=%d"
+    )
+    args = (
+        status,
+        len(candidates),
+        len(reconciled),
+        len(failed),
+        candidates[0].isoformat(),
+        candidates[-1].isoformat(),
+        close_diff_rows,
+        volume_diff_rows,
+    )
+    if failed:
+        logger.warning(summary, *args, extra=EVENT)
+    else:
+        logger.info(summary, *args, extra=EVENT)
+    return BarsReconcileResult(
+        candidates=candidates,
+        reconciled=tuple(reconciled),
+        failed=tuple(failed),
+        close_diff_rows=close_diff_rows,
+        volume_diff_rows=volume_diff_rows,
+    )
+
+
+def _merge_market_map(path: pathlib.Path, new_entries: dict[str, str]) -> None:
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        existing = None
+    if not isinstance(existing, dict):
+        logger.warning("[DATA] stage=bars_reconcile status=MAP_SKIP reason=unreadable_market_map")
+        return
+    write_market_map(path, {**existing, **new_entries})

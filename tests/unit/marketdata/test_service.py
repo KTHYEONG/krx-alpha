@@ -724,3 +724,204 @@ def test_program_trade_coverage_returns_min_max_per_symbol(tmp_path) -> None:
         "000660": (dt.date(2026, 8, 1), dt.date(2026, 8, 2)),
     }
     assert program_trade_coverage(store, ()) == {}
+
+
+def _reconcile_row(day, symbol, close, *, market_cap=None, volume=1000, market="KOSPI"):
+    import datetime as dt
+
+    import polars as pl
+
+    from src.marketdata.schema import BAR_SCHEMA
+
+    assert isinstance(day, dt.date)
+    row = {
+        "date": day,
+        "symbol": symbol,
+        "close": close,
+        "volume": volume,
+        "trade_value_100m": 100.0,
+        "daily_change_pct": 1.0,
+        "market": market,
+        "market_cap_krw": market_cap,
+    }
+    return pl.DataFrame([row], schema=BAR_SCHEMA)
+
+
+def _seed_store(store, frames) -> None:
+    import polars as pl
+
+    from src.marketdata.schema import BAR_SCHEMA
+
+    store.mkdir(parents=True, exist_ok=True)
+    pl.concat([f.select(BAR_SCHEMA.keys()) for f in frames]).write_parquet(store / "2026-09.parquet")
+
+
+def test_fallback_bar_days_detects_null_market_cap_days_in_range(tmp_path) -> None:
+    # Given: KRX day(09-01) 와 KIS fallback day(09-02, 09-03, 09-05)
+    import datetime as dt
+
+    import polars as pl
+
+    from src.marketdata import service
+    from src.marketdata.schema import BAR_SCHEMA
+
+    store = tmp_path / "bars"
+    krx = _reconcile_row(dt.date(2026, 9, 1), "A", 10.0, market_cap=5)
+    kis = [_reconcile_row(dt.date(2026, 9, d), "A", 10.0) for d in (2, 3, 5)]
+    _seed_store(store, [krx, *kis])
+
+    # When / Then: until 은 배타적, since 이전 날짜는 제외
+    assert service.fallback_bar_days(store, since=dt.date(2026, 9, 2), until=dt.date(2026, 9, 5)) == [
+        dt.date(2026, 9, 2),
+        dt.date(2026, 9, 3),
+    ]
+    assert service.fallback_bar_days(tmp_path / "empty", since=dt.date(2026, 9, 1), until=dt.date(2026, 9, 9)) == []
+    assert pl.DataFrame(schema=BAR_SCHEMA).height == 0
+
+
+def test_reconcile_upserts_krx_rows_and_merges_map(tmp_path, monkeypatch) -> None:
+    # Given: KIS day(09-02, A/B) 와 기존 map 의 추가 심볼 Z
+    import datetime as dt
+    import json
+
+    import polars as pl
+
+    from src.marketdata import service
+
+    day = dt.date(2026, 9, 2)
+    store = tmp_path / "bars"
+    _seed_store(store, [_reconcile_row(day, "A", 10.0), _reconcile_row(day, "B", 20.0)])
+    market_map = tmp_path / "market_map.json"
+    market_map.write_text(json.dumps({"Z": "KOSDAQ"}), encoding="utf-8")
+    krx = pl.concat([
+        _reconcile_row(day, "A", 11.0, market_cap=5),
+        _reconcile_row(day, "B", 20.0, market_cap=6),
+        _reconcile_row(day, "C", 30.0, market_cap=7, market="KOSDAQ"),
+    ])
+    monkeypatch.setattr(service, "fetch_daily_bars", lambda d, *, auth_key, session=None: krx)
+
+    # When
+    result = service.reconcile_krx_bars(
+        store_path=store, market_map_path=market_map, since=dt.date(2026, 9, 1), until=dt.date(2026, 9, 9), auth_key="k"
+    )
+
+    # Then: 행이 KRX 값으로 대체되고 map 은 기존 항목을 보존하며 병합된다
+    stored = pl.read_parquet(store / "2026-09.parquet").filter(pl.col("date") == pl.lit(day))
+    assert stored.filter(pl.col("market_cap_krw").is_null()).height == 0
+    assert set(stored["symbol"].to_list()) == {"A", "B", "C"}
+    assert result.close_diff_rows == 1
+    assert result.reconciled == (day,)
+    assert json.loads(market_map.read_text(encoding="utf-8")) == {"Z": "KOSDAQ", "A": "KOSPI", "B": "KOSPI", "C": "KOSDAQ"}
+
+
+def test_reconcile_keeps_kis_only_symbols(tmp_path, monkeypatch) -> None:
+    # Given: KIS day 에 KRX 응답에 없는 심볼 D
+    import datetime as dt
+
+    import polars as pl
+
+    from src.marketdata import service
+
+    day = dt.date(2026, 9, 2)
+    store = tmp_path / "bars"
+    _seed_store(store, [_reconcile_row(day, "A", 10.0), _reconcile_row(day, "D", 40.0)])
+    monkeypatch.setattr(
+        service, "fetch_daily_bars", lambda d, *, auth_key, session=None: _reconcile_row(day, "A", 10.0, market_cap=5)
+    )
+
+    # When
+    service.reconcile_krx_bars(
+        store_path=store, market_map_path=tmp_path / "m.json", since=dt.date(2026, 9, 1), until=dt.date(2026, 9, 9), auth_key="k"
+    )
+
+    # Then: D 행은 삭제되지 않는다
+    stored = pl.read_parquet(store / "2026-09.parquet").filter(pl.col("date") == pl.lit(day))
+    assert set(stored["symbol"].to_list()) == {"A", "D"}
+
+
+def test_reconcile_skips_failed_day_and_continues(tmp_path, monkeypatch, caplog) -> None:
+    # Given: 두 KIS day 중 첫 날 KRX 호출이 전송 실패
+    import datetime as dt
+    import logging
+
+    from src.marketdata import service
+    from src.marketdata.krx_bars import KrxTransportError
+
+    first, second = dt.date(2026, 9, 2), dt.date(2026, 9, 3)
+    store = tmp_path / "bars"
+    _seed_store(store, [_reconcile_row(first, "A", 10.0), _reconcile_row(second, "A", 10.0)])
+
+    def _fetch(day, *, auth_key, session=None):
+        if day == first:
+            raise KrxTransportError("read timed out")
+        return _reconcile_row(day, "A", 10.0, market_cap=5)
+
+    monkeypatch.setattr(service, "fetch_daily_bars", _fetch)
+
+    # When
+    with caplog.at_level(logging.INFO):
+        result = service.reconcile_krx_bars(
+            store_path=store, market_map_path=tmp_path / "m.json", since=dt.date(2026, 9, 1), until=dt.date(2026, 9, 9), auth_key="k"
+        )
+
+    # Then: 두 번째 날은 처리되고 첫 날은 실패로 보고된다
+    assert result.failed == (first,)
+    assert result.reconciled == (second,)
+    (skip,) = [r for r in caplog.records if "status=SKIP" in r.getMessage()]
+    assert skip.levelno == logging.WARNING
+    assert skip.exc_info is not None
+    assert any("status=PARTIAL" in r.getMessage() and r.levelno == logging.WARNING for r in caplog.records)
+
+
+def test_reconcile_noop_makes_no_call(tmp_path, monkeypatch, caplog) -> None:
+    # Given: KIS fallback 날짜가 없는 store
+    import datetime as dt
+    import logging
+
+    from src.marketdata import service
+
+    _seed_store(tmp_path / "bars", [_reconcile_row(dt.date(2026, 9, 2), "A", 10.0, market_cap=5)])
+    calls: list[dt.date] = []
+    monkeypatch.setattr(service, "fetch_daily_bars", lambda d, *, auth_key, session=None: calls.append(d))
+
+    # When
+    with caplog.at_level(logging.INFO):
+        result = service.reconcile_krx_bars(
+            store_path=tmp_path / "bars", market_map_path=tmp_path / "m.json", since=dt.date(2026, 9, 1), until=dt.date(2026, 9, 9), auth_key="k"
+        )
+
+    # Then: 네트워크 호출 없이 NOOP 요약만 남는다
+    assert calls == []
+    assert result.candidates == ()
+    (summary,) = [r for r in caplog.records if "status=NOOP" in r.getMessage()]
+    assert summary.levelno == logging.INFO
+    assert getattr(summary, "krx_event", False) is True
+
+
+def test_expiring_failure_logs_error(tmp_path, monkeypatch, caplog) -> None:
+    # Given: since + 1 일에 해당하는 KIS day 의 KRX 호출 실패
+    import datetime as dt
+    import logging
+
+    from src.marketdata import service
+    from src.marketdata.krx_bars import KrxTransportError
+
+    since = dt.date(2026, 9, 1)
+    expiring_day = since + dt.timedelta(days=1)
+    _seed_store(tmp_path / "bars", [_reconcile_row(expiring_day, "A", 10.0)])
+
+    def _fail(day, *, auth_key, session=None):
+        raise KrxTransportError("read timed out")
+
+    monkeypatch.setattr(service, "fetch_daily_bars", _fail)
+
+    # When
+    with caplog.at_level(logging.INFO):
+        service.reconcile_krx_bars(
+            store_path=tmp_path / "bars", market_map_path=tmp_path / "m.json", since=since, until=dt.date(2026, 9, 9), auth_key="k"
+        )
+
+    # Then: EXPIRING ERROR 이 해당 날짜를 명시한다
+    (expiring,) = [r for r in caplog.records if "status=EXPIRING" in r.getMessage()]
+    assert expiring.levelno == logging.ERROR
+    assert expiring_day.isoformat() in expiring.getMessage()

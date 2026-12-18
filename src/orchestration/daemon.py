@@ -76,7 +76,7 @@ from src.core.session_anchors import (
 )
 from src.execution.contracts import KisApiError
 from src.marketdata.kiwoom_ticks import KiwoomTickTapeError
-from src.marketdata.krx_bars import KrxBarsError
+from src.marketdata.krx_bars import KrxBarsError, KrxTransportError
 from src.marketdata.market_sweep import shift_market_sweep_settings
 from src.marketdata.partitioned_store import (
     PartitionedStoreError,
@@ -85,7 +85,12 @@ from src.marketdata.partitioned_store import (
 )
 from src.marketdata.service import BarsRefreshResult as BarsRefreshResult
 from src.marketdata.service import KisFallbackError as KisFallbackError
-from src.marketdata.service import refresh_bars, refresh_bars_via_kis_fallback
+from src.marketdata.service import (
+    fallback_bar_days,
+    reconcile_krx_bars,
+    refresh_bars,
+    refresh_bars_via_kis_fallback,
+)
 from src.marketdata.snapshot_plan import shift_snapshot_settings
 from src.marketdata.tick_tape_backfill import pending_repair_symbol_days, read_ledger_attempts, read_ledger_done
 from src.marketdata.toss_calendar import (
@@ -398,6 +403,12 @@ def run_session_orchestration(
             window_days=settings.bars_window_days,
             auth_key=auth_key,
         )
+    except KrxTransportError as exc:
+        logger.warning(
+            "[DAEMON] stage=orchestration status=DEFERRED step=bars_refresh reason=krx_transport detail=%s",
+            quote_value(str(exc)),
+            exc_info=True,
+        )
     except (MissingCredentialsError, KrxBarsError) as exc:
         logger.error(
             "[DAEMON] stage=orchestration status=FAIL step=bars_refresh reason=%s",
@@ -671,6 +682,7 @@ _EOD_STEP_RECONCILE_CROSSCHECK: Final[str] = "reconcile_crosscheck"
 _EOD_STEP_BACKUP_CHECK: Final[str] = "backup_check"
 _EOD_STEP_REPAIR_SUMMARY: Final[str] = "repair_summary"
 _EOD_STEP_FEED_HEALTH_ARCHIVE: Final[str] = "feed_health_archive"
+_EOD_STEP_BARS_RECONCILE: Final[str] = "bars_reconcile"
 
 
 _eod_clock: Callable[[], float] = time.monotonic
@@ -1807,6 +1819,28 @@ def _child_alive(proc: Any) -> bool:
     if callable(running):
         return bool(proc.is_running())
     return proc is not None
+
+
+def _reconcile_bars_at_eod(cfg: CollectorSettings, paths: DataPaths, ref_day: dt.date) -> None:
+    since = ref_day - dt.timedelta(days=cfg.bars_reconcile_lookback_days)
+    until = ref_day
+    if not fallback_bar_days(paths.bars_daily_dir, since=since, until=until):
+        return
+    try:
+        auth_key = load_credentials(KrxCredentials).krx_openapi_key
+    except MissingCredentialsError:
+        logger.warning("[DATA] stage=bars_reconcile status=SKIP reason=missing_credentials")
+        return
+    try:
+        reconcile_krx_bars(
+            store_path=paths.bars_daily_dir,
+            market_map_path=paths.market_map,
+            since=since,
+            until=until,
+            auth_key=auth_key,
+        )
+    except (KrxAlphaError, OSError):
+        logger.warning("[DATA] stage=bars_reconcile status=FAIL", exc_info=True)
 
 
 @dataclass
@@ -5057,6 +5091,8 @@ class DaemonRunner:
             reconcile_ok, reconciled = self._reconcile_regular_session(ref_day, day, anchors, audit=audit)
         with _eod_step(_EOD_STEP_RECONCILE_CROSSCHECK):
             crosscheck = self._reconcile_crosscheck_sessions(ref_day, day, anchors)
+        with _eod_step(_EOD_STEP_BARS_RECONCILE):
+            _reconcile_bars_at_eod(cfg, paths, ref_day)
         with _eod_step(_EOD_STEP_BACKUP_CHECK):
             backup_missing, backup_ok, host_backup = _check_backup(
                 cfg.host_backup_status_path,

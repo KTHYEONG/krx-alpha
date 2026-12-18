@@ -157,6 +157,8 @@ class CollectorSettings(BaseSettings):
     # Symbols per session universe. Unset derives ``ls_capacity_pairs // len(streams)`` so the cap cannot drift from vendor capacity (a literal caused the 2026-09-10 and 2026-10-02 incidents). An explicit value (env ``KRX_ALPHA_UNIVERSE_SLOT_BUDGET`` or kwarg) may only tighten it.
     universe_slot_budget: int = Field(default=0, ge=0)
     bars_window_days: int = 90
+    # Calendar days of KIS-fallback dates re-fetched from KRX at business EOD.
+    bars_reconcile_lookback_days: int = Field(default=14, ge=1)
     # 61거래행 + 최장 KRX 휴장(약 10일)을 여유 있게 cover: 150역일은 약 100거래일.
     selection_lookback_calendar_days: int = Field(default=150, ge=100)
     journal_retain_days: int = 3

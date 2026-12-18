@@ -303,3 +303,111 @@ def test_real_housekeeping_preserves_held_l0_and_excludes_remote_purge(tmp_path,
     assert result.deleted == 0
     assert (part / "09.jsonl.zst").is_file()
     assert purged_sets == [frozenset()]
+
+
+def _eod_runner(tmp_path, monkeypatch):
+    import src.orchestration.daemon as daemon_mod
+    from src.core.config import CollectorSettings, resolve_collector_runtime
+
+    monkeypatch.chdir(tmp_path)
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
+    runtime = resolve_collector_runtime(collector=settings)
+    return daemon_mod.DaemonRunner(runtime=runtime, shutdown=None, now=lambda: None, sleep=lambda s: None)
+
+
+def test_business_eod_runs_bars_reconcile_step(tmp_path, monkeypatch, caplog) -> None:
+    # Given: bars 재조정 단계를 기록용 대체물로 교체한 business EOD
+    import logging
+    from zoneinfo import ZoneInfo
+
+    import src.orchestration.daemon as daemon_mod
+    from src.core.session_anchors import standard_session_anchors
+    from src.orchestration.trading_day_gate import TradingDayStatus, TradingDayView
+    from tests.unit.orchestration.daemon_fixtures import _business_trading_day
+
+    runner = _eod_runner(tmp_path, monkeypatch)
+    day = dt.date(2026, 9, 14)
+    calls: list[dt.date] = []
+    monkeypatch.setattr(daemon_mod, "_reconcile_bars_at_eod", lambda cfg, paths, ref: calls.append(ref))
+    monkeypatch.setattr(
+        daemon_mod,
+        "_run_eod_housekeeping",
+        lambda *a, **k: daemon_mod._EodHousekeeping(
+            deleted=0, uploaded=0, purged=0, maintenance_ok=True, offload_ok=True, held=0
+        ),
+    )
+    monkeypatch.setattr(daemon_mod, "_check_backup", lambda *a, **k: ([], True, "ok"))
+    monkeypatch.setattr(daemon_mod, "record_eod_digest", lambda subject, body: True)
+    monkeypatch.setattr(runner, "_reconcile_regular_session", lambda *a, **k: (True, True))
+    view = TradingDayView(date=day, status=TradingDayStatus.BUSINESS, trading_day=_business_trading_day(day))
+    now = dt.datetime(2026, 9, 14, 20, 5, tzinfo=ZoneInfo("Asia/Seoul"))
+
+    # When
+    with caplog.at_level(logging.INFO):
+        runner._run_business_eod(now, day, view, standard_session_anchors(day))
+
+    # Then: 기준일로 한 번 호출되고 backup_check 이전에 단계 타이밍이 기록된다
+    assert calls == [day]
+    messages = [r.getMessage() for r in caplog.records]
+    reconcile_idx = next(i for i, m in enumerate(messages) if "step=bars_reconcile" in m)
+    backup_idx = next(i for i, m in enumerate(messages) if "step=backup_check" in m)
+    assert reconcile_idx < backup_idx
+
+
+def test_eod_reconcile_never_raises(tmp_path, monkeypatch, caplog) -> None:
+    # Given: 재조정이 OSError 를 던지는 상황
+    import logging
+
+    import src.orchestration.daemon as daemon_mod
+    from src.core.config import CollectorSettings
+    from src.marketdata import service
+
+    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
+    paths = settings.paths
+    paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(daemon_mod, "fallback_bar_days", lambda *a, **k: [dt.date(2026, 9, 2)])
+
+    def _boom(**kwargs):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(service, "reconcile_krx_bars", _boom)
+    monkeypatch.setattr(daemon_mod, "reconcile_krx_bars", _boom)
+
+    # When / Then: 예외 없이 반환하고 WARNING status=FAIL 을 남긴다
+    with caplog.at_level(logging.WARNING):
+        daemon_mod._reconcile_bars_at_eod(settings, paths, dt.date(2026, 9, 14))
+    (record,) = [r for r in caplog.records if "status=FAIL" in r.getMessage() and "bars_reconcile" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is not None
+
+
+def test_eod_reconcile_skips_without_credentials(tmp_path, monkeypatch, caplog) -> None:
+    # Given: 재조정 대상 날짜는 있으나 KRX 자격증명이 없는 상태
+    import logging
+
+    import src.orchestration.daemon as daemon_mod
+    from src.core.config import CollectorSettings
+    from src.core.errors import MissingCredentialsError
+    from src.marketdata import service
+
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
+    monkeypatch.setattr(daemon_mod, "fallback_bar_days", lambda *a, **k: [dt.date(2026, 9, 2)])
+
+    def _missing(*a, **k):
+        raise MissingCredentialsError("KRX_OPENAPI_KEY")
+
+    monkeypatch.setattr(daemon_mod, "load_credentials", _missing)
+    calls: list[object] = []
+    monkeypatch.setattr(service, "reconcile_krx_bars", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(daemon_mod, "reconcile_krx_bars", lambda **kw: calls.append(kw))
+
+    # When
+    with caplog.at_level(logging.WARNING):
+        daemon_mod._reconcile_bars_at_eod(settings, settings.paths, dt.date(2026, 9, 14))
+
+    # Then: 네트워크 재조정 없이 WARNING status=SKIP 만 남는다
+    assert calls == []
+    (record,) = [r for r in caplog.records if "reason=missing_credentials" in r.getMessage()]
+    assert record.levelno == logging.WARNING
+    assert "status=SKIP" in record.getMessage()

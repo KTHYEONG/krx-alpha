@@ -14,7 +14,7 @@ from src.core.errors import KrxAlphaError, MissingCredentialsError
 from src.core.observability import quote_value
 from src.marketdata.krx_bars import KrxBarsError, extend_bars_history
 from src.marketdata.service import BarsRefreshResult as BarsRefreshResult
-from src.marketdata.service import refresh_bars
+from src.marketdata.service import reconcile_krx_bars, refresh_bars
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +26,13 @@ def add_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) 
     parser.add_argument("--market-map-path", required=True)
     parser.add_argument("--ref-date", required=True)
     parser.add_argument("--window-days", type=int, default=90)
-    parser.add_argument("--history-start", default=None)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--history-start", default=None)
+    mode.add_argument(
+        "--reconcile-since",
+        default=None,
+        help="re-fetch KRX bars for KIS-fallback dates from this ISO date up to --ref-date",
+    )
     parser.add_argument("--history-max-days", type=int, default=400)
     parser.set_defaults(handler=run)
 
@@ -42,6 +48,16 @@ def run(args: argparse.Namespace) -> int:
     except MissingCredentialsError as exc:
         logger.error("[DATA] stage=bars_refresh status=FAIL reason=missing_credentials:%s", str(exc))
         return 4
+    reconcile_since = getattr(args, "reconcile_since", None)
+    if reconcile_since is not None:
+        reconcile = reconcile_krx_bars(
+            store_path=store,
+            market_map_path=market_map_path,
+            since=dt.date.fromisoformat(str(reconcile_since)),
+            until=ref,
+            auth_key=creds.krx_openapi_key,
+        )
+        return 4 if reconcile.failed else 0
     try:
         result = refresh_bars(
             store_path=store,

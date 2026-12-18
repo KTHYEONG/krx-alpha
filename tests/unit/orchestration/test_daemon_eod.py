@@ -1741,7 +1741,7 @@ def _prearm_daemon_runner(tmp_path, plan, *, enabled=True):
     runner._runtime = SimpleNamespace(audit=AuditSettings(mode=AuditMode.OFF))
     runner._cfg = SimpleNamespace(
         after_market_enabled=enabled, host_backup_status_path=tmp_path / "host.json", host_backup_max_age_h=36,
-        backup_page_stale_days=2,
+        backup_page_stale_days=2, bars_reconcile_lookback_days=14,
     )
     runner._paths = DataPaths(tmp_path / "data")
     runner._daily_counters = daemon_mod.DailyCounters(runner._paths.daily_counters)
@@ -2563,6 +2563,7 @@ _BUSINESS_EOD_STEPS = (
     "housekeeping_remote_purge",
     "reconcile_regular",
     "reconcile_crosscheck",
+    "bars_reconcile",
     "backup_check",
     "repair_summary",
 )

@@ -134,3 +134,68 @@ def test_history_failure_is_quoted_with_traceback(tmp_path, monkeypatch, caplog)
     (record,) = [r for r in caplog.records if "stage=bars_history status=FAIL" in r.getMessage()]
     assert record.exc_info is not None
     assert split_message(record.getMessage())[0]["reason"] == "history gap a b"
+
+
+def test_bars_refresh_reconcile_mode_delegates_and_maps_exit(tmp_path, monkeypatch) -> None:
+    # Given: 재조정 모드, service 의 refresh_bars 는 호출되면 안 된다
+    import argparse
+    import datetime as dt
+
+    import pytest
+
+    from src.cli import bars_refresh
+    from src.marketdata.service import BarsReconcileResult
+
+    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
+
+    def _refresh_must_not_run(**kwargs):
+        raise AssertionError("refresh_bars must not be called in reconcile mode")
+
+    monkeypatch.setattr(bars_refresh, "refresh_bars", _refresh_must_not_run)
+    seen: dict[str, object] = {}
+
+    def _reconcile_with_failure(**kwargs):
+        seen.update(kwargs)
+        return BarsReconcileResult(
+            candidates=(dt.date(2026, 4, 28),),
+            reconciled=(),
+            failed=(dt.date(2026, 4, 28),),
+            close_diff_rows=0,
+            volume_diff_rows=0,
+        )
+
+    monkeypatch.setattr(bars_refresh, "reconcile_krx_bars", _reconcile_with_failure)
+    args = argparse.Namespace(
+        store_path=str(tmp_path / "bars"),
+        market_map_path=str(tmp_path / "market_map.json"),
+        ref_date="2026-12-18",
+        window_days=90,
+        history_start=None,
+        history_max_days=400,
+        reconcile_since="2026-04-28",
+    )
+
+    # When / Then: 실패일이 있으면 rc=4, since/until 은 CLI 인자로 전달된다
+    assert bars_refresh.run(args) == 4
+    assert seen["since"] == dt.date(2026, 4, 28)
+    assert seen["until"] == dt.date(2026, 12, 18)
+
+    # When / Then: 실패가 없으면 rc=0
+    monkeypatch.setattr(
+        bars_refresh,
+        "reconcile_krx_bars",
+        lambda **kwargs: BarsReconcileResult(
+            candidates=(), reconciled=(), failed=(), close_diff_rows=0, volume_diff_rows=0
+        ),
+    )
+    assert bars_refresh.run(args) == 0
+
+    # When / Then: --history-start 와 함께 쓰면 파서 오류
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers()
+    bars_refresh.add_parser(subparsers)
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            ["bars-refresh", "--store-path", "s", "--market-map-path", "m", "--ref-date", "2026-12-18",
+             "--history-start", "2026-01-02", "--reconcile-since", "2026-04-28"]
+        )

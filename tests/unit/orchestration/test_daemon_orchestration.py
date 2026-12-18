@@ -1932,3 +1932,105 @@ def test_kis_token_preflight_generic_failure_has_traceback(tmp_path, monkeypatch
     failures = [r for r in caplog.records if "result=fail reason=RuntimeError" in r.getMessage()]
     assert len(failures) == 2
     assert all(r.exc_info is not None for r in failures)
+
+
+def test_transport_timeout_is_deferred_warning(tmp_path, monkeypatch, caplog) -> None:
+    # Given: KRX 전송 타임아웃과 기존 bars store
+    import datetime as dt
+    import logging
+    import pathlib
+
+    import polars as pl
+
+    from src.core.config import CollectorSettings
+    from src.marketdata.krx_bars import KrxTransportError
+    from src.orchestration import daemon
+    from src.universe.ipc import write_candidates
+
+    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
+    settings.paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "date": [dt.date(2026, 9, 9)],
+        "symbol": ["000001"],
+        "close": [1000.0],
+        "volume": [1000],
+        "trade_value_100m": [100.0],
+        "daily_change_pct": [1.0],
+    }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
+    write_candidates(settings.paths.candidates, [{"symbol": "000001", "selection_reasons": ["limit_up"]}], rev=1)
+    fallback_calls: list[object] = []
+
+    def _timeout(**kwargs):
+        raise KrxTransportError("krx request failed for 2026-09-09: Read timed out.")
+
+    def _fallback(**kwargs):
+        fallback_calls.append(kwargs)
+        return daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=1, backfilled_days=0)
+
+    def _fake_plan(**kwargs):
+        return daemon.UniversePlanResult(
+            decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
+        )
+
+    monkeypatch.setattr(daemon, "refresh_bars", _timeout)
+    monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _fallback)
+    monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
+
+    # When
+    with caplog.at_level(logging.WARNING):
+        daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=None)
+
+    # Then: DEFERRED WARNING 만 남고, step=bars_refresh ERROR 는 없다
+    (deferred,) = [r for r in caplog.records if "status=DEFERRED step=bars_refresh" in r.getMessage()]
+    assert deferred.levelno == logging.WARNING
+    assert "reason=krx_transport" in deferred.getMessage()
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR and "step=bars_refresh" in r.getMessage()]
+
+
+def test_non_transport_bars_error_stays_error(tmp_path, monkeypatch, caplog) -> None:
+    # Given: 전송 계층이 아닌 KRX 불완전 응답
+    import datetime as dt
+    import logging
+    import pathlib
+
+    import polars as pl
+
+    from src.core.config import CollectorSettings
+    from src.marketdata.krx_bars import IncompleteMarketError
+    from src.orchestration import daemon
+    from src.universe.ipc import write_candidates
+
+    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
+    settings.paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "date": [dt.date(2026, 9, 9)],
+        "symbol": ["000001"],
+        "close": [1000.0],
+        "volume": [1000],
+        "trade_value_100m": [100.0],
+        "daily_change_pct": [1.0],
+    }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
+    write_candidates(settings.paths.candidates, [{"symbol": "000001", "selection_reasons": ["limit_up"]}], rev=1)
+
+    def _partial(**kwargs):
+        raise IncompleteMarketError("partial market data for 2026-09-09: empty KOSDAQ")
+
+    def _fake_plan(**kwargs):
+        return daemon.UniversePlanResult(
+            decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
+        )
+
+    monkeypatch.setattr(daemon, "refresh_bars", _partial)
+    monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
+
+    # When
+    with caplog.at_level(logging.ERROR):
+        daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=None)
+
+    # Then: ERROR status=FAIL 과 traceback 이 남는다
+    (record,) = [r for r in caplog.records if "step=bars_refresh" in r.getMessage()]
+    assert record.levelno == logging.ERROR
+    assert "status=FAIL" in record.getMessage()
+    assert record.exc_info is not None
