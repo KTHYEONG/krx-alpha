@@ -155,7 +155,11 @@ def run(args: argparse.Namespace) -> int:
             overflow=overflow,
         )
     except (OSError, ValueError) as exc:
-        logger.error("[DATA] stage=tick_tape_backfill status=FAIL reason=calendar_or_ledger error=%s", type(exc).__name__)
+        logger.error(
+            "[DATA] stage=tick_tape_backfill status=FAIL reason=calendar_or_ledger error=%s",
+            type(exc).__name__,
+            exc_info=True,
+        )
         return 4
     only = _parse_only_symbols(getattr(args, "only_symbols", None))
     if only is not None:

@@ -65,6 +65,7 @@ from src.core.observability import (
     once_per_day,
     page,
     page_resolved,
+    quote_value,
     shutdown_logging,
 )
 from src.core.session_anchors import (
@@ -398,7 +399,11 @@ def run_session_orchestration(
             auth_key=auth_key,
         )
     except (MissingCredentialsError, KrxBarsError) as exc:
-        logger.error("[DAEMON] stage=orchestration status=FAIL step=bars_refresh reason=%s", str(exc))
+        logger.error(
+            "[DAEMON] stage=orchestration status=FAIL step=bars_refresh reason=%s",
+            quote_value(str(exc)),
+            exc_info=True,
+        )
     tick()
     decision_date = latest_partition_date(paths.bars_daily_dir)
     if decision_date is None:

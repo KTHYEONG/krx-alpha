@@ -11,6 +11,7 @@ import polars as pl
 
 from src.core.config import KrxCredentials, load_credentials
 from src.core.errors import KrxAlphaError, MissingCredentialsError
+from src.core.observability import quote_value
 from src.marketdata.krx_bars import KrxBarsError, extend_bars_history
 from src.marketdata.service import BarsRefreshResult as BarsRefreshResult
 from src.marketdata.service import refresh_bars
@@ -50,7 +51,7 @@ def run(args: argparse.Namespace) -> int:
             auth_key=creds.krx_openapi_key,
         )
     except KrxBarsError as exc:
-        logger.error("[DATA] stage=bars_refresh status=FAIL reason=%s", str(exc))
+        logger.error("[DATA] stage=bars_refresh status=FAIL reason=%s", quote_value(str(exc)), exc_info=True)
         return 4
     logger.info("[DATA] stage=bars_refresh date=%s appended=%d status=OK", result.trading_day.isoformat(), result.appended_rows)
     history_start = getattr(args, "history_start", None)
@@ -63,6 +64,6 @@ def run(args: argparse.Namespace) -> int:
                 max_trading_days=int(args.history_max_days),
             )
         except (KrxAlphaError, OSError, ValueError, pl.exceptions.PolarsError) as exc:
-            logger.error("[DATA] stage=bars_history status=FAIL reason=%s", str(exc))
+            logger.error("[DATA] stage=bars_history status=FAIL reason=%s", quote_value(str(exc)), exc_info=True)
             return 4
     return 0

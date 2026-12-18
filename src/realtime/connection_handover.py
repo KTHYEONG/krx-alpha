@@ -233,6 +233,7 @@ class Handover:
                 described["error_type"],
                 described["close_code"],
                 classify_ls_close_reason(str(exc)),
+                exc_info=exc,
             )
             if adapter is not None:
                 await self._close(adapter)
@@ -363,6 +364,7 @@ class Handover:
                 described["close_code"],
                 silence,
                 described["close_reason"],
+                exc_info=cause,
             )
         else:
             logger.warning(
@@ -444,6 +446,7 @@ class Handover:
             _fmt_s(age),
             _fmt_s(self._safe_standby_lag_s()),
             described["close_reason"],
+            exc_info=cause,
         )
         self._detach_standby()
 

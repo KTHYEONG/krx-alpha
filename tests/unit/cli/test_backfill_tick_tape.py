@@ -216,6 +216,31 @@ def test_run_delegates_and_maps_exit_codes(tmp_path: pathlib.Path, monkeypatch) 
     assert cli.run(bad) == 4
 
 
+def test_calendar_failure_logs_error_with_traceback(tmp_path, monkeypatch, caplog) -> None:
+    import logging
+
+    from src.core.paths import DataPaths
+
+    paths = DataPaths(tmp_path)
+    _history(paths)
+    _enabled(monkeypatch)
+    monkeypatch.setenv("KIWOOM_APP_KEY", "k")
+    monkeypatch.setenv("KIWOOM_SECRET_KEY", "s")
+
+    def _raise(*args, **kwargs):
+        raise ValueError("x")
+
+    monkeypatch.setattr(cli, "resolve_backfill_sessions", _raise)
+    args = type("Args", (), {"dry_run": False, "data_root": tmp_path, "max_pages": 100, "deadline": None})()
+
+    with caplog.at_level(logging.ERROR):
+        assert cli.run(args) == 4
+
+    (record,) = [r for r in caplog.records if "reason=calendar_or_ledger" in r.getMessage()]
+    assert record.levelno == logging.ERROR
+    assert record.exc_info is not None
+
+
 def test_disabled_mode_is_inert(tmp_path, monkeypatch):
     monkeypatch.setenv("KRX_ALPHA_TICK_TAPE_ENABLED", "false")
     args = build_parser().parse_args(["backfill-tick-tape", "--data-root", str(tmp_path)])

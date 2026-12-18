@@ -26,6 +26,7 @@ from src.core.config import (
     TickTapeBackfillSettings,
     TickTapeOverflowSettings,
 )
+from src.core.observability import quote_value
 from src.core.paths import DataPaths
 from src.marketdata.host_token_store import STORE_FAILURE_TYPES, kiwoom_issued, make_kiwoom_store
 from src.marketdata.kiwoom_ticks import (
@@ -676,7 +677,7 @@ def run_tick_tape_backfill(
                     symbol,
                     transients,
                     settings.transient_retries,
-                    exc,
+                    quote_value(str(exc)),
                 )
                 _sleep_bounded(settings.transient_backoff_s * transients)
 
@@ -849,7 +850,7 @@ def run_tick_tape_backfill(
                 "[DATA] stage=tick_tape symbol=%s status=FAIL reason=%s msg=%s",
                 target.symbol,
                 type(exc).__name__,
-                exc,
+                quote_value(str(exc)),
             )
             failures[target.symbol] = (target, exc)
             if _is_retryable(exc):
@@ -917,7 +918,7 @@ def run_tick_tape_backfill(
                         "[DATA] stage=tick_tape symbol=%s status=FAIL reason=%s msg=%s",
                         target.symbol,
                         type(exc).__name__,
-                        exc,
+                        quote_value(str(exc)),
                     )
                     failures[target.symbol] = (target, exc)
                     if not _is_retryable(exc) and target.symbol in pending_retry:

@@ -212,6 +212,56 @@ def test_run_session_orchestration_continues_when_refresh_raises_but_store_ready
     assert daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings) is True
 
 
+def test_bars_refresh_failure_keeps_full_reason_and_traceback(tmp_path, monkeypatch, caplog) -> None:
+    # Given: refresh 가 자유 텍스트 사유로 실패하고 기존 bars store 가 남아있는 상태
+    import datetime as dt
+    import logging
+    import pathlib
+
+    import polars as pl
+
+    from src.core.config import CollectorSettings
+    from src.core.log_format import split_message
+    from src.marketdata.krx_bars import KrxBarsError
+    from src.orchestration import daemon
+    from src.universe.ipc import write_candidates
+
+    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
+    settings.paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "date": [dt.date(2026, 9, 9)],
+        "symbol": ["000001"],
+        "close": [1000.0],
+        "volume": [1000],
+        "trade_value_100m": [100.0],
+        "daily_change_pct": [1.0],
+    }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
+    write_candidates(settings.paths.candidates, [{"symbol": "000001", "selection_reasons": ["limit_up"]}], rev=1)
+    full_reason = "krx request failed for 2026-12-17: Read timed out. (read timeout=15)"
+
+    def _fail_refresh(**kwargs):
+        raise KrxBarsError(full_reason)
+
+    def _fake_plan(**kwargs):
+        return daemon.UniversePlanResult(
+            decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
+        )
+
+    monkeypatch.setattr(daemon, "refresh_bars", _fail_refresh)
+    monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
+
+    # When
+    with caplog.at_level(logging.ERROR):
+        assert daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings) is True
+
+    # Then: 전체 사유와 traceback 이 ERROR 레코드에 남는다
+    (record,) = [r for r in caplog.records if "step=bars_refresh" in r.getMessage()]
+    assert record.levelno == logging.ERROR
+    assert record.exc_info is not None
+    assert split_message(record.getMessage())[0]["reason"] == full_reason
+
+
 def test_run_session_orchestration_propagates_universe_plan_failure(tmp_path, monkeypatch) -> None:
     # Given: 선정 실패 + 직전 세션의 stale 후보가 남아있는 상태
     import datetime as dt

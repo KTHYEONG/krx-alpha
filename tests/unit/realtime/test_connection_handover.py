@@ -726,6 +726,8 @@ async def test_cut_over_logs_cause_and_silence(caplog: pytest.LogCaptureFixture)
     assert "primary_silence_s=na" not in line
     assert "close_reason=abnormal closure" in line
     assert "dropped_duplicates=0" in line
+    (record,) = [r for r in caplog.records if "status=CUT_OVER" in r.getMessage()]
+    assert isinstance(record.exc_info[1], VendorDisconnected)
 
 
 @_sync
@@ -744,6 +746,8 @@ async def test_standby_lost_logs_cause(caplog: pytest.LogCaptureFixture) -> None
     assert "error_type=VendorDisconnected close_code=1008" in line
     assert "standby_age_s=" in line
     assert "standby_lag_s=" in line
+    (record,) = [r for r in caplog.records if "status=STANDBY_LOST" in r.getMessage()]
+    assert isinstance(record.exc_info[1], VendorDisconnected)
 
 
 @_sync
@@ -758,6 +762,8 @@ async def test_open_failed_logs_error_type_and_code(caplog: pytest.LogCaptureFix
     (line,) = _records(caplog, "status=OPEN_FAILED")
     assert "error_type=VendorDisconnected" in line
     assert "close_code=1011" in line
+    (record,) = [r for r in caplog.records if "status=OPEN_FAILED" in r.getMessage()]
+    assert isinstance(record.exc_info[1], VendorDisconnected)
 
 
 @_sync
