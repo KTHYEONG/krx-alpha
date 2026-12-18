@@ -411,7 +411,7 @@ def test_c5_investor_estimate_without_any_snapshot_fails(tmp_path: Path) -> None
     assert "missing=['investor_estimate']" in result.stdout
 
 
-def _host_env(tmp_path: Path, user_failed: str) -> dict[str, str]:
+def _host_env(tmp_path: Path, user_failed: str, unit_ts: str = "") -> dict[str, str]:
     home = tmp_path / "home"
     home.mkdir()
     bindir = tmp_path / "bin"
@@ -420,6 +420,7 @@ def _host_env(tmp_path: Path, user_failed: str) -> dict[str, str]:
     systemctl.write_text(
         '#!/bin/sh\n'
         'if [ "$1" = --user ] && [ "$2" = --failed ] && [ -n "${USER_FAILED:-}" ]; then printf \'%s\\n\' $USER_FAILED; fi\n'
+        'if [ "$1" = --user ] && [ "$2" = show ]; then for kv in ${UNIT_TS:-}; do case "$kv" in "$3="*) echo "${kv#*=}";; esac; done; fi\n'
         'exit 0\n',
         encoding="utf-8",
     )
@@ -428,7 +429,7 @@ def _host_env(tmp_path: Path, user_failed: str) -> dict[str, str]:
         stub = bindir / name
         stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         stub.chmod(0o755)
-    return _hermetic_env(HOME=str(home), PATH=f"{bindir}:/usr/bin:/bin", USER_FAILED=user_failed)
+    return _hermetic_env(HOME=str(home), PATH=f"{bindir}:/usr/bin:/bin", USER_FAILED=user_failed, UNIT_TS=unit_ts)
 
 
 def _run_host(env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -455,6 +456,52 @@ def test_x3_warns_only_on_non_probe_unit_failure(tmp_path: Path) -> None:
     assert x3.startswith("X3 WARN ")
     assert "user_failed=foo.service," in x3
     assert "quant-ops-probe" not in x3
+
+
+def _ts_ago(hours: float) -> str:
+    return f"@{int(dt.datetime.now(dt.UTC).timestamp() - hours * 3600)}"
+
+
+def test_x3_stale_unit_is_info_not_warn(tmp_path: Path) -> None:
+    env = _host_env(tmp_path, "foo.service", f"foo.service={_ts_ago(48)}")
+    stdout = _run_host(env, tmp_path).stdout
+    x3 = _x3_line(stdout)
+    assert x3.startswith("X3 PASS ")
+    assert "user_failed=-" in x3
+    assert "stale=1" in x3
+    assert "X3S INFO stale_failed=foo.service@48h," in stdout
+
+
+def test_x3_fresh_unit_still_warns(tmp_path: Path) -> None:
+    env = _host_env(tmp_path, "foo.service", f"foo.service={_ts_ago(2)}")
+    stdout = _run_host(env, tmp_path).stdout
+    x3 = _x3_line(stdout)
+    assert x3.startswith("X3 WARN ")
+    assert "user_failed=foo.service," in x3
+    assert "stale=0" in x3
+    assert "X3S" not in stdout
+
+
+def test_x3_stale_critical_unit_still_fails(tmp_path: Path) -> None:
+    env = _host_env(tmp_path, "krx-host-backup.timer", f"krx-host-backup.timer={_ts_ago(72)}")
+    x3 = _x3_line(_run_host(env, tmp_path).stdout)
+    assert x3.startswith("X3 FAIL ")
+    assert "user_failed=krx-host-backup.timer," in x3
+
+
+def test_x3_unreadable_timestamp_counts_fresh(tmp_path: Path) -> None:
+    env = _host_env(tmp_path, "foo.service")
+    x3 = _x3_line(_run_host(env, tmp_path).stdout)
+    assert x3.startswith("X3 WARN ")
+    assert "stale=0" in x3
+
+
+def test_x3_threshold_env_override(tmp_path: Path) -> None:
+    env = _host_env(tmp_path, "foo.service", f"foo.service={_ts_ago(2)}")
+    env["X3_STALE_H"] = "1"
+    stdout = _run_host(env, tmp_path).stdout
+    assert "stale=1" in _x3_line(stdout)
+    assert "X3S INFO stale_failed=foo.service@2h," in stdout
 
 
 def test_p_live_c4_counts_regular_shard_lines_only() -> None:

@@ -10,11 +10,22 @@ if [ -z "$o" ]; then v "X1 UNKNOWN reason=chronyc_unavailable"; else
 # X2 disk
 read -r pct avail <<<"$(df -BG --output=pcent,avail / | tail -1 | tr -d '%G')"
 s=PASS; [ "$pct" -ge 70 ] && s=WARN; [ "$pct" -gt 85 ] || [ "$avail" -lt 5 ] && s=FAIL; v "X2 $s used_pct=$pct free_gb=$avail"
-# X3 failed units + alert template
-fu=$(systemctl --user --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | grep -v '^quant-ops-probe@' | tr '\n' ','); fs=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ',')
+# X3 failed units (failures older than X3_STALE_H are INFO, except krx-|vps-image-gc) + alert template
+X3_STALE_H=${X3_STALE_H:-24}; x3_now=$(date +%s); x3_fu=(); x3_fs=(); x3_stale=()
+x3_judge() { # $1 scope (user|system), $2 unit
+  local -a sc=(); local ts age; [ "$1" = user ] && sc=(--user)
+  ts=$(systemctl "${sc[@]}" show "$2" -p StateChangeTimestamp --value --timestamp=unix 2>/dev/null | tr -d '@')
+  age=-1; [[ $ts =~ ^[0-9]+$ ]] && age=$(( (x3_now - ts) / 3600 ))
+  if (( age >= X3_STALE_H )) && [[ ! $2 =~ krx-|vps-image-gc ]]; then x3_stale+=("$2@${age}h")
+  elif [ "$1" = user ]; then x3_fu+=("$2"); else x3_fs+=("$2"); fi
+}
+while IFS= read -r u; do [ -n "$u" ] && x3_judge user "$u"; done < <(systemctl --user --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | grep -v '^quant-ops-probe@')
+while IFS= read -r u; do [ -n "$u" ] && x3_judge system "$u"; done < <(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}')
+fu=$(for u in "${x3_fu[@]}"; do printf '%s,' "$u"; done); fs=$(for u in "${x3_fs[@]}"; do printf '%s,' "$u"; done)
 tpl=$(systemctl --user cat kca-alert@.service >/dev/null 2>&1 && echo ok || echo MISSING)
 s=PASS; [ -n "$fu$fs" ] && s=WARN; echo "$fu" | grep -qE 'krx-|vps-image-gc' && s=FAIL; [ "$tpl" != ok ] && s=FAIL
-v "X3 $s user_failed=${fu:--} system_failed=${fs:--} alert_template=$tpl"
+v "X3 $s user_failed=${fu:--} system_failed=${fs:--} stale=${#x3_stale[@]} alert_template=$tpl"
+(( ${#x3_stale[@]} > 0 )) && v "X3S INFO stale_failed=$(for u in "${x3_stale[@]}"; do printf '%s,' "$u"; done)"
 # X4 broker dir contract v1 (names only, never contents)
 d=$HOME/.cache/kis
 mk=$([ -f "$d/.host-admission" ] && echo present || echo MISSING)
