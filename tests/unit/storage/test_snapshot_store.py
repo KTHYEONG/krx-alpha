@@ -254,3 +254,49 @@ def test_conflicting_legacy_and_current_columns_fail_closed(tmp_path: pathlib.Pa
 
     with pytest.raises(SnapshotStoreError):
         _store(tmp_path).append(SnapshotDataset.SECURITY_STATUS, [_security_status_row(observed_at_ns=2_000)])
+
+
+def test_concurrent_append_and_frame_are_consistent(tmp_path: pathlib.Path) -> None:
+    import threading
+
+    store = _store(tmp_path)
+    batches = 40
+    per_batch = 5
+    errors: list[BaseException] = []
+    heights: list[int] = []
+    done = threading.Event()
+    reading = threading.Event()
+
+    def writer() -> None:
+        try:
+            reading.wait(timeout=5)
+            for batch in range(batches):
+                rows = [
+                    _ranking_row(observed_at_ns=batch * per_batch + i + 1, rank=i + 1)
+                    for i in range(per_batch)
+                ]
+                store.append(SnapshotDataset.RANKING, rows)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            done.set()
+
+    def reader() -> None:
+        try:
+            while not done.is_set():
+                heights.append(store.frame(SnapshotDataset.RANKING).height)
+                reading.set()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer), threading.Thread(target=reader)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+
+    assert not errors
+    assert store.frame(SnapshotDataset.RANKING).height == batches * per_batch
+    assert heights
+    assert all(h % per_batch == 0 for h in heights)
+    assert heights == sorted(heights)

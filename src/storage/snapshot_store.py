@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import os
+import threading
 from collections.abc import Mapping, Sequence
 
 import polars as pl
@@ -43,6 +44,7 @@ class SnapshotStore:
         self._frames: dict[SnapshotDataset, pl.DataFrame | None] = {}
         self._loaded: set[SnapshotDataset] = set()
         self._keys: dict[SnapshotDataset, set[tuple[object, ...]]] = {}
+        self._lock = threading.RLock()
 
     @property
     def session_date(self) -> dt.date:
@@ -100,6 +102,10 @@ class SnapshotStore:
             SnapshotStoreError: On column set mismatch, dtype cast failure,
                 session_date mismatch, or an unreadable existing partition.
         """
+        with self._lock:
+            return self._append_locked(dataset, rows)
+
+    def _append_locked(self, dataset: SnapshotDataset, rows: Sequence[Mapping[str, object]]) -> int:
         if len(rows) == 0:
             self._ensure_loaded(dataset)
             return 0
@@ -159,4 +165,5 @@ class SnapshotStore:
 
     def frame(self, dataset: SnapshotDataset) -> pl.DataFrame:
         """Return a copy of all committed rows of ``dataset`` for this session."""
-        return self._ensure_loaded(dataset).clone()
+        with self._lock:
+            return self._ensure_loaded(dataset).clone()

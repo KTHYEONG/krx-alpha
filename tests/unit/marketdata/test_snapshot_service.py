@@ -1,4 +1,5 @@
 import datetime as dt
+import logging
 import threading
 from zoneinfo import ZoneInfo
 
@@ -1296,3 +1297,234 @@ def test_snapshot_concurrency_config_bound() -> None:
         SnapshotSettings(concurrency=0)
     with pytest.raises(ValidationError):
         SnapshotSettings(concurrency=5)
+
+
+def test_bulk_job_does_not_delay_ranking_at_same_instant(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    release = threading.Event()
+    source = _session_source()
+    source.program = {"*": lambda: (release.wait(timeout=30), _program_row("s"))[1]}
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    outcome: dict[str, SnapshotSessionResult] = {}
+
+    def run() -> None:
+        outcome["result"] = run_snapshot_session(
+            settings=SnapshotSettings(), session_date=SESSION_DATE, source=source, store=store,
+            symbols=("005930",), now_fn=lambda: _t(10, 0, 5), sleep_fn=lambda s: None,
+            wall_ns=_counter(), max_iterations=1,
+        )
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    deadline = threading.Event()
+    for _ in range(500):
+        if store.frame(SnapshotDataset.RANKING).height > 0:
+            break
+        deadline.wait(0.01)
+    try:
+        assert store.frame(SnapshotDataset.RANKING).height > 0
+        assert worker.is_alive()
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    result = outcome["result"]
+    assert SnapshotDataset.PROGRAM_TRADE.value in result.rows_added
+
+
+def test_bulk_jobs_run_one_at_a_time(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    lock = threading.Lock()
+    state = {"in_flight": 0, "max": 0}
+
+    def tracked(rows_fn):
+        def call(*args, **kwargs):
+            with lock:
+                state["in_flight"] += 1
+                state["max"] = max(state["max"], state["in_flight"])
+            try:
+                threading.Event().wait(0.02)
+                return rows_fn(*args, **kwargs)
+            finally:
+                with lock:
+                    state["in_flight"] -= 1
+
+        return call
+
+    source = _session_source()
+    source.investor = {"*": tracked(lambda: _investor_rows("s"))}
+    source.program = {"*": tracked(lambda: _program_row("s"))}
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    store.append(SnapshotDataset.RANKING, [_ranking_row("000660", 1, 1_000)])
+
+    result = run_snapshot_session(
+        settings=SnapshotSettings(), session_date=SESSION_DATE, source=source, store=store,
+        symbols=("005930",), now_fn=lambda: _t(15, 35, 5), sleep_fn=lambda s: None,
+        wall_ns=_counter(), max_iterations=1,
+    )
+
+    assert state["max"] == 1
+    assert SnapshotDataset.PROGRAM_TRADE.value in result.rows_added
+    assert SnapshotDataset.INVESTOR_ESTIMATE.value in result.rows_added
+
+
+def _late_after_first_read(early: dt.datetime, late: dt.datetime):
+    reads = [0]
+
+    def now() -> dt.datetime:
+        reads[0] += 1
+        return early if reads[0] == 1 else late
+
+    return now
+
+
+def test_late_ranking_counts_missed_with_warning(tmp_path, caplog) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    settings = SnapshotSettings()
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    with caplog.at_level(logging.INFO, logger="src.marketdata.snapshot_service"):
+        result = run_snapshot_session(
+            settings=settings, session_date=SESSION_DATE, source=_session_source(), store=store,
+            symbols=("005930",), now_fn=_late_after_first_read(_t(10, 0, 5), _t(10, 1, 0)),
+            sleep_fn=lambda s: None, wall_ns=_counter(), max_iterations=1,
+        )
+
+    missed_lines = [r for r in caplog.records if "stage=snapshot_missed job=ranking@" in r.getMessage()]
+    assert len(missed_lines) == 1
+    assert missed_lines[0].levelno == logging.WARNING
+    assert result.missed == 1
+    assert "missed=" in next(r.getMessage() for r in caplog.records if "stage=snapshot_summary" in r.getMessage())
+
+
+def test_late_news_counts_coalesced_not_missed(tmp_path, caplog) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    with caplog.at_level(logging.INFO, logger="src.marketdata.snapshot_service"):
+        run_snapshot_session(
+            settings=SnapshotSettings(), session_date=SESSION_DATE, source=_session_source(), store=store,
+            symbols=("005930",), now_fn=_late_after_first_read(_t(10, 0, 5), _t(10, 1, 0)),
+            sleep_fn=lambda s: None, wall_ns=_counter(), max_iterations=1,
+        )
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("stage=snapshot_coalesced count=1 jobs=news_title@100000" in m for m in messages)
+    assert not any("stage=snapshot_missed job=news_title" in m for m in messages)
+
+
+def test_expired_non_news_logs_warning(tmp_path, caplog) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    with caplog.at_level(logging.INFO, logger="src.marketdata.snapshot_service"):
+        run_snapshot_session(
+            settings=SnapshotSettings(), session_date=SESSION_DATE, source=_session_source(), store=store,
+            symbols=("005930",), now_fn=lambda: _t(10, 0, 5), sleep_fn=lambda s: None,
+            wall_ns=_counter(), max_iterations=1,
+        )
+
+    expired = [r for r in caplog.records if "stage=snapshot_expired" in r.getMessage()]
+    assert expired
+    assert all(r.levelno == logging.WARNING for r in expired)
+
+
+def test_bulk_store_error_counts_failed_job(tmp_path, caplog) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore, SnapshotStoreError
+
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    original_append = store.append
+
+    def failing_append(dataset, rows):
+        if dataset is SnapshotDataset.PROGRAM_TRADE:
+            raise SnapshotStoreError("injected")
+        return original_append(dataset, rows)
+
+    store.append = failing_append  # type: ignore[method-assign]
+    with caplog.at_level(logging.ERROR, logger="src.marketdata.snapshot_service"):
+        result = run_snapshot_session(
+            settings=SnapshotSettings(), session_date=SESSION_DATE, source=_session_source(), store=store,
+            symbols=("005930",), now_fn=lambda: _t(10, 0, 5), sleep_fn=lambda s: None,
+            wall_ns=_counter(), max_iterations=1,
+        )
+
+    assert result.failed_jobs == 1
+    assert sum("status=STORE_FAIL" in rec.message and "program_trade@" in rec.message for rec in caplog.records) == 1
+
+
+def test_bulk_unexpected_error_propagates(tmp_path) -> None:
+    import pytest
+
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    source = _session_source()
+    source.program = {"*": RuntimeError("boom")}
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_snapshot_session(
+            settings=SnapshotSettings(), session_date=SESSION_DATE, source=source, store=store,
+            symbols=("005930",), now_fn=lambda: _t(10, 0, 5), sleep_fn=lambda s: None,
+            wall_ns=_counter(), max_iterations=1,
+        )
+
+
+def test_summary_includes_pending_bulk_results_at_exit(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.marketdata.snapshot_contracts import build_session_jobs, partition_due_jobs
+    from src.storage.snapshot_store import SnapshotStore
+
+    due, _ = partition_due_jobs(build_session_jobs(SnapshotSettings(), SESSION_DATE), completed=set(), now=_t(10, 0, 5))
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    result = run_snapshot_session(
+        settings=SnapshotSettings(), session_date=SESSION_DATE, source=_session_source(), store=store,
+        symbols=("005930",), now_fn=lambda: _t(10, 0, 5), sleep_fn=lambda s: None,
+        wall_ns=_counter(), max_iterations=1,
+    )
+
+    assert result.executed == len(due)
+    assert SnapshotDataset.PROGRAM_TRADE.value in result.rows_added
+
+
+def test_periodic_error_cancels_queued_bulk_jobs(tmp_path) -> None:
+    import pytest
+
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking_investor():
+        started.set()
+        release.wait(timeout=30)
+        return _investor_rows("s")
+
+    def failing_news():
+        started.wait(timeout=5)
+        release.set()
+        raise RuntimeError("periodic boom")
+
+    source = _session_source()
+    source.investor = {"*": blocking_investor}
+    source.news = {"*": failing_news}
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+
+    with pytest.raises(RuntimeError, match="periodic boom"):
+        run_snapshot_session(
+            settings=SnapshotSettings(), session_date=SESSION_DATE, source=source, store=store,
+            symbols=("005930",), now_fn=lambda: _t(15, 35, 5), sleep_fn=lambda s: None,
+            wall_ns=_counter(), max_iterations=1,
+        )
+
+    assert ("investor", "005930") in source.calls
+    assert not [call for call in source.calls if call[0] in ("program", "bars")]

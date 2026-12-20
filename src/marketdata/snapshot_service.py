@@ -6,11 +6,12 @@ import datetime as dt
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Protocol, TypeVar, assert_never, cast
+from typing import Final, Protocol, TypeVar, assert_never, cast
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -38,6 +39,10 @@ _KST = ZoneInfo("Asia/Seoul")
 _EXPIRED_JOBS_LOGGED = 8
 
 SNAPSHOT_HEARTBEAT_S: float = 600.0
+
+BULK_JOB_KINDS: Final[frozenset[SnapshotJobKind]] = frozenset(
+    {SnapshotJobKind.PROGRAM_TRADE, SnapshotJobKind.INVESTOR_ESTIMATE, SnapshotJobKind.EOD_MINUTE_BARS}
+)
 
 
 class SnapshotSource(Protocol):
@@ -76,6 +81,17 @@ class SnapshotSessionResult:
     failed_jobs: int
     rows_added: dict[str, int]
     coalesced: int = 0
+    missed: int = 0
+
+
+@dataclass
+class _SessionTally:
+    executed: int = 0
+    expired: int = 0
+    coalesced: int = 0
+    missed: int = 0
+    failed_jobs: int = 0
+    rows_added: dict[str, int] = field(default_factory=dict)
 
 
 _KIND_DATASET: dict[SnapshotJobKind, SnapshotDataset] = {
@@ -412,6 +428,66 @@ def _format_failed_keys(keys: tuple[str, ...]) -> str:
     return shown
 
 
+def _account_job(tally: _SessionTally, job: SnapshotJob, outcome: SnapshotJobResult | SnapshotStoreError) -> None:
+    tally.executed += 1
+    if isinstance(outcome, SnapshotStoreError):
+        logger.error("[DATA] stage=snapshot_job job=%s status=STORE_FAIL reason=%s", job.job_id, str(outcome))
+        tally.failed_jobs += 1
+        return
+    result = outcome
+    dataset = _KIND_DATASET[job.kind].value
+    tally.rows_added[dataset] = tally.rows_added.get(dataset, 0) + result.rows_added
+    no_success = result.attempted > 0 and result.succeeded == 0
+    if no_success:
+        tally.failed_jobs += 1
+        logger.warning(
+            "[DATA] stage=snapshot_job job=%s attempted=%d failed=%d rows=%d truncated=%s status=NO_SUCCESS"
+            " reason=%s%s",
+            result.job_id,
+            result.attempted,
+            result.failed,
+            result.rows_added,
+            result.truncated,
+            result.first_error,
+            f" failed_keys={_format_failed_keys(result.failed_keys)}" if result.failed else "",
+        )
+    elif job.kind in (SnapshotJobKind.RANKING, SnapshotJobKind.INDEX_SNAPSHOT, SnapshotJobKind.NEWS_TITLE):
+        logger.debug(
+            "[DATA] stage=snapshot_job job=%s attempted=%d failed=%d rows=%d truncated=%s%s",
+            result.job_id,
+            result.attempted,
+            result.failed,
+            result.rows_added,
+            result.truncated,
+            f" failed_keys={_format_failed_keys(result.failed_keys)} reason={result.first_error}"
+            if result.failed else "",
+        )
+    else:
+        logger.log(
+            logging.WARNING if result.failed else logging.INFO,
+            "[DATA] stage=snapshot_job job=%s attempted=%d failed=%d rows=%d truncated=%s reason=%s%s",
+            result.job_id,
+            result.attempted,
+            result.failed,
+            result.rows_added,
+            result.truncated,
+            result.first_error,
+            f" failed_keys={_format_failed_keys(result.failed_keys)}" if result.failed else "",
+        )
+    if result.truncated and result.rows_added == 0 and not no_success:
+        if job.kind is SnapshotJobKind.NEWS_TITLE:
+            tally.coalesced += 1
+            logger.info("[DATA] stage=snapshot_coalesced count=1 jobs=%s", job.job_id)
+        else:
+            tally.missed += 1
+            logger.warning(
+                "[DATA] stage=snapshot_missed job=%s attempted=%d failed=%d rows=0 reason=deadline",
+                result.job_id,
+                result.attempted,
+                result.failed,
+            )
+
+
 def run_snapshot_session(
     *,
     settings: SnapshotSettings,
@@ -428,142 +504,119 @@ def run_snapshot_session(
     """Run the session job plan until ``run_end`` and return aggregate counts.
 
     Jobs whose window already closed are expired without vendor calls, so a
-    late start or restart never replays stale polls.
+    late start or restart never replays stale polls. Bulk per-symbol sweeps run
+    on a single background worker so they never delay periodic jobs.
     """
     run_end = dt.datetime.combine(session_date, settings.run_end, tzinfo=_KST)
     jobs = build_session_jobs(settings, session_date)
     news_frame = store.frame(SnapshotDataset.NEWS_TITLE)
     news_seen = set(news_frame["news_id"].to_list()) if news_frame.height else set()
     completed: set[str] = set()
-    executed = 0
-    expired = 0
-    coalesced = 0
-    failed_jobs = 0
-    rows_added: dict[str, int] = {}
+    tally = _SessionTally()
     last_heartbeat: dt.datetime | None = None
     iterations = 0
-    while True:
-        if max_iterations is not None and iterations >= max_iterations:
-            break
-        iterations += 1
-        now = now_fn()
-        if now >= run_end:
-            break
-        _, expired_now = partition_due_jobs(jobs, completed=completed, now=now)
-        if expired_now:
-            for job in expired_now:
-                completed.add(job.job_id)
-            news_expired = [job for job in expired_now if job.kind is SnapshotJobKind.NEWS_TITLE]
-            other_expired = [job for job in expired_now if job.kind is not SnapshotJobKind.NEWS_TITLE]
-            expired += len(other_expired)
-            coalesced += len(news_expired)
-            if other_expired:
-                logger.info(
-                    "[DATA] stage=snapshot_expired count=%d jobs=%s",
-                    len(other_expired),
-                    ",".join(job.job_id for job in other_expired[:_EXPIRED_JOBS_LOGGED]),
-                )
-            if news_expired:
-                logger.info(
-                    "[DATA] stage=snapshot_coalesced count=%d jobs=%s",
-                    len(news_expired),
-                    ",".join(job.job_id for job in news_expired[:_EXPIRED_JOBS_LOGGED]),
-                )
-        due, _ = partition_due_jobs(jobs, completed=completed, now=now)
-        stop = False
-        for job in due:
-            if now_fn() >= run_end:
-                stop = True
-                break
-            try:
-                result = run_snapshot_job(
-                    job,
-                    source=source,
-                    store=store,
-                    settings=settings,
-                    symbols=symbols,
-                    investor_estimate_symbols=investor_estimate_symbols,
-                    news_seen=news_seen,
-                    now_fn=now_fn,
-                    wall_ns=wall_ns,
-                )
-            except SnapshotStoreError as exc:
-                logger.error("[DATA] stage=snapshot_job job=%s status=STORE_FAIL reason=%s", job.job_id, str(exc))
-                completed.add(job.job_id)
-                executed += 1
-                failed_jobs += 1
-                continue
-            completed.add(job.job_id)
-            executed += 1
-            dataset = _KIND_DATASET[job.kind].value
-            rows_added[dataset] = rows_added.get(dataset, 0) + result.rows_added
-            if result.attempted > 0 and result.succeeded == 0:
-                failed_jobs += 1
-                logger.warning(
-                    "[DATA] stage=snapshot_job job=%s attempted=%d failed=%d rows=%d truncated=%s status=NO_SUCCESS"
-                    " reason=%s%s",
-                    result.job_id,
-                    result.attempted,
-                    result.failed,
-                    result.rows_added,
-                    result.truncated,
-                    result.first_error,
-                    f" failed_keys={_format_failed_keys(result.failed_keys)}" if result.failed else "",
-                )
-            elif job.kind in (SnapshotJobKind.RANKING, SnapshotJobKind.INDEX_SNAPSHOT, SnapshotJobKind.NEWS_TITLE):
-                logger.debug(
-                    "[DATA] stage=snapshot_job job=%s attempted=%d failed=%d rows=%d truncated=%s%s",
-                    result.job_id,
-                    result.attempted,
-                    result.failed,
-                    result.rows_added,
-                    result.truncated,
-                    f" failed_keys={_format_failed_keys(result.failed_keys)} reason={result.first_error}"
-                    if result.failed else "",
-                )
-            else:
-                logger.log(
-                    logging.WARNING if result.failed else logging.INFO,
-                    "[DATA] stage=snapshot_job job=%s attempted=%d failed=%d rows=%d truncated=%s reason=%s%s",
-                    result.job_id,
-                    result.attempted,
-                    result.failed,
-                    result.rows_added,
-                    result.truncated,
-                    result.first_error,
-                    f" failed_keys={_format_failed_keys(result.failed_keys)}" if result.failed else "",
-                )
-        if stop:
-            break
-        if not due:
-            future = [j.due_at for j in jobs if j.job_id not in completed and j.due_at > now]
-            wait_options = [settings.idle_sleep_cap_s, (run_end - now).total_seconds()]
-            if future:
-                wait_options.append((min(future) - now).total_seconds())
-            delay = min(wait_options)
-            if delay > 0:
-                sleep_fn(delay)
-        if last_heartbeat is None or (now - last_heartbeat).total_seconds() >= SNAPSHOT_HEARTBEAT_S:
-            logger.info(
-                "[DATA] stage=snapshot_heartbeat executed=%d expired=%d rows=%s coalesced=%d",
-                executed,
-                expired,
-                rows_added,
-                coalesced,
+
+    def execute(job: SnapshotJob) -> SnapshotJobResult | SnapshotStoreError:
+        try:
+            return run_snapshot_job(
+                job,
+                source=source,
+                store=store,
+                settings=settings,
+                symbols=symbols,
+                investor_estimate_symbols=investor_estimate_symbols,
+                news_seen=news_seen,
+                now_fn=now_fn,
+                wall_ns=wall_ns,
             )
-            last_heartbeat = now
+        except SnapshotStoreError as exc:
+            return exc
+
+    bulk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snapshot-bulk")
+    pending: deque[tuple[SnapshotJob, Future[SnapshotJobResult | SnapshotStoreError]]] = deque()
+    try:
+        while True:
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            iterations += 1
+            while pending and pending[0][1].done():
+                harvested_job, future = pending.popleft()
+                _account_job(tally, harvested_job, future.result())
+            now = now_fn()
+            if now >= run_end:
+                break
+            _, expired_now = partition_due_jobs(jobs, completed=completed, now=now)
+            if expired_now:
+                for job in expired_now:
+                    completed.add(job.job_id)
+                news_expired = [job for job in expired_now if job.kind is SnapshotJobKind.NEWS_TITLE]
+                other_expired = [job for job in expired_now if job.kind is not SnapshotJobKind.NEWS_TITLE]
+                tally.expired += len(other_expired)
+                tally.coalesced += len(news_expired)
+                if other_expired:
+                    logger.warning(
+                        "[DATA] stage=snapshot_expired count=%d jobs=%s",
+                        len(other_expired),
+                        ",".join(job.job_id for job in other_expired[:_EXPIRED_JOBS_LOGGED]),
+                    )
+                if news_expired:
+                    logger.info(
+                        "[DATA] stage=snapshot_coalesced count=%d jobs=%s",
+                        len(news_expired),
+                        ",".join(job.job_id for job in news_expired[:_EXPIRED_JOBS_LOGGED]),
+                    )
+            due, _ = partition_due_jobs(jobs, completed=completed, now=now)
+            stop = False
+            for job in due:
+                if now_fn() >= run_end:
+                    stop = True
+                    break
+                completed.add(job.job_id)
+                if job.kind in BULK_JOB_KINDS:
+                    pending.append((job, bulk.submit(execute, job)))
+                else:
+                    _account_job(tally, job, execute(job))
+            if stop:
+                break
+            if not due:
+                future_dues = [j.due_at for j in jobs if j.job_id not in completed and j.due_at > now]
+                wait_options = [settings.idle_sleep_cap_s, (run_end - now).total_seconds()]
+                if future_dues:
+                    wait_options.append((min(future_dues) - now).total_seconds())
+                delay = min(wait_options)
+                if delay > 0:
+                    sleep_fn(delay)
+            if last_heartbeat is None or (now - last_heartbeat).total_seconds() >= SNAPSHOT_HEARTBEAT_S:
+                logger.info(
+                    "[DATA] stage=snapshot_heartbeat executed=%d expired=%d missed=%d rows=%s coalesced=%d",
+                    tally.executed,
+                    tally.expired,
+                    tally.missed,
+                    tally.rows_added,
+                    tally.coalesced,
+                )
+                last_heartbeat = now
+    except BaseException:
+        bulk.shutdown(wait=True, cancel_futures=True)
+        raise
+    bulk.shutdown(wait=True)
+    while pending:
+        drained_job, future = pending.popleft()
+        _account_job(tally, drained_job, future.result())
     logger.info(
-        "[DATA] stage=snapshot_summary executed=%d expired=%d failed_jobs=%d rows=%s coalesced=%d",
-        executed,
-        expired,
-        failed_jobs,
-        rows_added,
-        coalesced,
+        "[DATA] stage=snapshot_summary executed=%d expired=%d missed=%d failed_jobs=%d rows=%s coalesced=%d",
+        tally.executed,
+        tally.expired,
+        tally.missed,
+        tally.failed_jobs,
+        tally.rows_added,
+        tally.coalesced,
     )
     return SnapshotSessionResult(
-        executed=executed,
-        expired=expired,
-        failed_jobs=failed_jobs,
-        rows_added=rows_added,
-        coalesced=coalesced,
+        executed=tally.executed,
+        expired=tally.expired,
+        failed_jobs=tally.failed_jobs,
+        rows_added=tally.rows_added,
+        coalesced=tally.coalesced,
+        missed=tally.missed,
     )
