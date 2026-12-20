@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
@@ -202,3 +203,24 @@ def partition_due_jobs(
         elif now >= job.not_after:
             expired.append(job)
     return tuple(due), tuple(expired)
+
+
+def uncovered_jobs(jobs: Sequence[SnapshotJob], observed: Sequence[dt.datetime]) -> tuple[SnapshotJob, ...]:
+    """Return the jobs whose window ``[due_at, not_after)`` holds no observed instant.
+
+    Raises:
+        ValueError: If any observed instant or job bound is timezone-naive.
+    """
+    for instant in observed:
+        if instant.tzinfo is None or instant.utcoffset() is None:
+            raise ValueError("observed instants must be tz-aware")
+    for job in jobs:
+        if job.due_at.tzinfo is None or job.due_at.utcoffset() is None:
+            raise ValueError(f"job due_at must be tz-aware: {job.job_id}")
+    ordered = sorted(observed)
+    out: list[SnapshotJob] = []
+    for job in jobs:
+        idx = bisect.bisect_left(ordered, job.due_at)
+        if idx >= len(ordered) or ordered[idx] >= job.not_after:
+            out.append(job)
+    return tuple(out)

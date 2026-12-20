@@ -170,8 +170,10 @@ def _snap_present(k): return os.path.exists(f"l1/snapshot/{k}/dt={D}.parquet") o
 miss = [k for k in kinds if not _snap_present(k)]
 sm = [l for l in L if "stage=snapshot_summary" in l and (t := ts(l)) and t.date() == Dd]; ex = [l for l in L if "stage=snapshot_expired" in l and (t := ts(l)) and t.date() == Dd]
 late_exp = [l for l in ex if ts(l).strftime("%H%M") > "0830"]; s = sm[-1] if sm else ""
-v = "UNKNOWN" if not cover else "FAIL" if miss or not sm or f(s, "failed_jobs") != "0" or late_exp else ("WARN" if int(f(s, "expired") if f(s, "expired") != "-" else 0) > 45 else "PASS")
-print(f"C5 {v} kinds={len(kinds) - len(miss)}/{len(kinds)} missing={miss or '-'} executed={f(s, 'executed')} expired={f(s, 'expired')} failed_jobs={f(s, 'failed_jobs')} expired_after_0830={len(late_exp)} no_success={sum('status=NO_SUCCESS' in l for l in L)} store_fail={sum('STORE_FAIL' in l for l in L)} dq_fail={sum('snapshot_dq' in l and 'status=FAIL' in l for l in L)}")
+v = "UNKNOWN" if not cover else "FAIL" if miss or not sm or f(s, "failed_jobs") != "0" or late_exp or f(s, "missed") not in ("-", "0") else ("WARN" if int(f(s, "expired") if f(s, "expired") != "-" else 0) > 45 else "PASS")
+print(f"C5 {v} kinds={len(kinds) - len(miss)}/{len(kinds)} missing={miss or '-'} executed={f(s, 'executed')} expired={f(s, 'expired')} missed={f(s, 'missed')} failed_jobs={f(s, 'failed_jobs')} expired_after_0830={len(late_exp)} no_success={sum('status=NO_SUCCESS' in l for l in L)} store_fail={sum('STORE_FAIL' in l for l in L)} dq_fail={sum('snapshot_dq' in l and 'status=FAIL' in l for l in L)}")
+mj = [m[1] for l in L if "stage=snapshot_missed" in l and (t := ts(l)) and t.date() == Dd and (m := re.search(r"job=(\S+)", l))]
+if mj: print(f"C5S INFO missed_jobs={','.join(mj[:8])}")
 # B6 retention + Q2 L1 lag rule
 _l0d = sorted({x.split("dt=")[1] for x in glob.glob("l0/*/*/*/*/dt=*") if x.split("dt=")[1] < D}, reverse=True)
 cut = _l0d[2] if len(_l0d) >= 3 else (Dd - dt.timedelta(days=3)).isoformat(); dg = {}
@@ -349,6 +351,26 @@ for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
     nul = sum(int(df[x].null_count()) for x in df.columns); symd = len((set(df["symbol"].unique().to_list()) ^ plan) - extra) if kind in PER and PER[kind][1] == 1.0 else 0
     r = n / exp if exp else 0; ok = lo <= r <= (1.0 + 1e-9 if kind in FIX and FIX[kind][1] == 1.0 else 10) and not sd and not nul and not symd
     print(f"C5 {'PASS' if ok else 'FAIL'} kind={kind} rows={n} expected={exp:.0f} ratio={r:.3f} bad_date={sd} nulls={nul} symdiff={symd}" + (f" status_excluded={len(extra)}" if kind == "security_status" else "") + (f" baseline={baseline}" if kind == "news_title" else ""))
+# C5 ranking due coverage: recomputed from the job plan, independent of the runner's own accounting
+rd_path = f"/app/data/l1/snapshot/ranking/dt={D}.parquet"
+try:
+    import pathlib
+    from zoneinfo import ZoneInfo
+    from src.core.config import SnapshotSettings
+    from src.core.paths import DataPaths
+    from src.core.session_anchors import resolve_session_anchors
+    from src.marketdata.snapshot_plan import SnapshotJobKind, build_session_jobs, shift_snapshot_settings, uncovered_jobs
+except ImportError:
+    print("C5 UNKNOWN kind=ranking_due reason=image_lacks_uncovered_jobs")
+else:
+    if os.path.exists(rd_path):  # a missing partition is already a FAIL in the loop above
+        rd_day = dt.date.fromisoformat(D); kst = ZoneInfo("Asia/Seoul")
+        rd_settings = shift_snapshot_settings(SnapshotSettings(), resolve_session_anchors(DataPaths(pathlib.Path("/app/data")).session_calendar_dir, rd_day))
+        rd_jobs = [j for j in build_session_jobs(rd_settings, rd_day) if j.kind is SnapshotJobKind.RANKING]
+        rd_ns = pl.read_parquet(rd_path, columns=["observed_at_ns"])["observed_at_ns"].unique().to_list()
+        rd_obs = [(dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc) + dt.timedelta(microseconds=x // 1000)).astimezone(kst) for x in rd_ns]
+        rd_miss = uncovered_jobs(rd_jobs, rd_obs)
+        print(f"C5 {'FAIL' if rd_miss else 'PASS'} kind=ranking_due jobs={len(rd_jobs)} missing={len(rd_miss)} sample={','.join(j.due_at.strftime('%H:%M:%S') for j in rd_miss[:8]) or '-'}")
 # Q5 snapshot content invariants (newest partitions)
 def last(kind): return sorted(glob.glob(f"/app/data/l1/snapshot/{kind}/dt=*.parquet"))[-1]
 def cnt(df, e): return int(df.select(e.sum()).item())
@@ -366,7 +388,7 @@ nb = b["n"].to_list(); med = statistics.median(nb[:-1]); dup = bd.group_by(["dat
 print(f"C7 {'PASS' if abs(nb[-1] / med - 1) <= 0.005 and not b['hl'].sum() and not b['c0'].sum() and not dup else 'FAIL'} bars_latest={b['date'][-1]} n={nb[-1]} median={med} dup={dup} program_latest={p['date'][-1]} program_n={p['len'][-1]}")
 EOF
 )
-nice -n 19 docker logs --since 16h krx-collector 2>&1 | grep -E 'level=CRITICAL|stage=(digest|program_trades_sync|program_trades_gap|snapshot_summary|snapshot_expired|snapshot_dq|snapshot_job)' | python3 -u -c "$PY"
+nice -n 19 docker logs --since 16h krx-collector 2>&1 | grep -E 'level=CRITICAL|stage=(digest|program_trades_sync|program_trades_gap|snapshot_summary|snapshot_expired|snapshot_missed|snapshot_dq|snapshot_job)' | python3 -u -c "$PY"
 statuses=("${PIPESTATUS[@]}")
 result=0
 if [ "${statuses[0]}" -ne 0 ]; then result="${statuses[0]}"

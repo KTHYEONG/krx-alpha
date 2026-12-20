@@ -411,6 +411,43 @@ def test_c5_investor_estimate_without_any_snapshot_fails(tmp_path: Path) -> None
     assert "missing=['investor_estimate']" in result.stdout
 
 
+def test_c5_missed_jobs_fail(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    _snapshot_dirs(data, ("ohlcv",))
+    (data / "l1" / "snapshot" / "ohlcv" / "dt=2026-11-24.parquet").touch()
+    env["LOG_TEXT"] = "\n".join(
+        [
+            "2026-11-24T08:00:00.000+09:00 stage=snapshot_summary executed=5 expired=0 missed=2 failed_jobs=0",
+            "2026-11-24T09:01:00.500+09:00 stage=snapshot_missed job=ranking@090100 attempted=1 failed=0 rows=0 reason=deadline",
+            "2026-11-24T09:03:00.500+09:00 stage=snapshot_missed job=ranking@090300 attempted=1 failed=0 rows=0 reason=deadline",
+        ]
+    )
+    result = _run_eod(env)
+    c5 = [line for line in result.stdout.splitlines() if line.startswith("C5 ")]
+    assert c5[0].startswith("C5 FAIL ")
+    assert "missed=2" in c5[0]
+    assert any(line.startswith("C5S INFO missed_jobs=ranking@090100,ranking@090300") for line in result.stdout.splitlines())
+
+
+def test_c5_summary_without_missed_is_not_judged(tmp_path: Path) -> None:
+    data, env = _eod_fixture(tmp_path)
+    _snapshot_dirs(data, ("ohlcv",))
+    (data / "l1" / "snapshot" / "ohlcv" / "dt=2026-11-24.parquet").touch()
+    env["LOG_TEXT"] = _SNAPSHOT_SUMMARY
+    result = _run_eod(env)
+    c5 = [line for line in result.stdout.splitlines() if line.startswith("C5 ")]
+    assert c5[0].startswith("C5 PASS ")
+    assert "missed=-" in c5[0]
+    assert "C5S INFO" not in result.stdout
+
+
+def test_p_eod_has_ranking_due_step() -> None:
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert "kind=ranking_due" in body
+    assert "uncovered_jobs" in body
+    assert body.count("docker exec krx-collector") == 1
+
+
 def _host_env(tmp_path: Path, user_failed: str, unit_ts: str = "") -> dict[str, str]:
     home = tmp_path / "home"
     home.mkdir()

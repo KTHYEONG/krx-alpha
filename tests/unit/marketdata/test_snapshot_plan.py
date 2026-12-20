@@ -61,3 +61,80 @@ def test_csat_shifted_settings_satisfy_shifted_contract() -> None:
     validate_snapshot_order(shifted, market_close=dt.time(16, 40))
     with pytest.raises(ValueError, match="session time order"):
         validate_snapshot_order(shifted, market_close=dt.time(15, 40))
+
+
+def _kst(hms: str):
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    h, m, s = (int(x) for x in hms.split(":"))
+    return dt.datetime(2026, 12, 18, h, m, s, tzinfo=ZoneInfo("Asia/Seoul"))
+
+
+def _window(job_id: str, due: str, after: str):
+    from src.marketdata.snapshot_plan import SnapshotJob, SnapshotJobKind
+
+    return SnapshotJob(job_id=job_id, kind=SnapshotJobKind.RANKING, due_at=_kst(due), not_after=_kst(after))
+
+
+def test_uncovered_jobs_reports_window_without_poll() -> None:
+    from src.marketdata.snapshot_plan import uncovered_jobs
+
+    jobs = (
+        _window("ranking@090000", "09:00:00", "09:01:00"),
+        _window("ranking@090100", "09:01:00", "09:02:00"),
+        _window("ranking@090200", "09:02:00", "09:03:00"),
+        _window("ranking@090300", "09:03:00", "09:04:00"),
+    )
+    observed = [_kst("09:00:01"), _kst("09:02:00"), _kst("09:03:59")]
+
+    assert [job.job_id for job in uncovered_jobs(jobs, observed)] == ["ranking@090100"]
+
+
+def test_uncovered_jobs_not_after_is_exclusive() -> None:
+    from src.marketdata.snapshot_plan import uncovered_jobs
+
+    job_a = _window("ranking@090000", "09:00:00", "09:01:00")
+    job_b = _window("ranking@090100", "09:01:00", "09:02:00")
+
+    assert uncovered_jobs((job_a, job_b), [_kst("09:01:00")]) == (job_a,)
+
+
+def test_uncovered_jobs_empty_inputs() -> None:
+    from src.marketdata.snapshot_plan import uncovered_jobs
+
+    job_a = _window("ranking@090000", "09:00:00", "09:01:00")
+
+    assert uncovered_jobs((job_a,), []) == (job_a,)
+    assert uncovered_jobs((), [_kst("09:00:00")]) == ()
+
+
+def test_uncovered_jobs_rejects_naive_instant() -> None:
+    import datetime as dt
+
+    import pytest
+
+    from src.marketdata.snapshot_plan import uncovered_jobs
+
+    job_a = _window("ranking@090000", "09:00:00", "09:01:00")
+
+    with pytest.raises(ValueError, match="tz-aware"):
+        uncovered_jobs((job_a,), [dt.datetime(2026, 12, 18, 9, 0, 0)])
+
+
+def test_uncovered_jobs_rejects_naive_due_at() -> None:
+    import datetime as dt
+
+    import pytest
+
+    from src.marketdata.snapshot_plan import SnapshotJob, SnapshotJobKind, uncovered_jobs
+
+    naive_job = SnapshotJob(
+        job_id="ranking@090000",
+        kind=SnapshotJobKind.RANKING,
+        due_at=dt.datetime(2026, 12, 18, 9, 0, 0),
+        not_after=dt.datetime(2026, 12, 18, 9, 1, 0),
+    )
+
+    with pytest.raises(ValueError, match="due_at must be tz-aware"):
+        uncovered_jobs((naive_job,), [_kst("09:00:30")])
