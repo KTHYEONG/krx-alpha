@@ -7,6 +7,7 @@
 - **Deploy Windows (KST, business days):** never deploy 08:10~09:40 or 15:10~15:45; low-risk changes (docs, tests, probes, backup/timer, research batch) may deploy 09:40~15:10; kca trading-path changes 15:45~20:30; `krx-collector` recreate only by the 22:00 deferred timer; project deploy gates must pass. Heavy maintenance stays outside 08:10~22:00.
 - **Clock Drift & Fail-Closed:** NTP clock drift must stay $\le 2.0s$. On drift violation, abort safely (Fail-Closed, `ClockUnsyncedError`). Paper mode sockets must never reach real broker gateways.
 - **Workspace Hygiene:** Keep exploratory experiments and temporary files strictly isolated under `scratch/`. Never commit raw cache or scratch files.
+- **Production Containers:** Never run analysis via `docker exec` in live VPS containers (OOM sets `OOMKilled`); use a throwaway memory-limited `docker run` (`docs/vps-agent.md` §8).
 - **Core Quant Invariants (details: `.agents/rules/domain.md`):** Point-in-time data only, no lookahead; historical universe including delisted names; results net of friction with capacity limits; no magic numbers (typed `Spec`/`Config`); ledgers conserve exactly (integer KRW/`Decimal`); on anomalies fail closed to `NO_TRADE`.
 - **Config & Secrets:** Runtime settings are externalized and validated at application boundaries; never hardcode environment-dependent secrets or endpoints.
 
