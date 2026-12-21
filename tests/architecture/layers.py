@@ -173,3 +173,6 @@ LAYER_RANK["src/universe/intraday.py"] = 2
 LAYER_RANK["src/cli/collect_intraday_discovery.py"] = 7
 LAYER_RANK["src/core/market_calendar_tags.py"] = 0
 LAYER_RANK["src/core/sell_tax.py"] = 0
+LAYER_RANK["src/research/contracts.py"] = 1
+LAYER_RANK["src/research/gates.py"] = 2
+LAYER_RANK["src/research/eval_api.py"] = 4

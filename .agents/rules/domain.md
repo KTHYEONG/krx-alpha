@@ -31,3 +31,8 @@ paths:
 - **Conservation Law:** Ledgers (cash, asset units, fees, taxes) reconcile exactly in integer base units (KRW/cents) or `Decimal`; float valuations use `rtol`/`atol` (`pytest.approx`), never exact equality.
 - **Deterministic Fail-Closed:** On unrecoverable data anomalies or feed disruption, never substitute arbitrary defaults; abort to `NO_TRADE`, preserve capital, and prevent catastrophic ruin.
 - **Non-Gaussian Survival:** Never assume Gaussian returns; survive fat-tailed drawdowns, liquidity freezes, and regime shifts.
+
+## 6. Research & Promotion Integrity
+- Use src.research.eval_api.compare for universe preflight. Reuse production features, sizing, costs and fills. Scratch results are exploratory only.
+- Require a passing canonical baseline vs candidate walk-forward OOS report before strategy/model change /spec or promotion. Preflight alone never qualifies. Evaluation infrastructure specs are exempt.
+- Back up active bundles before replacement. Record reasons for permitted overrides. Never bypass hard invariants.
