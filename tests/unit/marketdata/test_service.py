@@ -925,3 +925,123 @@ def test_expiring_failure_logs_error(tmp_path, monkeypatch, caplog) -> None:
     (expiring,) = [r for r in caplog.records if "status=EXPIRING" in r.getMessage()]
     assert expiring.levelno == logging.ERROR
     assert expiring_day.isoformat() in expiring.getMessage()
+
+
+def test_refresh_bars_via_broker_persists_bars_and_market_map(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    import json
+
+    import polars as pl
+
+    from src.marketdata import service
+    from src.marketdata.schema import BAR_SCHEMA
+
+    target = dt.date(2026, 12, 21)
+    frame = pl.DataFrame(
+        [
+            {
+                "date": target,
+                "symbol": "005930",
+                "close": 55000.0,
+                "volume": 1000,
+                "trade_value_100m": 5.5,
+                "daily_change_pct": 1.01,
+                "market": "KOSPI",
+                "open": 54500.0,
+                "high": 55200.0,
+                "low": 54400.0,
+                "base_price": 54450.0,
+                "market_cap_krw": 300_000_000_000,
+                "listed_shares": 5_000_000,
+                "section": None,
+                "stock_cert_kind": "보통주",
+                "security_group": "주권",
+            }
+        ],
+        schema=BAR_SCHEMA,
+    )
+    monkeypatch.setattr(service, "fetch_broker_daily_bars", lambda *a, **k: (frame, {"005930": "KOSPI"}))
+    store = tmp_path / "bars"
+    mmap = tmp_path / "market_map.json"
+    result = service.refresh_bars_via_broker(
+        store_path=store,
+        market_map_path=mmap,
+        target_date=target,
+        ls_app_key="k",
+        ls_app_secret="s",
+        kiwoom_app_key="k",
+        kiwoom_secret_key="s",
+        token_dir=tmp_path / "tok",
+    )
+    assert result.trading_day == target
+    assert result.appended_rows == 1
+    assert json.loads(mmap.read_text(encoding="utf-8")) == {"005930": "KOSPI"}
+
+
+def test_reconcile_bars_via_broker_noop_and_upgrade(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    import polars as pl
+
+    from src.marketdata import service
+    from src.marketdata.schema import BAR_SCHEMA
+
+    target = dt.date(2026, 9, 2)
+    store = tmp_path / "bars"
+    mmap = tmp_path / "market_map.json"
+    mmap.write_text('{"005930": "KOSPI"}', encoding="utf-8")
+    _seed_store(store, [_reconcile_row(target, "005930", 10.0, market_cap=5)])
+    calls: list[dt.date] = []
+    monkeypatch.setattr(service, "fetch_broker_daily_bars", lambda d, **k: calls.append(d))
+    noop = service.reconcile_bars_via_broker(
+        store_path=store,
+        market_map_path=mmap,
+        target_date=target,
+        ls_app_key="k",
+        ls_app_secret="s",
+        kiwoom_app_key="k",
+        kiwoom_secret_key="s",
+        token_dir=tmp_path / "tok",
+    )
+    assert noop.candidates == ()
+    assert calls == []
+
+    # Upgrade a KIS-fallback day (null market_cap_krw)
+    fb_day = dt.date(2026, 9, 3)
+    _seed_store(store, [_reconcile_row(fb_day, "005930", 10.0)])
+    upgraded = pl.DataFrame(
+        [
+            {
+                "date": fb_day,
+                "symbol": "005930",
+                "close": 11.0,
+                "volume": 100,
+                "trade_value_100m": 1.0,
+                "daily_change_pct": 10.0,
+                "market": "KOSPI",
+                "open": 10.0,
+                "high": 11.0,
+                "low": 10.0,
+                "base_price": 10.0,
+                "market_cap_krw": 500,
+                "listed_shares": 50,
+                "section": None,
+                "stock_cert_kind": "보통주",
+                "security_group": "주권",
+            }
+        ],
+        schema=BAR_SCHEMA,
+    )
+    monkeypatch.setattr(service, "fetch_broker_daily_bars", lambda d, **k: (upgraded, {"005930": "KOSPI"}))
+    res = service.reconcile_bars_via_broker(
+        store_path=store,
+        market_map_path=mmap,
+        target_date=fb_day,
+        ls_app_key="k",
+        ls_app_secret="s",
+        kiwoom_app_key="k",
+        kiwoom_secret_key="s",
+        token_dir=tmp_path / "tok",
+    )
+    assert res.reconciled == (fb_day,)
+    assert res.close_diff_rows == 1

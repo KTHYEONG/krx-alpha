@@ -2034,3 +2034,128 @@ def test_non_transport_bars_error_stays_error(tmp_path, monkeypatch, caplog) -> 
     assert record.levelno == logging.ERROR
     assert "status=FAIL" in record.getMessage()
     assert record.exc_info is not None
+
+
+def test_run_session_orchestration_prefers_broker_and_falls_back(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+    import logging
+
+    import polars as pl
+
+    from src.core.config import CollectorSettings, DataPaths
+    from src.marketdata.broker_bars import BrokerSnapshotWindowError
+    from src.marketdata.toss_calendar import TradingDay
+    from src.orchestration import daemon
+    from src.universe.ipc import write_candidates
+
+    settings = CollectorSettings(paths=DataPaths(root=tmp_path), bars_window_days=1)
+    settings.paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "date": [dt.date(2026, 9, 8)],
+        "symbol": ["000001"],
+        "close": [1000.0],
+        "volume": [1000],
+        "trade_value_100m": [100.0],
+        "daily_change_pct": [1.0],
+    }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
+    write_candidates(settings.paths.candidates, [{"symbol": "000001", "selection_reasons": ["limit_up"]}], rev=1)
+
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setenv("KIWOOM_APP_KEY", "kw-k")
+    monkeypatch.setenv("KIWOOM_SECRET_KEY", "kw-s")
+    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
+
+    td = TradingDay(
+        date=dt.date(2026, 9, 10),
+        is_business_day=True,
+        previous_business_day=dt.date(2026, 9, 9),
+        next_business_day=dt.date(2026, 9, 11),
+    )
+    seen: list[str] = []
+
+    def _broker_ok(**kwargs):
+        seen.append("broker")
+        pl.DataFrame({
+            "date": [dt.date(2026, 9, 9)],
+            "symbol": ["000001"],
+            "close": [1000.0],
+            "volume": [1000],
+            "trade_value_100m": [100.0],
+            "daily_change_pct": [1.0],
+        }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
+        return daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=1, backfilled_days=0)
+
+    def _krx_must_not_run(**kwargs):
+        seen.append("krx")
+        raise AssertionError("KRX refresh_bars must not run when broker satisfied target day")
+
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _broker_ok)
+    monkeypatch.setattr(daemon, "refresh_bars", _krx_must_not_run)
+    monkeypatch.setattr(
+        daemon,
+        "plan_universe",
+        lambda **kw: daemon.UniversePlanResult(
+            decision_date=dt.date(2026, 9, 9), selected=1, out_path=kw["out_path"], candidates_emitted=1
+        ),
+    )
+    daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=td)
+    assert seen == ["broker"]
+
+    # Window error -> gracefully falls through to KRX
+    seen.clear()
+    pl.DataFrame({
+        "date": [dt.date(2026, 9, 8)],
+        "symbol": ["000001"],
+        "close": [1000.0],
+        "volume": [1000],
+        "trade_value_100m": [100.0],
+        "daily_change_pct": [1.0],
+    }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
+
+    def _broker_window(**kwargs):
+        raise BrokerSnapshotWindowError("intraday")
+
+    def _krx_runs(**kwargs):
+        seen.append("krx")
+        return daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=1, backfilled_days=0)
+
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _broker_window)
+    monkeypatch.setattr(daemon, "refresh_bars", _krx_runs)
+    monkeypatch.setattr(
+        daemon,
+        "refresh_bars_via_kis_fallback",
+        lambda **kw: daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=1, backfilled_days=0),
+    )
+    with caplog.at_level(logging.WARNING):
+        daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=td)
+    assert seen == ["krx"]
+    assert any("reason=broker_unavailable" in r.getMessage() for r in caplog.records)
+
+
+def test_reconcile_bars_at_eod_tries_broker_for_ref_day(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+    import logging
+
+    from src.core.config import CollectorSettings, DataPaths
+    from src.marketdata.broker_bars import BrokerBarsError
+    from src.orchestration import daemon
+
+    cfg = CollectorSettings(paths=DataPaths(root=tmp_path))
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setenv("KIWOOM_APP_KEY", "kw-k")
+    monkeypatch.setenv("KIWOOM_SECRET_KEY", "kw-s")
+    ref_day = dt.date(2026, 9, 9)
+    monkeypatch.setattr(daemon, "fallback_bar_days", lambda _s, *, since, until: [ref_day] if since == ref_day else [])
+    called: list[dt.date] = []
+
+    def _broker_fail(**kwargs):
+        called.append(kwargs["target_date"])
+        raise BrokerBarsError("transient")
+
+    monkeypatch.setattr(daemon, "reconcile_bars_via_broker", _broker_fail)
+    with caplog.at_level(logging.WARNING):
+        daemon._reconcile_bars_at_eod(cfg, cfg.paths, ref_day)
+    assert called == [ref_day]
+    assert any("source=broker status=SKIP" in r.getMessage() for r in caplog.records)

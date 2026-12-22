@@ -77,6 +77,7 @@ LAYER_RANK["src/marketdata/snapshot_plan.py"] = 1
 LAYER_RANK["src/marketdata/snapshot_validation.py"] = 1
 LAYER_RANK["src/marketdata/bar_validation.py"] = 1
 LAYER_RANK["src/marketdata/bar_store.py"] = 1
+LAYER_RANK["src/marketdata/broker_bars.py"] = 1
 LAYER_RANK["src/marketdata/partitioned_store.py"] = 1
 LAYER_RANK["src/marketdata/program_trade_service.py"] = 4
 LAYER_RANK["src/cli/toss_program_trades_sync.py"] = 7

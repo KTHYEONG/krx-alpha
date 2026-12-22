@@ -38,8 +38,10 @@ from src.core.config import (
     FeedControlSettings,
     KisCredentials,
     KisTokenSettings,
+    KiwoomCredentials,
     KrxCredentials,
     LivenessSettings,
+    LsCredentials,
     ObservabilitySettings,
     RegularKisSettings,
     RepairSettings,
@@ -87,8 +89,10 @@ from src.marketdata.service import BarsRefreshResult as BarsRefreshResult
 from src.marketdata.service import KisFallbackError as KisFallbackError
 from src.marketdata.service import (
     fallback_bar_days,
+    reconcile_bars_via_broker,
     reconcile_krx_bars,
     refresh_bars,
+    refresh_bars_via_broker,
     refresh_bars_via_kis_fallback,
 )
 from src.marketdata.snapshot_plan import shift_snapshot_settings
@@ -393,28 +397,52 @@ def run_session_orchestration(
     paths = settings.paths
     # 단계마다 생존 신호를 보내 장전 준비가 길어져도 외부 감시가 멈춤으로 오판하지 않게 한다.
     tick = progress if progress is not None else (lambda: None)
+    # Prefer host-shared broker daily bars (LS t8436/t1404 + Kiwoom ka10095) before legacy KRX.
+    broker_target = trading_day.previous_business_day if trading_day is not None else None
+    broker_satisfied = False
+    if broker_target is not None and latest_partition_date(paths.bars_daily_dir) != broker_target:
+        try:
+            ls_creds = load_credentials(LsCredentials)
+            kw_creds = load_credentials(KiwoomCredentials)
+            refresh_bars_via_broker(
+                store_path=paths.bars_daily_dir,
+                market_map_path=paths.market_map,
+                target_date=broker_target,
+                ls_app_key=ls_creds.ls_app_key,
+                ls_app_secret=ls_creds.ls_app_secret,
+                kiwoom_app_key=kw_creds.kiwoom_app_key,
+                kiwoom_secret_key=kw_creds.kiwoom_secret_key,
+                token_dir=KisTokenSettings().token_cache_dir,
+            )
+            broker_satisfied = latest_partition_date(paths.bars_daily_dir) == broker_target
+        except (MissingCredentialsError, KrxBarsError, OSError) as exc:
+            logger.warning(
+                "[DAEMON] stage=orchestration status=DEFERRED step=bars_refresh reason=broker_unavailable detail=%s",
+                quote_value(str(exc)),
+            )
     # bars 갱신 실패는 기존 store 로 진행 가능하므로 도메인 예외만 흡수한다 (광역 포획 금지).
-    try:
-        auth_key = load_credentials(KrxCredentials).krx_openapi_key
-        refresh_bars(
-            store_path=paths.bars_daily_dir,
-            market_map_path=paths.market_map,
-            ref_date=today,
-            window_days=settings.bars_window_days,
-            auth_key=auth_key,
-        )
-    except KrxTransportError as exc:
-        logger.warning(
-            "[DAEMON] stage=orchestration status=DEFERRED step=bars_refresh reason=krx_transport detail=%s",
-            quote_value(str(exc)),
-            exc_info=True,
-        )
-    except (MissingCredentialsError, KrxBarsError) as exc:
-        logger.error(
-            "[DAEMON] stage=orchestration status=FAIL step=bars_refresh reason=%s",
-            quote_value(str(exc)),
-            exc_info=True,
-        )
+    if not broker_satisfied:
+        try:
+            auth_key = load_credentials(KrxCredentials).krx_openapi_key
+            refresh_bars(
+                store_path=paths.bars_daily_dir,
+                market_map_path=paths.market_map,
+                ref_date=today,
+                window_days=settings.bars_window_days,
+                auth_key=auth_key,
+            )
+        except KrxTransportError as exc:
+            logger.warning(
+                "[DAEMON] stage=orchestration status=DEFERRED step=bars_refresh reason=krx_transport detail=%s",
+                quote_value(str(exc)),
+                exc_info=True,
+            )
+        except (MissingCredentialsError, KrxBarsError) as exc:
+            logger.error(
+                "[DAEMON] stage=orchestration status=FAIL step=bars_refresh reason=%s",
+                quote_value(str(exc)),
+                exc_info=True,
+            )
     tick()
     decision_date = latest_partition_date(paths.bars_daily_dir)
     if decision_date is None:
@@ -1824,6 +1852,25 @@ def _child_alive(proc: Any) -> bool:
 def _reconcile_bars_at_eod(cfg: CollectorSettings, paths: DataPaths, ref_day: dt.date) -> None:
     since = ref_day - dt.timedelta(days=cfg.bars_reconcile_lookback_days)
     until = ref_day
+    if fallback_bar_days(paths.bars_daily_dir, since=ref_day, until=ref_day + dt.timedelta(days=1)):
+        try:
+            ls_creds = load_credentials(LsCredentials)
+            kw_creds = load_credentials(KiwoomCredentials)
+            reconcile_bars_via_broker(
+                store_path=paths.bars_daily_dir,
+                market_map_path=paths.market_map,
+                target_date=ref_day,
+                ls_app_key=ls_creds.ls_app_key,
+                ls_app_secret=ls_creds.ls_app_secret,
+                kiwoom_app_key=kw_creds.kiwoom_app_key,
+                kiwoom_secret_key=kw_creds.kiwoom_secret_key,
+                token_dir=KisTokenSettings().token_cache_dir,
+            )
+        except (MissingCredentialsError, KrxAlphaError, OSError) as exc:
+            logger.warning(
+                "[DATA] stage=bars_reconcile source=broker status=SKIP reason=%s",
+                type(exc).__name__,
+            )
     if not fallback_bar_days(paths.bars_daily_dir, since=since, until=until):
         return
     try:

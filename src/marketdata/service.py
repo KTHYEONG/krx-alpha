@@ -16,6 +16,7 @@ from src.core.errors import KrxAlphaError
 from src.core.observability import EVENT
 from src.execution.contracts import KisApiError
 from src.marketdata.bar_store import append_daily_bars, write_market_map
+from src.marketdata.broker_bars import fetch_broker_daily_bars
 from src.marketdata.krx_bars import (
     KrxBarsError,
     backfill_bars,
@@ -53,7 +54,104 @@ __all__ = [
     "ProgramTradesBackfillResult",
     "backfill_program_trades",
     "backfill_universe_program_trades",
+    "reconcile_bars_via_broker",
+    "refresh_bars_via_broker",
 ]
+
+
+def refresh_bars_via_broker(
+    *,
+    store_path: pathlib.Path,
+    market_map_path: pathlib.Path,
+    target_date: dt.date,
+    ls_app_key: str,
+    ls_app_secret: str,
+    kiwoom_app_key: str,
+    kiwoom_secret_key: str,
+    token_dir: pathlib.Path,
+    now_kst: dt.datetime | None = None,
+    session: Any | None = None,
+) -> BarsRefreshResult:
+    """Fetch finalized daily bars + classification from LS/Kiwoom and update store + market_map."""
+    bars, market_map = fetch_broker_daily_bars(
+        target_date,
+        ls_app_key=ls_app_key,
+        ls_app_secret=ls_app_secret,
+        kiwoom_app_key=kiwoom_app_key,
+        kiwoom_secret_key=kiwoom_secret_key,
+        token_dir=token_dir,
+        now_kst=now_kst,
+        session=session,
+    )
+    appended = append_daily_bars(pathlib.Path(store_path), bars)
+    write_market_map(pathlib.Path(market_map_path), market_map)
+    logger.info(
+        "[DATA] stage=bars_refresh source=broker date=%s appended=%d status=OK",
+        target_date.isoformat(),
+        appended,
+    )
+    return BarsRefreshResult(trading_day=target_date, appended_rows=appended, backfilled_days=0)
+
+
+def reconcile_bars_via_broker(
+    *,
+    store_path: pathlib.Path,
+    market_map_path: pathlib.Path,
+    target_date: dt.date,
+    ls_app_key: str,
+    ls_app_secret: str,
+    kiwoom_app_key: str,
+    kiwoom_secret_key: str,
+    token_dir: pathlib.Path,
+    now_kst: dt.datetime | None = None,
+    session: Any | None = None,
+) -> BarsReconcileResult:
+    """Upgrade a KIS-fallback ``target_date`` using finalized LS/Kiwoom bars and classification."""
+    store = pathlib.Path(store_path)
+    candidates = tuple(
+        fallback_bar_days(store, since=target_date, until=target_date + dt.timedelta(days=1))
+    )
+    if not candidates:
+        return BarsReconcileResult(
+            candidates=(), reconciled=(), failed=(), close_diff_rows=0, volume_diff_rows=0
+        )
+    bars, market_map = fetch_broker_daily_bars(
+        target_date,
+        ls_app_key=ls_app_key,
+        ls_app_secret=ls_app_secret,
+        kiwoom_app_key=kiwoom_app_key,
+        kiwoom_secret_key=kiwoom_secret_key,
+        token_dir=token_dir,
+        now_kst=now_kst,
+        session=session,
+    )
+    stored = (
+        scan_month_partitions(store, min_date=target_date, max_date=target_date)
+        .filter(pl.col("date") == pl.lit(target_date))
+        .select("symbol", "close", "volume")
+        .collect()
+    )
+    joined = bars.select("symbol", "close", "volume").join(
+        stored, on="symbol", how="inner", suffix="_stored"
+    )
+    close_diff_rows = joined.filter(pl.col("close") != pl.col("close_stored")).height
+    volume_diff_rows = joined.filter(pl.col("volume") != pl.col("volume_stored")).height
+    append_daily_bars(store, bars, reference="nearest")
+    _merge_market_map(pathlib.Path(market_map_path), market_map)
+    logger.info(
+        "[DATA] stage=bars_reconcile source=broker status=OK date=%s close_diff_rows=%d volume_diff_rows=%d",
+        target_date.isoformat(),
+        close_diff_rows,
+        volume_diff_rows,
+        extra=EVENT,
+    )
+    return BarsReconcileResult(
+        candidates=candidates,
+        reconciled=(target_date,),
+        failed=(),
+        close_diff_rows=close_diff_rows,
+        volume_diff_rows=volume_diff_rows,
+    )
 
 
 def refresh_bars(
