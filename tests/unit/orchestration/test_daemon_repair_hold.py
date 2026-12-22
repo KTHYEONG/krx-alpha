@@ -328,7 +328,7 @@ def test_business_eod_runs_bars_reconcile_step(tmp_path, monkeypatch, caplog) ->
     runner = _eod_runner(tmp_path, monkeypatch)
     day = dt.date(2026, 9, 14)
     calls: list[dt.date] = []
-    monkeypatch.setattr(daemon_mod, "_reconcile_bars_at_eod", lambda cfg, paths, ref: calls.append(ref))
+    monkeypatch.setattr(daemon_mod, "_reconcile_bars_at_eod", lambda cfg, paths, ref, progress=None: calls.append(ref))
     monkeypatch.setattr(
         daemon_mod,
         "_run_eod_housekeeping",
@@ -362,24 +362,27 @@ def test_eod_reconcile_never_raises(tmp_path, monkeypatch, caplog) -> None:
     from src.core.config import CollectorSettings
     from src.marketdata import service
 
-    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
     settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
     paths = settings.paths
     paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(daemon_mod, "_build_kis_client", lambda _paths: object())
     monkeypatch.setattr(daemon_mod, "fallback_bar_days", lambda *a, **k: [dt.date(2026, 9, 2)])
 
     def _boom(**kwargs):
         raise OSError("disk gone")
 
-    monkeypatch.setattr(service, "reconcile_krx_bars", _boom)
-    monkeypatch.setattr(daemon_mod, "reconcile_krx_bars", _boom)
+    monkeypatch.setattr(service, "reconcile_bars_via_broker", _boom)
+    monkeypatch.setattr(daemon_mod, "reconcile_bars_via_broker", _boom)
 
-    # When / Then: 예외 없이 반환하고 WARNING status=FAIL 을 남긴다
+    # When / Then: 예외 없이 반환하고 WARNING status=SKIP 을 남긴다
     with caplog.at_level(logging.WARNING):
         daemon_mod._reconcile_bars_at_eod(settings, paths, dt.date(2026, 9, 14))
-    (record,) = [r for r in caplog.records if "status=FAIL" in r.getMessage() and "bars_reconcile" in r.getMessage()]
+    (record,) = [r for r in caplog.records if "source=broker" in r.getMessage()]
     assert record.levelno == logging.WARNING
-    assert record.exc_info is not None
+    assert "status=SKIP" in record.getMessage()
+    assert "reason=OSError" in record.getMessage()
 
 
 def test_eod_reconcile_skips_without_credentials(tmp_path, monkeypatch, caplog) -> None:
@@ -399,8 +402,8 @@ def test_eod_reconcile_skips_without_credentials(tmp_path, monkeypatch, caplog) 
 
     monkeypatch.setattr(daemon_mod, "load_credentials", _missing)
     calls: list[object] = []
-    monkeypatch.setattr(service, "reconcile_krx_bars", lambda **kw: calls.append(kw))
-    monkeypatch.setattr(daemon_mod, "reconcile_krx_bars", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(service, "reconcile_bars_via_broker", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(daemon_mod, "reconcile_bars_via_broker", lambda **kw: calls.append(kw))
 
     # When
     with caplog.at_level(logging.WARNING):
@@ -408,6 +411,7 @@ def test_eod_reconcile_skips_without_credentials(tmp_path, monkeypatch, caplog) 
 
     # Then: 네트워크 재조정 없이 WARNING status=SKIP 만 남는다
     assert calls == []
-    (record,) = [r for r in caplog.records if "reason=missing_credentials" in r.getMessage()]
+    (record,) = [r for r in caplog.records if "source=broker" in r.getMessage()]
     assert record.levelno == logging.WARNING
     assert "status=SKIP" in record.getMessage()
+    assert "reason=MissingCredentialsError" in record.getMessage()

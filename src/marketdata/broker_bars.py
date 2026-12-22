@@ -1,20 +1,16 @@
-"""Broker-primary daily bars and security classification (LS t8436/t1404 + Kiwoom ka10095).
+"""LS t8436/t1404 security listing and classification for the broker-primary daily bars path.
 
 Uses the host-shared token store and pacing buckets from ``host_broker_contract`` so
 concurrent processes across projects never exceed vendor rate limits or duplicate tokens.
-Enforces strict temporal-causality window checks so intraday snapshots never enter bars_daily.
 """
 
 from __future__ import annotations
 
 import datetime as dt
-import logging
 import pathlib
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
-from zoneinfo import ZoneInfo
 
-import polars as pl
 import requests
 
 from deploy.shared.host_broker_contract import (
@@ -26,16 +22,10 @@ from deploy.shared.host_broker_contract import (
     rate_for,
     token_record_path,
 )
-from src.marketdata.host_token_store import STORE_FAILURE_TYPES, kiwoom_issued, make_kiwoom_store
-from src.marketdata.kiwoom_ticks import KiwoomTickTapeError, issue_kiwoom_token
-from src.marketdata.krx_bars import IncompleteMarketError, KrxBarsError, KrxNoTradingDataError
-from src.marketdata.schema import BAR_SCHEMA
+from src.marketdata.host_token_store import STORE_FAILURE_TYPES
+from src.marketdata.krx_bars import KrxBarsError
 
-logger = logging.getLogger(__name__)
-
-_KST: Final[ZoneInfo] = ZoneInfo("Asia/Seoul")
 _LS_VENDOR: Final[str] = "ls"
-_KIWOOM_VENDOR: Final[str] = "kiwoom"
 _LS_LOCK_TIMEOUT_S: Final[float] = 30.0
 _LS_EXPIRY_MARGIN_S: Final[float] = 600.0
 
@@ -43,38 +33,30 @@ LS_BASE_URL: Final[str] = "https://openapi.ls-sec.co.kr:8080"
 LS_TOKEN_URL: Final[str] = f"{LS_BASE_URL}/oauth2/token"  # noqa: S105 - public endpoint, not a secret
 LS_ETC_URL: Final[str] = f"{LS_BASE_URL}/stock/etc"
 LS_MARKET_DATA_URL: Final[str] = f"{LS_BASE_URL}/stock/market-data"
-KIWOOM_STKINFO_URL: Final[str] = "https://api.kiwoom.com/api/dostk/stkinfo"
 
-KIWOOM_BATCH_SIZE: Final[int] = 50
 T1404_MAX_PAGES: Final[int] = 10
-REGULAR_PREMARKET_CUTOFF_KST: Final[dt.time] = dt.time(8, 0)
-AFTERMARKET_CLOSE_KST: Final[dt.time] = dt.time(20, 0)
+
+LS_STOCK_GROUPS: Final[frozenset[str]] = frozenset({"01", "03", "04", "06", "10", "12", "14"})
+SECTION_NONE: Final[str] = "해당없음"
 
 _LS_MARKETS: Final[Mapping[str, str]] = {"1": "KOSPI", "2": "KOSDAQ"}
 _KOSDAQ_GUBUN: Final[str] = "2"
 _ADMIN_CHECK: Final[str] = "1"
 _CAUTION_CHECK: Final[str] = "4"
-_WON_PER_EOK: Final[int] = 100_000_000
-_EOK_PER_MILLION: Final[float] = 100.0
 
 __all__ = [
-    "AFTERMARKET_CLOSE_KST",
-    "KIWOOM_BATCH_SIZE",
-    "KIWOOM_STKINFO_URL",
     "LS_BASE_URL",
     "LS_ETC_URL",
     "LS_MARKET_DATA_URL",
+    "LS_STOCK_GROUPS",
     "LS_TOKEN_URL",
-    "REGULAR_PREMARKET_CUTOFF_KST",
+    "SECTION_NONE",
     "T1404_MAX_PAGES",
     "BrokerBarsError",
-    "BrokerSnapshotWindowError",
-    "assert_snapshot_window_safe",
-    "fetch_broker_daily_bars",
     "fetch_ls_classification",
+    "fetch_ls_listing",
     "issue_ls_token",
     "map_ls_classification",
-    "parse_kiwoom_bar_row",
 ]
 
 
@@ -82,56 +64,8 @@ class BrokerBarsError(KrxBarsError):
     """Broker daily bars transport, token, or schema failure."""
 
 
-class BrokerSnapshotWindowError(BrokerBarsError):
-    """Wall-clock is inside an active session where snapshot fields may be intraday/overwritten."""
-
-
-def _as_kst(moment: dt.datetime) -> dt.datetime:
-    return moment.astimezone(_KST) if moment.tzinfo is not None else moment.replace(tzinfo=_KST)
-
-
-def assert_snapshot_window_safe(target_date: dt.date, now_kst: dt.datetime) -> None:
-    """Refuse to read finalized snapshot fields for ``target_date`` during an active session.
-
-    Allowed:
-    - ``target_date == today`` after ``AFTERMARKET_CLOSE_KST`` (20:00 KST).
-    - ``target_date < today`` on weekends, or on weekdays before ``REGULAR_PREMARKET_CUTOFF_KST`` (08:00 KST).
-    """
-    now = _as_kst(now_kst)
-    today = now.date()
-    if target_date > today:
-        raise BrokerSnapshotWindowError(f"cannot snapshot future target_date={target_date.isoformat()}")
-    if target_date == today:
-        if now.time() < AFTERMARKET_CLOSE_KST:
-            raise BrokerSnapshotWindowError(
-                f"target_date={target_date.isoformat()} not finalized before {AFTERMARKET_CLOSE_KST.isoformat()}"
-            )
-        return
-    if today.weekday() < 5 and now.time() >= REGULAR_PREMARKET_CUTOFF_KST:
-        raise BrokerSnapshotWindowError(
-            f"target_date={target_date.isoformat()} snapshot window closed at {REGULAR_PREMARKET_CUTOFF_KST.isoformat()}"
-        )
-
-
 def _text(value: Any) -> str:
     return "" if value is None else str(value).strip()
-
-
-def _parse_number(value: Any) -> float | None:
-    raw = _text(value).replace(",", "")
-    if not raw:
-        return None
-    try:
-        return float(raw)
-    except ValueError:
-        return None
-
-
-def _strip_venue_suffix(symbol: str) -> str:
-    text = _text(symbol)
-    if text.endswith(("_NX", "_AL")):
-        return text[:-3]
-    return text
 
 
 def map_ls_classification(
@@ -141,8 +75,8 @@ def map_ls_classification(
 ) -> tuple[dict[str, str], dict[str, dict[str, str | None]]]:
     """Map LS ``t8436`` + ``t1404`` outputs to ``market_map`` and ``BAR_SCHEMA`` classification fields.
 
-    Matches the exact strings enforced by ``src.universe.policy`` (``보통주`` and
-    ``관리종목(소속부없음)`` / ``투자주의환기종목(소속부없음)`` / ``SPAC(소속부없음)``).
+    Only common-stock groups are kept (ETF/ETN/fund rows are dropped). Matches the exact strings
+    enforced by ``src.universe.policy``; ``section`` is ``SECTION_NONE`` (never null) when undesignated.
     """
     market_map: dict[str, str] = {}
     class_map: dict[str, dict[str, str | None]] = {}
@@ -155,25 +89,19 @@ def map_ls_classification(
         if not shcode:
             continue
         bu12 = _text(row.get("bu12gubun"))
-        etf = _text(row.get("etfgubun"))
+        if _text(row.get("etfgubun")) != "0" or bu12 not in LS_STOCK_GROUPS:
+            continue
         spac = _text(row.get("spac_gubun")) == "Y"
-        security_group: str | None = "주권" if bu12 == "01" else (f"ls:{bu12}" if bu12 else None)
-        if etf == "1":
-            stock_cert_kind = "ETF"
-        elif etf == "2":
-            stock_cert_kind = "ETN"
-        elif etf == "0" and bu12 == "01" and shcode.endswith("0"):
-            stock_cert_kind = "보통주"
-        else:
-            stock_cert_kind = "기타"
+        security_group = "주권" if bu12 == "01" else f"ls:{bu12}"
+        stock_cert_kind = "보통주" if shcode.endswith("0") else "기타"
         if gubun == _KOSDAQ_GUBUN and shcode in admin_symbols:
-            section: str | None = "관리종목(소속부없음)"
+            section = "관리종목(소속부없음)"
         elif gubun == _KOSDAQ_GUBUN and shcode in caution_symbols:
             section = "투자주의환기종목(소속부없음)"
         elif spac:
             section = "SPAC(소속부없음)"
         else:
-            section = None
+            section = SECTION_NONE
         market_map[shcode] = market
         class_map[shcode] = {
             "security_group": security_group,
@@ -267,16 +195,20 @@ def _fetch_ls_t1404_symbols(
         if not isinstance(body, Mapping):
             raise BrokerBarsError(f"ls t1404 malformed response jongchk={jongchk}")
         rows = body.get("t1404OutBlock1")
-        if isinstance(rows, list):
-            for row in rows:
-                if isinstance(row, Mapping):
-                    code = _text(row.get("shcode"))
-                    if code:
-                        symbols.add(code)
+        if not isinstance(rows, list):
+            raise BrokerBarsError(f"ls t1404 response has no designation rows jongchk={jongchk}")
+        for row in rows:
+            if isinstance(row, Mapping):
+                code = _text(row.get("shcode"))
+                if code:
+                    symbols.add(code)
         resp_cont = _header_ci(getattr(resp, "headers", None), "tr_cont")
         out_block = body.get("t1404OutBlock")
         next_cts = _text(out_block.get("cts_shcode")) if isinstance(out_block, Mapping) else ""
         if resp_cont != "Y" or not next_cts or next_cts == cts:
+            if not symbols:
+                # KOSDAQ always carries designations; an empty list would read as a release of every symbol.
+                raise BrokerBarsError(f"ls t1404 returned no designated symbols jongchk={jongchk}")
             return frozenset(symbols)
         tr_cont = "Y"
         tr_cont_key = _header_ci(getattr(resp, "headers", None), "tr_cont_key")
@@ -316,58 +248,6 @@ def fetch_ls_classification(
     return map_ls_classification(master_rows, admin, caution)
 
 
-def parse_kiwoom_bar_row(
-    row: Mapping[str, Any],
-    *,
-    target_date: dt.date,
-    market: str,
-    class_info: Mapping[str, str | None],
-) -> dict[str, object] | None:
-    """Parse one Kiwoom ``ka10095`` row into ``BAR_SCHEMA`` units; rejects date mismatch or non-positive close."""
-    want_dt = target_date.strftime("%Y%m%d")
-    if _text(row.get("dt")) != want_dt:
-        return None
-    symbol = _strip_venue_suffix(_text(row.get("stk_cd")))
-    if not symbol:
-        return None
-    raw_close = _parse_number(row.get("cur_prc"))
-    if raw_close is None or raw_close == 0:
-        raw_close = _parse_number(row.get("close_pric"))
-    if raw_close is None or abs(raw_close) <= 0:
-        return None
-    close = abs(raw_close)
-    raw_vol = _parse_number(row.get("trde_qty"))
-    volume = int(abs(raw_vol)) if raw_vol is not None else 0
-    raw_val = _parse_number(row.get("trde_prica"))
-    trade_value_100m = abs(raw_val) / _EOK_PER_MILLION if raw_val is not None else 0.0
-    raw_chg = _parse_number(row.get("flu_rt"))
-    daily_change_pct = raw_chg if raw_chg is not None else 0.0
-    raw_open = _parse_number(row.get("open_pric"))
-    raw_high = _parse_number(row.get("high_pric"))
-    raw_low = _parse_number(row.get("low_pric"))
-    raw_base = _parse_number(row.get("base_pric"))
-    raw_mac = _parse_number(row.get("mac"))
-    raw_shares = _parse_number(row.get("stkcnt"))
-    return {
-        "date": target_date,
-        "symbol": symbol,
-        "close": close,
-        "volume": volume,
-        "trade_value_100m": trade_value_100m,
-        "daily_change_pct": daily_change_pct,
-        "market": market,
-        "open": None if volume == 0 or raw_open is None else abs(raw_open),
-        "high": None if volume == 0 or raw_high is None else abs(raw_high),
-        "low": None if volume == 0 or raw_low is None else abs(raw_low),
-        "base_price": None if raw_base is None else abs(raw_base),
-        "market_cap_krw": None if raw_mac is None else int(abs(raw_mac) * _WON_PER_EOK),
-        "listed_shares": None if raw_shares is None else int(abs(raw_shares)),
-        "section": class_info.get("section"),
-        "stock_cert_kind": class_info.get("stock_cert_kind"),
-        "security_group": class_info.get("security_group"),
-    }
-
-
 def _make_ls_store(token_dir: pathlib.Path, app_key: str) -> TokenStore:
     return TokenStore(
         token_record_path(token_dir, _LS_VENDOR, app_key),
@@ -380,112 +260,37 @@ def _make_ls_store(token_dir: pathlib.Path, app_key: str) -> TokenStore:
     )
 
 
-def fetch_broker_daily_bars(
-    target_date: dt.date,
+def fetch_ls_listing(
     *,
     ls_app_key: str,
     ls_app_secret: str,
-    kiwoom_app_key: str,
-    kiwoom_secret_key: str,
     token_dir: pathlib.Path,
-    now_kst: dt.datetime | None = None,
     session: Any | None = None,
-    ls_pacer: HostPacer | None = None,
-    kiwoom_pacer: HostPacer | None = None,
+    pacer: HostPacer | None = None,
     timeout_s: float = 15.0,
-) -> tuple[pl.DataFrame, dict[str, str]]:
-    """Fetch full-market daily bars and classification from LS + Kiwoom via host-shared stores.
+) -> tuple[dict[str, str], dict[str, dict[str, str | None]]]:
+    """Fetch the LS listing (market map and classification) via the host-shared token store.
 
     Raises:
-        BrokerSnapshotWindowError: Active session window could yield intraday or overwritten rows.
-        BrokerBarsError: Token, transport, or LS classification failure.
-        KrxNoTradingDataError: Neither market produced valid rows for ``target_date``.
-        IncompleteMarketError: Exactly one market produced rows for ``target_date``.
+        BrokerBarsError: Token acquisition, LS transport/schema failure, or an empty market.
     """
-    moment = _as_kst(now_kst if now_kst is not None else dt.datetime.now(_KST))
-    assert_snapshot_window_safe(target_date, moment)
     sess = session or requests
     directory = pathlib.Path(token_dir)
-    ls_store = _make_ls_store(directory, ls_app_key)
-    kw_store = make_kiwoom_store(directory, kiwoom_app_key, clock=lambda: dt.datetime.now(dt.UTC))
     try:
-        ls_token = ls_store.get_or_issue(
-            lambda: issue_ls_token(
-                app_key=ls_app_key, app_secret=ls_app_secret, session=sess, timeout_s=timeout_s
-            )
+        ls_token = _make_ls_store(directory, ls_app_key).get_or_issue(
+            lambda: issue_ls_token(app_key=ls_app_key, app_secret=ls_app_secret, session=sess, timeout_s=timeout_s)
         ).access_token
-        kw_token = kw_store.get_or_issue(
-            lambda: kiwoom_issued(
-                issue_kiwoom_token(
-                    app_key=kiwoom_app_key,
-                    secret_key=kiwoom_secret_key,
-                    session=sess,
-                    timeout_s=timeout_s,
-                )
-            )
-        ).access_token
-    except (STORE_FAILURE_TYPES + (KiwoomTickTapeError,)) as exc:  # noqa: RUF005 - mypy requires explicit tuple add
-        raise BrokerBarsError(f"broker token acquisition failed: {type(exc).__name__}") from exc
-
-    active_ls_pacer = ls_pacer or HostPacer(
+    except STORE_FAILURE_TYPES as exc:
+        raise BrokerBarsError(f"ls token acquisition failed: {type(exc).__name__}") from exc
+    active_pacer = pacer or HostPacer(
         admission_state_path(directory, _LS_VENDOR, ls_app_key),
         rate_for(_LS_VENDOR, None),
     )
-    active_kw_pacer = kiwoom_pacer or HostPacer(
-        admission_state_path(directory, _KIWOOM_VENDOR, kiwoom_app_key),
-        rate_for(_KIWOOM_VENDOR, "*"),
-    )
     market_map, class_map = fetch_ls_classification(
-        session=sess, access_token=ls_token, pacer=active_ls_pacer, timeout_s=timeout_s
+        session=sess, access_token=ls_token, pacer=active_pacer, timeout_s=timeout_s
     )
-    symbols = sorted(market_map)
-    rows: list[dict[str, object]] = []
-    seen: set[str] = set()
-    for start in range(0, len(symbols), KIWOOM_BATCH_SIZE):
-        batch = symbols[start : start + KIWOOM_BATCH_SIZE]
-        active_kw_pacer.acquire()
-        try:
-            resp = sess.post(
-                KIWOOM_STKINFO_URL,
-                headers={
-                    "Content-Type": "application/json;charset=UTF-8",
-                    "authorization": f"Bearer {kw_token}",
-                    "api-id": "ka10095",
-                },
-                json={"stk_cd": "|".join(batch)},
-                timeout=timeout_s,
-            )
-            status = int(getattr(resp, "status_code", 200))
-            if status >= 400:
-                raise BrokerBarsError(f"kiwoom ka10095 HTTP failure status={status}")
-            body = resp.json()
-        except BrokerBarsError:
-            raise
-        except Exception as exc:
-            raise BrokerBarsError(f"kiwoom ka10095 request failed: {type(exc).__name__}") from exc
-        items = body.get("atn_stk_infr") if isinstance(body, Mapping) else None
-        if not isinstance(items, list):
-            raise BrokerBarsError("kiwoom ka10095 malformed response")
-        for item in items:
-            if not isinstance(item, Mapping):
-                continue
-            sym = _strip_venue_suffix(_text(item.get("stk_cd")))
-            if not sym or sym in seen or sym not in market_map:
-                continue
-            parsed = parse_kiwoom_bar_row(
-                item,
-                target_date=target_date,
-                market=market_map[sym],
-                class_info=class_map.get(sym, {}),
-            )
-            if parsed is not None:
-                seen.add(sym)
-                rows.append(parsed)
-    kospi_count = sum(1 for row in rows if row["market"] == "KOSPI")
-    kosdaq_count = sum(1 for row in rows if row["market"] == "KOSDAQ")
-    if kospi_count == 0 and kosdaq_count == 0:
-        raise KrxNoTradingDataError(f"no broker trading data for {target_date}")
-    if kospi_count == 0 or kosdaq_count == 0:
-        empty = "KOSPI" if kospi_count == 0 else "KOSDAQ"
-        raise IncompleteMarketError(f"partial broker market data for {target_date}: empty {empty}")
-    return pl.DataFrame(rows, schema=BAR_SCHEMA), market_map
+    present = set(market_map.values())
+    for market in _LS_MARKETS.values():
+        if market not in present:
+            raise BrokerBarsError(f"ls listing returned no {market} symbols")
+    return market_map, class_map

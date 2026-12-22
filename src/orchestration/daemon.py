@@ -38,8 +38,6 @@ from src.core.config import (
     FeedControlSettings,
     KisCredentials,
     KisTokenSettings,
-    KiwoomCredentials,
-    KrxCredentials,
     LivenessSettings,
     LsCredentials,
     ObservabilitySettings,
@@ -78,7 +76,7 @@ from src.core.session_anchors import (
 )
 from src.execution.contracts import KisApiError
 from src.marketdata.kiwoom_ticks import KiwoomTickTapeError
-from src.marketdata.krx_bars import KrxBarsError, KrxTransportError
+from src.marketdata.krx_bars import KrxBarsError
 from src.marketdata.market_sweep import shift_market_sweep_settings
 from src.marketdata.partitioned_store import (
     PartitionedStoreError,
@@ -90,8 +88,6 @@ from src.marketdata.service import KisFallbackError as KisFallbackError
 from src.marketdata.service import (
     fallback_bar_days,
     reconcile_bars_via_broker,
-    reconcile_krx_bars,
-    refresh_bars,
     refresh_bars_via_broker,
     refresh_bars_via_kis_fallback,
 )
@@ -385,6 +381,36 @@ def _kis_token_preflight(
     return outcomes
 
 
+def _refresh_bars_from_broker(paths: DataPaths, target_date: dt.date, progress: Callable[[], None]) -> bool:
+    """Build ``target_date`` bars from the LS listing and KIS daily bars; False when unavailable (caller falls back)."""
+    try:
+        ls_creds = load_credentials(LsCredentials)
+        refresh_bars_via_broker(
+            store_path=paths.bars_daily_dir,
+            market_map_path=paths.market_map,
+            target_date=target_date,
+            kis_client=_build_kis_client(paths),
+            ls_app_key=ls_creds.ls_app_key,
+            ls_app_secret=ls_creds.ls_app_secret,
+            token_dir=KisTokenSettings().token_cache_dir,
+            progress=progress,
+        )
+    except (
+        MissingCredentialsError,
+        KisFallbackError,
+        KisApiError,
+        KrxBarsError,
+        PartitionedStoreError,
+        OSError,
+    ) as exc:
+        logger.warning(
+            "[DAEMON] stage=orchestration status=DEFERRED step=bars_refresh reason=broker_unavailable detail=%s",
+            quote_value(str(exc)),
+        )
+        return False
+    return latest_partition_date(paths.bars_daily_dir) == target_date
+
+
 def run_session_orchestration(
     *,
     today: dt.date,
@@ -397,52 +423,9 @@ def run_session_orchestration(
     paths = settings.paths
     # 단계마다 생존 신호를 보내 장전 준비가 길어져도 외부 감시가 멈춤으로 오판하지 않게 한다.
     tick = progress if progress is not None else (lambda: None)
-    # Prefer host-shared broker daily bars (LS t8436/t1404 + Kiwoom ka10095) before legacy KRX.
     broker_target = trading_day.previous_business_day if trading_day is not None else None
-    broker_satisfied = False
     if broker_target is not None and latest_partition_date(paths.bars_daily_dir) != broker_target:
-        try:
-            ls_creds = load_credentials(LsCredentials)
-            kw_creds = load_credentials(KiwoomCredentials)
-            refresh_bars_via_broker(
-                store_path=paths.bars_daily_dir,
-                market_map_path=paths.market_map,
-                target_date=broker_target,
-                ls_app_key=ls_creds.ls_app_key,
-                ls_app_secret=ls_creds.ls_app_secret,
-                kiwoom_app_key=kw_creds.kiwoom_app_key,
-                kiwoom_secret_key=kw_creds.kiwoom_secret_key,
-                token_dir=KisTokenSettings().token_cache_dir,
-            )
-            broker_satisfied = latest_partition_date(paths.bars_daily_dir) == broker_target
-        except (MissingCredentialsError, KrxBarsError, OSError) as exc:
-            logger.warning(
-                "[DAEMON] stage=orchestration status=DEFERRED step=bars_refresh reason=broker_unavailable detail=%s",
-                quote_value(str(exc)),
-            )
-    # bars 갱신 실패는 기존 store 로 진행 가능하므로 도메인 예외만 흡수한다 (광역 포획 금지).
-    if not broker_satisfied:
-        try:
-            auth_key = load_credentials(KrxCredentials).krx_openapi_key
-            refresh_bars(
-                store_path=paths.bars_daily_dir,
-                market_map_path=paths.market_map,
-                ref_date=today,
-                window_days=settings.bars_window_days,
-                auth_key=auth_key,
-            )
-        except KrxTransportError as exc:
-            logger.warning(
-                "[DAEMON] stage=orchestration status=DEFERRED step=bars_refresh reason=krx_transport detail=%s",
-                quote_value(str(exc)),
-                exc_info=True,
-            )
-        except (MissingCredentialsError, KrxBarsError) as exc:
-            logger.error(
-                "[DAEMON] stage=orchestration status=FAIL step=bars_refresh reason=%s",
-                quote_value(str(exc)),
-                exc_info=True,
-            )
+        _refresh_bars_from_broker(paths, broker_target, tick)
     tick()
     decision_date = latest_partition_date(paths.bars_daily_dir)
     if decision_date is None:
@@ -1527,6 +1510,7 @@ class DaemonState:
     program_sync_day: dt.date | None = None
     nightly_done: dict[NightlyJob, dt.date] = field(default_factory=dict)
     orchestration_day: dt.date | None = None
+    bars_prefetch_day: dt.date | None = None
     next_orchestration_at: dt.datetime | None = None
     orchestration_attempts: int = 0
     degraded_active: bool = False
@@ -1849,45 +1833,33 @@ def _child_alive(proc: Any) -> bool:
     return proc is not None
 
 
-def _reconcile_bars_at_eod(cfg: CollectorSettings, paths: DataPaths, ref_day: dt.date) -> None:
+def _reconcile_bars_at_eod(
+    cfg: CollectorSettings,
+    paths: DataPaths,
+    ref_day: dt.date,
+    progress: Callable[[], None] | None = None,
+) -> None:
     since = ref_day - dt.timedelta(days=cfg.bars_reconcile_lookback_days)
-    until = ref_day
-    if fallback_bar_days(paths.bars_daily_dir, since=ref_day, until=ref_day + dt.timedelta(days=1)):
-        try:
-            ls_creds = load_credentials(LsCredentials)
-            kw_creds = load_credentials(KiwoomCredentials)
-            reconcile_bars_via_broker(
-                store_path=paths.bars_daily_dir,
-                market_map_path=paths.market_map,
-                target_date=ref_day,
-                ls_app_key=ls_creds.ls_app_key,
-                ls_app_secret=ls_creds.ls_app_secret,
-                kiwoom_app_key=kw_creds.kiwoom_app_key,
-                kiwoom_secret_key=kw_creds.kiwoom_secret_key,
-                token_dir=KisTokenSettings().token_cache_dir,
-            )
-        except (MissingCredentialsError, KrxAlphaError, OSError) as exc:
-            logger.warning(
-                "[DATA] stage=bars_reconcile source=broker status=SKIP reason=%s",
-                type(exc).__name__,
-            )
-    if not fallback_bar_days(paths.bars_daily_dir, since=since, until=until):
+    if not fallback_bar_days(paths.bars_daily_dir, since=since, until=ref_day):
         return
     try:
-        auth_key = load_credentials(KrxCredentials).krx_openapi_key
-    except MissingCredentialsError:
-        logger.warning("[DATA] stage=bars_reconcile status=SKIP reason=missing_credentials")
-        return
-    try:
-        reconcile_krx_bars(
+        ls_creds = load_credentials(LsCredentials)
+        reconcile_bars_via_broker(
             store_path=paths.bars_daily_dir,
             market_map_path=paths.market_map,
             since=since,
-            until=until,
-            auth_key=auth_key,
+            until=ref_day,
+            kis_client=_build_kis_client(paths),
+            ls_app_key=ls_creds.ls_app_key,
+            ls_app_secret=ls_creds.ls_app_secret,
+            token_dir=KisTokenSettings().token_cache_dir,
+            progress=progress,
         )
-    except (KrxAlphaError, OSError):
-        logger.warning("[DATA] stage=bars_reconcile status=FAIL", exc_info=True)
+    except (MissingCredentialsError, KrxAlphaError, OSError) as exc:
+        logger.warning(
+            "[DATA] stage=bars_reconcile source=broker status=SKIP reason=%s",
+            type(exc).__name__,
+        )
 
 
 @dataclass
@@ -2673,6 +2645,8 @@ class DaemonRunner:
                 sleep_sec = 60.0
             else:
                 sleep_sec = min(calc_sleep_seconds(now, self._sched.streamer_start), 1800.0)
+        if state is SessionState.PRE_MARKET_SLEEP:
+            self._maybe_prefetch_bars(now)
         if self._premarket_cfg.enabled:
             self._supervise_premarket(now, anchors)
             self._maybe_refresh_premarket_pool(now, anchors)
@@ -2690,6 +2664,37 @@ class DaemonRunner:
         if self._nightly_scheduler_active():
             sleep_sec = min(sleep_sec, PROGRAM_SYNC_POLL_S)
         return sleep_sec
+
+    def _maybe_prefetch_bars(self, now: dt.datetime) -> None:
+        """Start the KIS daily-bar fetch before the premarket child needs the store; at most once per date.
+
+        Failures are logged inside the helper and retried by the 08:20 orchestration.
+        """
+        local = now.astimezone(_KST)
+        cfg = self._cfg
+        if not cfg.bars_prefetch_start <= local.time() < cfg.bars_prefetch_latest_start:
+            return
+        today = local.date()
+        st = self._state
+        if st.bars_prefetch_day == today:
+            return
+        view = self._gate.view(today, now)
+        if view.status is not TradingDayStatus.BUSINESS or view.trading_day is None:
+            return
+        target = view.trading_day.previous_business_day
+        if latest_partition_date(self._paths.bars_daily_dir) == target:
+            return
+        st.bars_prefetch_day = today
+        # The fetch blocks the main loop, so it is abandoned in time for the 07:58 premarket child.
+        cutoff = dt.datetime.combine(today, cfg.bars_prefetch_deadline, tzinfo=_KST)
+        abort_at = time.monotonic() + (cutoff - local).total_seconds()
+
+        def _progress() -> None:
+            if time.monotonic() >= abort_at:
+                raise KisFallbackError("bars prefetch exceeded its deadline")
+            self._maybe_ping(time.monotonic())
+
+        _refresh_bars_from_broker(self._paths, target, _progress)
 
     def _resolve_anchors(self, now: dt.datetime) -> SessionAnchors:
         """Return today's session anchors, reloading them before state resolution when a vendor anchor may exist.
@@ -5139,7 +5144,7 @@ class DaemonRunner:
         with _eod_step(_EOD_STEP_RECONCILE_CROSSCHECK):
             crosscheck = self._reconcile_crosscheck_sessions(ref_day, day, anchors)
         with _eod_step(_EOD_STEP_BARS_RECONCILE):
-            _reconcile_bars_at_eod(cfg, paths, ref_day)
+            _reconcile_bars_at_eod(cfg, paths, ref_day, progress=self._eod_progress)
         with _eod_step(_EOD_STEP_BACKUP_CHECK):
             backup_missing, backup_ok, host_backup = _check_backup(
                 cfg.host_backup_status_path,

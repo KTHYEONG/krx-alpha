@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 
 import pytest
@@ -14,7 +15,33 @@ def _verified_aftermarket_capacity(monkeypatch) -> None:
     monkeypatch.setenv("KRX_ALPHA_AFTERMARKET_PAIR_CAPACITY_PER_CONNECTION", "4")
 
 
+def _td(day):
+    from src.marketdata.toss_calendar import TradingDay
+
+    return TradingDay(
+        date=day,
+        is_business_day=True,
+        previous_business_day=day - dt.timedelta(days=1),
+        next_business_day=day + dt.timedelta(days=1),
+    )
+
+
+def _stub_fallback_unavailable(**_kwargs):
+    from src.orchestration.daemon import KisFallbackError
+
+    raise KisFallbackError("kis fallback stubbed unavailable")
+
+
 @pytest.fixture(autouse=True)
+def _broker_refresh_unstubbed(monkeypatch) -> None:
+    """Hermetic default: any test that reaches the broker attempt without its own stub fails closed (no network)."""
+    from src.marketdata.broker_bars import BrokerBarsError
+    from src.orchestration import daemon
+
+    def _unstubbed(**_kwargs):
+        raise BrokerBarsError("broker not stubbed in this test")
+
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _unstubbed)
 
 
 def _verified_aftermarket_capacity(monkeypatch) -> None:
@@ -59,15 +86,15 @@ def test_run_session_orchestration_invokes_services_directly(tmp_path, monkeypat
             decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
 
-    # When
-    ready = daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings)
+    # When: 저장소가 직전 영업일을 이미 갖고 있으면 브로커 갱신을 호출하지 않는다
+    ready = daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=_td(dt.date(2026, 9, 10)))
 
-    # Then: argparse.Namespace 위조 없이 타입드 인자로 service 를 호출하고 후보 준비를 반환한다
+    # Then: 타입드 인자로 service 를 호출하고 후보 준비를 반환한다
     assert ready is True
-    assert calls["refresh"]["store_path"] == settings.paths.bars_daily_dir
+    assert "refresh" not in calls
     assert calls["plan"]["decision_date"] == dt.date(2026, 9, 9)
     assert calls["plan"]["slot_budget"] == settings.universe_slot_budget
 
@@ -114,7 +141,10 @@ def test_run_session_orchestration_passes_credentials_when_available(tmp_path, m
     from src.core.config import CollectorSettings
     from src.orchestration import daemon
 
-    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
+    monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _stub_fallback_unavailable)
     settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
     settings.paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({
@@ -130,7 +160,7 @@ def test_run_session_orchestration_passes_credentials_when_available(tmp_path, m
 
     def _fake_refresh(**kwargs):
         calls["refresh"] = kwargs
-        return daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=0, backfilled_days=0)
+        raise daemon.KrxBarsError("stop after capture")
 
     def _fake_plan(**kwargs):
         calls["plan"] = kwargs
@@ -138,16 +168,16 @@ def test_run_session_orchestration_passes_credentials_when_available(tmp_path, m
             decision_date=dt.date(2026, 9, 9), selected=0, out_path=kwargs["out_path"], candidates_emitted=0
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
 
-    # When
-    ready = daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings)
+    # When: 직전 영업일(9-10)이 저장소(9-09)와 다르므로 브로커 갱신을 시도한다
+    ready = daemon.run_session_orchestration(today=dt.date(2026, 9, 11), settings=settings, trading_day=_td(dt.date(2026, 9, 11)))
 
-    # Then: 자격증명이 service 호출에 전달되고 후보가 없어 False 를 반환한다
+    # Then: LS 자격증명이 service 호출에 전달되고 후보가 없어 False 를 반환한다
     assert ready is False
-    assert calls["refresh"]["auth_key"] == "k"
-    assert calls["refresh"]["window_days"] == settings.bars_window_days
+    assert calls["refresh"]["ls_app_key"] == "ls-k"
+    assert calls["refresh"]["target_date"] == dt.date(2026, 9, 10)
 
 
 def test_run_session_orchestration_returns_false_when_bars_store_missing(tmp_path, monkeypatch) -> None:
@@ -164,7 +194,7 @@ def test_run_session_orchestration_returns_false_when_bars_store_missing(tmp_pat
     def _fake_refresh(**kwargs):
         return daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=0, backfilled_days=0)
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
 
     # When / Then: bars store 부재로 fail-closed
     ready = daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings)
@@ -205,7 +235,7 @@ def test_run_session_orchestration_continues_when_refresh_raises_but_store_ready
             decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fail_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fail_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
 
     # When / Then: refresh 실패를 기록하고 기존 산출물로 계속 진행한다
@@ -248,18 +278,25 @@ def test_bars_refresh_failure_keeps_full_reason_and_traceback(tmp_path, monkeypa
             decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fail_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fail_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
 
     # When
-    with caplog.at_level(logging.ERROR):
-        assert daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings) is True
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
+    monkeypatch.setattr(
+        daemon,
+        "refresh_bars_via_kis_fallback",
+        lambda **kw: daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 10), appended_rows=0, backfilled_days=0),
+    )
+    with caplog.at_level(logging.WARNING):
+        assert daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=_td(dt.date(2026, 9, 11))) is True
 
-    # Then: 전체 사유와 traceback 이 ERROR 레코드에 남는다
+    # Then: 전체 사유가 broker_unavailable WARNING 레코드에 남는다
     (record,) = [r for r in caplog.records if "step=bars_refresh" in r.getMessage()]
-    assert record.levelno == logging.ERROR
-    assert record.exc_info is not None
-    assert split_message(record.getMessage())[0]["reason"] == full_reason
+    assert record.levelno == logging.WARNING
+    assert split_message(record.getMessage())[0]["detail"] == full_reason
 
 
 def test_run_session_orchestration_propagates_universe_plan_failure(tmp_path, monkeypatch) -> None:
@@ -291,7 +328,7 @@ def test_run_session_orchestration_propagates_universe_plan_failure(tmp_path, mo
     def _fail_plan(**kwargs):
         raise RuntimeError("plan down")
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fail_plan)
 
     # When / Then: 선정 실패를 흡수하지 않고 표면화한다 (stale 후보로 스트리밍하는 fail-open 차단)
@@ -331,7 +368,7 @@ def test_run_session_orchestration_blocks_stale_bars_against_calendar(tmp_path, 
         planned.append(kwargs)
         raise AssertionError("stale bars 상태에서 유니버스를 계획하면 안 된다")
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
     monkeypatch.setattr(daemon, "_build_kis_client", lambda paths: object())
     monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", lambda **kw: (_ for _ in ()).throw(daemon.KisFallbackError("boom")))
@@ -393,7 +430,7 @@ def test_run_session_orchestration_proceeds_when_decision_date_matches_previous_
             decision_date=dt.date(2026, 9, 11), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
 
     trading_day = TradingDay(
@@ -611,7 +648,7 @@ def test_run_session_orchestration_falls_back_to_kis_when_bars_stale(tmp_path, m
             decision_date=kwargs["decision_date"], selected=1, out_path=kwargs["out_path"], candidates_emitted=1
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _fake_fallback)
     monkeypatch.setattr(daemon, "_build_kis_client", lambda paths: object())
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
@@ -661,7 +698,7 @@ def test_run_session_orchestration_blocks_stale_bars_when_kis_fallback_also_fail
         planned.append(kwargs)
         raise AssertionError("fallback도 실패한 상태에서 유니버스를 계획하면 안 된다")
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _fail_fallback)
     monkeypatch.setattr(daemon, "_build_kis_client", lambda paths: object())
     monkeypatch.setattr(daemon, "plan_universe", _fail_plan)
@@ -735,7 +772,7 @@ def test_run_session_orchestration_blocks_stale_bars_when_calendar_unknown(tmp_p
     monkeypatch.setattr(daemon, "plan_universe", _plan)
 
     _store(dt.date(2026, 9, 3))
-    monkeypatch.setattr(daemon, "refresh_bars", lambda **kw: None)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", lambda **kw: None)
 
     with caplog.at_level(logging.CRITICAL):
         ready = daemon.run_session_orchestration(today=dt.date(2026, 9, 14), settings=settings, trading_day=None)
@@ -773,7 +810,7 @@ def test_run_session_orchestration_allows_recent_bars_when_calendar_unknown(tmp_
     monkeypatch.setattr(daemon, "plan_universe", _plan)
 
     _store(dt.date(2026, 9, 10))
-    monkeypatch.setattr(daemon, "refresh_bars", lambda **kw: None)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", lambda **kw: None)
 
     ready = daemon.run_session_orchestration(today=dt.date(2026, 9, 14), settings=settings, trading_day=None)
 
@@ -822,7 +859,7 @@ def test_run_session_orchestration_uses_kis_fallback_on_incomplete_market(tmp_pa
         fallback_targets.append(kw["target_date"])
         return daemon.BarsRefreshResult(trading_day=kw["target_date"], appended_rows=1, backfilled_days=0)
 
-    monkeypatch.setattr(daemon, "refresh_bars", _partial)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _partial)
     monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _fallback)
     monkeypatch.setattr(daemon, "_build_kis_client", lambda paths: object())
     trading_day = TradingDay(date=dt.date(2026, 9, 14), is_business_day=True, previous_business_day=dt.date(2026, 9, 11), next_business_day=dt.date(2026, 9, 15))
@@ -869,7 +906,7 @@ def test_run_session_orchestration_fails_closed_when_kis_fallback_rowcount_impla
     def _truncated(**kw):
         raise ImplausibleRowCountError("implausible row count for [2026-09-11]: 10 < 2765 * 0.9")
 
-    monkeypatch.setattr(daemon, "refresh_bars", lambda **kw: None)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", lambda **kw: None)
     monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _truncated)
     monkeypatch.setattr(daemon, "_build_kis_client", lambda paths: object())
     trading_day = TradingDay(date=dt.date(2026, 9, 14), is_business_day=True, previous_business_day=dt.date(2026, 9, 11), next_business_day=dt.date(2026, 9, 15))
@@ -1295,7 +1332,7 @@ def test_run_session_orchestration_passes_status_source_and_store(tmp_path, monk
             decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
 
     # When
@@ -1354,7 +1391,7 @@ def _ready_orchestration_setup(tmp_path, monkeypatch, *, symbols=("005930", "000
             decision_date=dt.date(2026, 9, 9), selected=len(symbols), out_path=kwargs["out_path"], candidates_emitted=len(symbols)
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
     return settings
 
@@ -1406,7 +1443,7 @@ def test_run_session_orchestration_skips_auto_backfill_when_not_ready(tmp_path, 
         "daily_change_pct": [1.0],
     }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
     monkeypatch.setattr(
-        daemon, "refresh_bars", lambda **kw: daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=0, backfilled_days=0)
+        daemon, "refresh_bars_via_broker", lambda **kw: daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=0, backfilled_days=0)
     )
     monkeypatch.setattr(
         daemon,
@@ -1831,7 +1868,7 @@ def test_run_session_orchestration_reports_progress_between_stages(tmp_path, mon
     )
     monkeypatch.setattr(
         daemon,
-        "refresh_bars",
+        "refresh_bars_via_broker",
         lambda **kw: daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=0, backfilled_days=0),
     )
     monkeypatch.setattr(daemon, "plan_universe", lambda **kw: None)
@@ -1973,18 +2010,21 @@ def test_transport_timeout_is_deferred_warning(tmp_path, monkeypatch, caplog) ->
             decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _timeout)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _timeout)
     monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _fallback)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
 
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
     # When
     with caplog.at_level(logging.WARNING):
-        daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=None)
+        daemon.run_session_orchestration(today=dt.date(2026, 9, 11), settings=settings, trading_day=_td(dt.date(2026, 9, 11)))
 
     # Then: DEFERRED WARNING 만 남고, step=bars_refresh ERROR 는 없다
     (deferred,) = [r for r in caplog.records if "status=DEFERRED step=bars_refresh" in r.getMessage()]
     assert deferred.levelno == logging.WARNING
-    assert "reason=krx_transport" in deferred.getMessage()
+    assert "reason=broker_unavailable" in deferred.getMessage()
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR and "step=bars_refresh" in r.getMessage()]
 
 
@@ -2022,18 +2062,21 @@ def test_non_transport_bars_error_stays_error(tmp_path, monkeypatch, caplog) -> 
             decision_date=dt.date(2026, 9, 9), selected=1, out_path=kwargs["out_path"], candidates_emitted=1
         )
 
-    monkeypatch.setattr(daemon, "refresh_bars", _partial)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _partial)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
 
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
+    monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _stub_fallback_unavailable)
     # When
-    with caplog.at_level(logging.ERROR):
-        daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=None)
+    with caplog.at_level(logging.WARNING):
+        daemon.run_session_orchestration(today=dt.date(2026, 9, 11), settings=settings, trading_day=_td(dt.date(2026, 9, 11)))
 
-    # Then: ERROR status=FAIL 과 traceback 이 남는다
+    # Then: 브로커 불완전 응답은 broker_unavailable WARNING 으로 기록되고 기존 store 로 진행한다
     (record,) = [r for r in caplog.records if "step=bars_refresh" in r.getMessage()]
-    assert record.levelno == logging.ERROR
-    assert "status=FAIL" in record.getMessage()
-    assert record.exc_info is not None
+    assert record.levelno == logging.WARNING
+    assert "reason=broker_unavailable" in record.getMessage()
 
 
 def test_run_session_orchestration_prefers_broker_and_falls_back(tmp_path, monkeypatch, caplog) -> None:
@@ -2042,13 +2085,12 @@ def test_run_session_orchestration_prefers_broker_and_falls_back(tmp_path, monke
 
     import polars as pl
 
-    from src.core.config import CollectorSettings, DataPaths
-    from src.marketdata.broker_bars import BrokerSnapshotWindowError
+    from src.core.config import CollectorSettings
     from src.marketdata.toss_calendar import TradingDay
     from src.orchestration import daemon
     from src.universe.ipc import write_candidates
 
-    settings = CollectorSettings(paths=DataPaths(root=tmp_path), bars_window_days=1)
+    settings = CollectorSettings(data_root=tmp_path, bars_window_days=1)
     settings.paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({
         "date": [dt.date(2026, 9, 8)],
@@ -2090,8 +2132,8 @@ def test_run_session_orchestration_prefers_broker_and_falls_back(tmp_path, monke
         seen.append("krx")
         raise AssertionError("KRX refresh_bars must not run when broker satisfied target day")
 
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
     monkeypatch.setattr(daemon, "refresh_bars_via_broker", _broker_ok)
-    monkeypatch.setattr(daemon, "refresh_bars", _krx_must_not_run)
     monkeypatch.setattr(
         daemon,
         "plan_universe",
@@ -2102,7 +2144,7 @@ def test_run_session_orchestration_prefers_broker_and_falls_back(tmp_path, monke
     daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=td)
     assert seen == ["broker"]
 
-    # Window error -> gracefully falls through to KRX
+    # Broker failure -> the KIS fallback runs for the stale store
     seen.clear()
     pl.DataFrame({
         "date": [dt.date(2026, 9, 8)],
@@ -2113,49 +2155,43 @@ def test_run_session_orchestration_prefers_broker_and_falls_back(tmp_path, monke
         "daily_change_pct": [1.0],
     }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
 
-    def _broker_window(**kwargs):
-        raise BrokerSnapshotWindowError("intraday")
+    def _broker_down(**kwargs):
+        seen.append("broker")
+        raise daemon.KrxBarsError("ls down")
 
-    def _krx_runs(**kwargs):
-        seen.append("krx")
+    def _kis_runs(**kwargs):
+        seen.append("kis")
         return daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=1, backfilled_days=0)
 
-    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _broker_window)
-    monkeypatch.setattr(daemon, "refresh_bars", _krx_runs)
-    monkeypatch.setattr(
-        daemon,
-        "refresh_bars_via_kis_fallback",
-        lambda **kw: daemon.BarsRefreshResult(trading_day=dt.date(2026, 9, 9), appended_rows=1, backfilled_days=0),
-    )
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _broker_down)
+    monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _kis_runs)
     with caplog.at_level(logging.WARNING):
         daemon.run_session_orchestration(today=dt.date(2026, 9, 10), settings=settings, trading_day=td)
-    assert seen == ["krx"]
+    assert seen == ["broker", "kis"]
     assert any("reason=broker_unavailable" in r.getMessage() for r in caplog.records)
 
 
 def test_reconcile_bars_at_eod_tries_broker_for_ref_day(tmp_path, monkeypatch, caplog) -> None:
-    import datetime as dt
     import logging
 
-    from src.core.config import CollectorSettings, DataPaths
+    from src.core.config import CollectorSettings
     from src.marketdata.broker_bars import BrokerBarsError
     from src.orchestration import daemon
 
-    cfg = CollectorSettings(paths=DataPaths(root=tmp_path))
+    cfg = CollectorSettings(data_root=tmp_path)
     monkeypatch.setenv("LS_APP_KEY", "ls-k")
     monkeypatch.setenv("LS_APP_SECRET", "ls-s")
-    monkeypatch.setenv("KIWOOM_APP_KEY", "kw-k")
-    monkeypatch.setenv("KIWOOM_SECRET_KEY", "kw-s")
     ref_day = dt.date(2026, 9, 9)
-    monkeypatch.setattr(daemon, "fallback_bar_days", lambda _s, *, since, until: [ref_day] if since == ref_day else [])
-    called: list[dt.date] = []
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
+    monkeypatch.setattr(daemon, "fallback_bar_days", lambda _s, *, since, until: [ref_day])
+    called: list[tuple[dt.date, dt.date]] = []
 
     def _broker_fail(**kwargs):
-        called.append(kwargs["target_date"])
+        called.append((kwargs["since"], kwargs["until"]))
         raise BrokerBarsError("transient")
 
     monkeypatch.setattr(daemon, "reconcile_bars_via_broker", _broker_fail)
     with caplog.at_level(logging.WARNING):
         daemon._reconcile_bars_at_eod(cfg, cfg.paths, ref_day)
-    assert called == [ref_day]
+    assert called == [(ref_day - dt.timedelta(days=cfg.bars_reconcile_lookback_days), ref_day)]
     assert any("source=broker status=SKIP" in r.getMessage() for r in caplog.records)

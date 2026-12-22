@@ -159,6 +159,10 @@ class CollectorSettings(BaseSettings):
     bars_window_days: int = 90
     # Calendar days of KIS-fallback dates re-fetched from KRX at business EOD.
     bars_reconcile_lookback_days: int = Field(default=14, ge=1)
+    # KIS daily-bar prefetch before the premarket child (07:58 start); a fetch must not begin after the latest start.
+    bars_prefetch_start: dt.time = dt.time(7, 0)
+    bars_prefetch_latest_start: dt.time = dt.time(7, 40)
+    bars_prefetch_deadline: dt.time = dt.time(7, 55)
     # 61거래행 + 최장 KRX 휴장(약 10일)을 여유 있게 cover: 150역일은 약 100거래일.
     selection_lookback_calendar_days: int = Field(default=150, ge=100)
     journal_retain_days: int = 3

@@ -182,7 +182,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T08:25:00+09:00"
     },
@@ -277,7 +278,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T08:26:00+09:00"
     },
@@ -467,7 +469,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T08:31:00+09:00"
     },
@@ -605,7 +608,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T09:10:00+09:00"
     },
@@ -760,7 +764,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T15:32:00+09:00"
     },
@@ -967,7 +972,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T15:45:00+09:00"
     },
@@ -1178,7 +1184,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T16:05:00+09:00"
     },
@@ -1575,7 +1582,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T20:05:00+09:00"
     },
@@ -1699,7 +1707,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T20:06:00+09:00"
     },
@@ -1844,7 +1853,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-16T22:00:00+09:00"
     },
@@ -2015,7 +2025,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-17T09:00:00+09:00"
     },
@@ -2176,7 +2187,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-17T20:05:00+09:00"
     },
@@ -2419,7 +2431,8 @@
         "shard_budget_alerted": [],
         "shard_stale_restarts": 0,
         "shard_venue_wide_warned": [],
-        "streamer_restarts": 0
+        "streamer_restarts": 0,
+        "bars_prefetch_day": null
       },
       "instant": "2026-09-18T08:25:00+09:00"
     }

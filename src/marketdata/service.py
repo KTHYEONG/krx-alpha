@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import logging
 import pathlib
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
@@ -16,8 +17,9 @@ from src.core.errors import KrxAlphaError
 from src.core.observability import EVENT
 from src.execution.contracts import KisApiError
 from src.marketdata.bar_store import append_daily_bars, write_market_map
-from src.marketdata.broker_bars import fetch_broker_daily_bars
+from src.marketdata.broker_bars import fetch_ls_listing
 from src.marketdata.krx_bars import (
+    IncompleteMarketError,
     KrxBarsError,
     backfill_bars,
     derive_market_map,
@@ -38,12 +40,16 @@ from src.marketdata.schema import BAR_SCHEMA
 
 logger = logging.getLogger(__name__)
 
+_LS_MARKET_NAMES: Final[tuple[str, ...]] = ("KOSPI", "KOSDAQ")
+
 
 @dataclass(frozen=True)
 class BarsRefreshResult:
     trading_day: dt.date
     appended_rows: int
     backfilled_days: int
+    close_diff_rows: int = 0
+    volume_diff_rows: int = 0
 
 
 class KisFallbackError(KrxAlphaError):
@@ -64,91 +70,152 @@ def refresh_bars_via_broker(
     store_path: pathlib.Path,
     market_map_path: pathlib.Path,
     target_date: dt.date,
+    kis_client: KisDataClient,
     ls_app_key: str,
     ls_app_secret: str,
-    kiwoom_app_key: str,
-    kiwoom_secret_key: str,
     token_dir: pathlib.Path,
-    now_kst: dt.datetime | None = None,
+    progress: Callable[[], None] | None = None,
     session: Any | None = None,
+    repair: bool = False,
 ) -> BarsRefreshResult:
-    """Fetch finalized daily bars + classification from LS/Kiwoom and update store + market_map."""
-    bars, market_map = fetch_broker_daily_bars(
-        target_date,
-        ls_app_key=ls_app_key,
-        ls_app_secret=ls_app_secret,
-        kiwoom_app_key=kiwoom_app_key,
-        kiwoom_secret_key=kiwoom_secret_key,
-        token_dir=token_dir,
-        now_kst=now_kst,
-        session=session,
+    """Build ``target_date`` bars from the LS listing and KIS daily bars, then store them with the market map.
+
+    ``repair=True`` stores the bars as a correction of an existing day: sections are left null (the LS
+    designation is as-of now, not as-of ``target_date``) and the market map is merged, not replaced.
+    """
+    market_map, class_map = fetch_ls_listing(
+        ls_app_key=ls_app_key, ls_app_secret=ls_app_secret, token_dir=token_dir, session=session
     )
-    appended = append_daily_bars(pathlib.Path(store_path), bars)
-    write_market_map(pathlib.Path(market_map_path), market_map)
+    rows = _kis_bar_rows(
+        market_map,
+        target_date=target_date,
+        lookup=lambda symbol: kis_client.get_daily_bar_with_shares(symbol, target_date),
+        progress=progress,
+        class_map=class_map,
+    )
+    if not rows:
+        raise KisFallbackError(f"broker bars produced 0 rows for {target_date}")
+    for row in rows:
+        if row["volume"] == 0:
+            row["open"] = row["high"] = row["low"] = None
+        if repair:
+            row["section"] = None
+    if repair and all(row["listed_shares"] is None for row in rows):
+        # Without shares the day would stay a fallback day while being reported as reconciled.
+        raise KisFallbackError(f"broker bars have no listed shares for {target_date}")
+    for market in _LS_MARKET_NAMES:
+        if not any(row["market"] == market for row in rows):
+            raise IncompleteMarketError(f"partial broker market data for {target_date}: empty {market}")
+    bars = pl.DataFrame(rows, schema=BAR_SCHEMA)
+    store = pathlib.Path(store_path)
+    close_diff_rows = volume_diff_rows = 0
+    if repair:
+        close_diff_rows, volume_diff_rows = _stored_diff_counts(store, bars, target_date)
+    appended = append_daily_bars(store, bars, reference="nearest" if repair else "latest")
+    if repair:
+        _merge_market_map(pathlib.Path(market_map_path), market_map)
+    else:
+        write_market_map(pathlib.Path(market_map_path), market_map)
     logger.info(
-        "[DATA] stage=bars_refresh source=broker date=%s appended=%d status=OK",
+        "[DATA] stage=bars_refresh source=broker date=%s listed=%d appended=%d status=OK",
         target_date.isoformat(),
+        len(market_map),
         appended,
     )
-    return BarsRefreshResult(trading_day=target_date, appended_rows=appended, backfilled_days=0)
+    return BarsRefreshResult(
+        trading_day=target_date,
+        appended_rows=appended,
+        backfilled_days=0,
+        close_diff_rows=close_diff_rows,
+        volume_diff_rows=volume_diff_rows,
+    )
 
 
 def reconcile_bars_via_broker(
     *,
     store_path: pathlib.Path,
     market_map_path: pathlib.Path,
-    target_date: dt.date,
+    since: dt.date,
+    until: dt.date,
+    kis_client: KisDataClient,
     ls_app_key: str,
     ls_app_secret: str,
-    kiwoom_app_key: str,
-    kiwoom_secret_key: str,
     token_dir: pathlib.Path,
-    now_kst: dt.datetime | None = None,
+    progress: Callable[[], None] | None = None,
     session: Any | None = None,
 ) -> BarsReconcileResult:
-    """Upgrade a KIS-fallback ``target_date`` using finalized LS/Kiwoom bars and classification."""
+    """Re-build KIS-fallback days in ``[since, until)`` from the broker path; per-day failures are not raised."""
     store = pathlib.Path(store_path)
-    candidates = tuple(
-        fallback_bar_days(store, since=target_date, until=target_date + dt.timedelta(days=1))
-    )
+    candidates = tuple(fallback_bar_days(store, since=since, until=until))
     if not candidates:
+        logger.info(
+            "[DATA] stage=bars_reconcile status=NOOP candidates=0 reconciled=0 failed=0 first=- last=- "
+            "close_diff_rows=0 volume_diff_rows=0",
+            extra=EVENT,
+        )
         return BarsReconcileResult(
             candidates=(), reconciled=(), failed=(), close_diff_rows=0, volume_diff_rows=0
         )
-    bars, market_map = fetch_broker_daily_bars(
-        target_date,
-        ls_app_key=ls_app_key,
-        ls_app_secret=ls_app_secret,
-        kiwoom_app_key=kiwoom_app_key,
-        kiwoom_secret_key=kiwoom_secret_key,
-        token_dir=token_dir,
-        now_kst=now_kst,
-        session=session,
+    reconciled: list[dt.date] = []
+    failed: list[dt.date] = []
+    close_diff_rows = 0
+    volume_diff_rows = 0
+    for day in candidates:
+        try:
+            result = refresh_bars_via_broker(
+                store_path=store,
+                market_map_path=market_map_path,
+                target_date=day,
+                kis_client=kis_client,
+                ls_app_key=ls_app_key,
+                ls_app_secret=ls_app_secret,
+                token_dir=token_dir,
+                progress=progress,
+                session=session,
+                repair=True,
+            )
+        except (KrxBarsError, KisApiError, KisFallbackError, PartitionedStoreError, OSError) as exc:
+            logger.warning(
+                "[DATA] stage=bars_reconcile status=SKIP day=%s error_type=%s",
+                day.isoformat(),
+                type(exc).__name__,
+                exc_info=True,
+            )
+            failed.append(day)
+            continue
+        close_diff_rows += result.close_diff_rows
+        volume_diff_rows += result.volume_diff_rows
+        reconciled.append(day)
+
+    expiring = [d for d in failed if d <= since + dt.timedelta(days=BARS_RECONCILE_EXPIRY_MARGIN_DAYS)]
+    if expiring:
+        logger.error(
+            "[DATA] stage=bars_reconcile status=EXPIRING days=%s",
+            ",".join(d.isoformat() for d in expiring),
+        )
+    status = "PARTIAL" if failed else "OK"
+    summary = (
+        "[DATA] stage=bars_reconcile status=%s candidates=%d reconciled=%d failed=%d first=%s last=%s "
+        "close_diff_rows=%d volume_diff_rows=%d"
     )
-    stored = (
-        scan_month_partitions(store, min_date=target_date, max_date=target_date)
-        .filter(pl.col("date") == pl.lit(target_date))
-        .select("symbol", "close", "volume")
-        .collect()
-    )
-    joined = bars.select("symbol", "close", "volume").join(
-        stored, on="symbol", how="inner", suffix="_stored"
-    )
-    close_diff_rows = joined.filter(pl.col("close") != pl.col("close_stored")).height
-    volume_diff_rows = joined.filter(pl.col("volume") != pl.col("volume_stored")).height
-    append_daily_bars(store, bars, reference="nearest")
-    _merge_market_map(pathlib.Path(market_map_path), market_map)
-    logger.info(
-        "[DATA] stage=bars_reconcile source=broker status=OK date=%s close_diff_rows=%d volume_diff_rows=%d",
-        target_date.isoformat(),
+    args = (
+        status,
+        len(candidates),
+        len(reconciled),
+        len(failed),
+        candidates[0].isoformat(),
+        candidates[-1].isoformat(),
         close_diff_rows,
         volume_diff_rows,
-        extra=EVENT,
     )
+    if failed:
+        logger.warning(summary, *args, extra=EVENT)
+    else:
+        logger.info(summary, *args, extra=EVENT)
     return BarsReconcileResult(
         candidates=candidates,
-        reconciled=(target_date,),
-        failed=(),
+        reconciled=tuple(reconciled),
+        failed=tuple(failed),
         close_diff_rows=close_diff_rows,
         volume_diff_rows=volume_diff_rows,
     )
@@ -194,7 +261,7 @@ def refresh_bars_via_kis_fallback(
     target_date: dt.date,
     kis_client: KisDataClient,
 ) -> BarsRefreshResult:
-    """직전 성공 market_map.json 유니버스를 KIS 일봉으로 적재한다 (KRX 장애시 1회성 폴백).
+    """직전 성공 market_map.json 유니버스를 KIS 일봉으로 적재한다 (LS 장애시 폴백).
 
     Bars whose session date differs from ``target_date`` are never stored.
 
@@ -207,17 +274,51 @@ def refresh_bars_via_kis_fallback(
         raise KisFallbackError(f"no market_map for kis fallback: {exc}") from exc
     if not market_map:
         raise KisFallbackError("empty market_map for kis fallback")
+    rows = _kis_bar_rows(
+        market_map,
+        target_date=target_date,
+        lookup=lambda symbol: _kis_bar_without_shares(kis_client, symbol, target_date),
+        progress=None,
+        class_map={},
+    )
+    if not rows:
+        raise KisFallbackError(f"kis fallback produced 0 rows for {target_date}")
+    bars = pl.DataFrame(rows, schema=BAR_SCHEMA)
+    appended = append_daily_bars(pathlib.Path(store_path), bars)
+    logger.info("[DATA] stage=kis_fallback date=%s appended=%d status=OK", target_date.isoformat(), appended)
+    return BarsRefreshResult(trading_day=target_date, appended_rows=appended, backfilled_days=0)
+
+
+def _kis_bar_without_shares(
+    kis_client: KisDataClient, symbol: str, day: dt.date
+) -> tuple[dict[str, str], int | None] | None:
+    row = kis_client.get_daily_bar(symbol, day)
+    return None if row is None else (row, None)
+
+
+def _kis_bar_rows(
+    market_map: Mapping[str, str],
+    *,
+    target_date: dt.date,
+    lookup: Callable[[str], tuple[dict[str, str], int | None] | None],
+    progress: Callable[[], None] | None,
+    class_map: Mapping[str, Mapping[str, str | None]],
+) -> list[dict[str, object]]:
+    """Build ``BAR_SCHEMA`` rows from KIS daily bars; skips per-symbol KIS errors and session-date mismatches."""
     want = target_date.strftime("%Y%m%d")
     rows: list[dict[str, object]] = []
     for symbol, market in market_map.items():
+        if progress is not None:
+            progress()
         try:
-            row = kis_client.get_daily_bar(symbol, target_date)
+            found = lookup(symbol)
         except KisApiError as exc:
             logger.warning("[DATA] stage=kis_fallback status=SKIP symbol=%s reason=%s", symbol, str(exc))
             continue
-        if row is None:
+        if found is None:
             continue
-        got = str(row.get("stck_bsop_date", ""))
+        bar, shares = found
+        got = str(bar.get("stck_bsop_date", ""))
         if got != want:
             logger.warning(
                 "[DATA] stage=kis_fallback status=SKIP symbol=%s reason=date_mismatch got=%s want=%s",
@@ -226,31 +327,55 @@ def refresh_bars_via_kis_fallback(
                 want,
             )
             continue
-        close = float(row["stck_clpr"])
-        vrss = float(row.get("prdy_vrss", "0"))
-        prev_close = close - vrss
-        change_pct = vrss / prev_close * 100.0 if prev_close != 0 else 0.0
-        rows.append(
-            {
-                "date": target_date,
-                "symbol": symbol,
-                "close": close,
-                "volume": int(row["acml_vol"]),
-                "trade_value_100m": float(row["acml_tr_pbmn"]) / 1e8,
-                "daily_change_pct": change_pct,
-                "market": market,
-                "open": float(row["stck_oprc"]),
-                "high": float(row["stck_hgpr"]),
-                "low": float(row["stck_lwpr"]),
-                "base_price": prev_close,
-            }
+        try:
+            close = float(bar["stck_clpr"])
+            vrss = float(bar.get("prdy_vrss", "0"))
+            prev_close = close - vrss
+            change_pct = vrss / prev_close * 100.0 if prev_close != 0 else 0.0
+            classes = class_map.get(symbol, {})
+            rows.append(
+                {
+                    "date": target_date,
+                    "symbol": symbol,
+                    "close": close,
+                    "volume": int(bar["acml_vol"]),
+                    "trade_value_100m": float(bar["acml_tr_pbmn"]) / 1e8,
+                    "daily_change_pct": change_pct,
+                    "market": market,
+                    "open": float(bar["stck_oprc"]),
+                    "high": float(bar["stck_hgpr"]),
+                    "low": float(bar["stck_lwpr"]),
+                    "base_price": prev_close,
+                    "market_cap_krw": None if shares is None else int(close * shares),
+                    "listed_shares": shares,
+                    "section": classes.get("section"),
+                    "stock_cert_kind": classes.get("stock_cert_kind"),
+                    "security_group": classes.get("security_group"),
+                }
+            )
+        except (KeyError, ValueError, ArithmeticError) as exc:
+            logger.warning(
+                "[DATA] stage=kis_fallback status=SKIP symbol=%s reason=malformed_row error_type=%s",
+                symbol,
+                type(exc).__name__,
+            )
+    return rows
+
+
+def _stored_diff_counts(store: pathlib.Path, bars: pl.DataFrame, target_date: dt.date) -> tuple[int, int]:
+    try:
+        stored = (
+            scan_month_partitions(store, min_date=target_date, max_date=target_date)
+            .filter(pl.col("date") == pl.lit(target_date))
+            .select("symbol", "close", "volume")
+            .collect()
         )
-    if not rows:
-        raise KisFallbackError(f"kis fallback produced 0 rows for {target_date}")
-    bars = pl.DataFrame(rows, schema=BAR_SCHEMA)
-    appended = append_daily_bars(pathlib.Path(store_path), bars)
-    logger.info("[DATA] stage=kis_fallback date=%s appended=%d status=OK", target_date.isoformat(), appended)
-    return BarsRefreshResult(trading_day=target_date, appended_rows=appended, backfilled_days=0)
+    except PartitionedStoreError:
+        return 0, 0
+    joined = bars.select("symbol", "close", "volume").join(stored, on="symbol", how="inner", suffix="_stored")
+    close_diff = joined.filter(pl.col("close") != pl.col("close_stored")).height
+    volume_diff = joined.filter(pl.col("volume") != pl.col("volume_stored")).height
+    return close_diff, volume_diff
 
 
 BARS_RECONCILE_EXPIRY_MARGIN_DAYS: Final = 3

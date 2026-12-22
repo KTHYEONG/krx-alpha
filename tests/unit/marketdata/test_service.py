@@ -1,3 +1,6 @@
+import pytest
+
+
 def test_refresh_bars_appends_store_and_writes_market_map(tmp_path, monkeypatch) -> None:
     # Given: KRX 호출을 대체한 최신 거래일 응답
     import datetime as dt
@@ -927,121 +930,378 @@ def test_expiring_failure_logs_error(tmp_path, monkeypatch, caplog) -> None:
     assert expiring_day.isoformat() in expiring.getMessage()
 
 
+class _BrokerKisClient:
+    """KIS stand-in for the broker path: per-symbol bars with listed shares in ``output1``."""
+
+    def __init__(self, bars: dict[str, dict[str, str]], shares: dict[str, int | None] | None = None) -> None:
+        self._bars = bars
+        self._shares = shares or {}
+
+    def get_daily_bar_with_shares(self, symbol: str, day):
+        bar = self._bars.get(symbol)
+        return None if bar is None else (bar, self._shares.get(symbol))
+
+    def get_daily_bar(self, symbol: str, day):
+        found = self.get_daily_bar_with_shares(symbol, day)
+        return None if found is None else found[0]
+
+
+def _kis_bar(day, close: str = "55000", volume: str = "1000") -> dict[str, str]:
+    price = int(close)
+    return {
+        "stck_bsop_date": day.strftime("%Y%m%d"),
+        "stck_clpr": close,
+        "acml_vol": volume,
+        "acml_tr_pbmn": str(price * int(volume)),
+        "prdy_vrss": "500",
+        "stck_oprc": str(price - 500),
+        "stck_hgpr": str(price + 500),
+        "stck_lwpr": str(price - 1000),
+    }
+
+
+def _patch_listing(monkeypatch, market_map: dict[str, str], class_map: dict | None = None) -> None:
+    from src.marketdata import service
+
+    classes = class_map or {sym: {"stock_cert_kind": "보통주", "security_group": "주권", "section": None} for sym in market_map}
+    monkeypatch.setattr(service, "fetch_ls_listing", lambda **k: (dict(market_map), classes))
+
+
 def test_refresh_bars_via_broker_persists_bars_and_market_map(tmp_path, monkeypatch) -> None:
     import datetime as dt
     import json
 
     import polars as pl
 
-    from src.marketdata import service
+    from src.marketdata.service import refresh_bars_via_broker
     from src.marketdata.schema import BAR_SCHEMA
 
     target = dt.date(2026, 12, 21)
-    frame = pl.DataFrame(
-        [
-            {
-                "date": target,
-                "symbol": "005930",
-                "close": 55000.0,
-                "volume": 1000,
-                "trade_value_100m": 5.5,
-                "daily_change_pct": 1.01,
-                "market": "KOSPI",
-                "open": 54500.0,
-                "high": 55200.0,
-                "low": 54400.0,
-                "base_price": 54450.0,
-                "market_cap_krw": 300_000_000_000,
-                "listed_shares": 5_000_000,
-                "section": None,
-                "stock_cert_kind": "보통주",
-                "security_group": "주권",
-            }
-        ],
-        schema=BAR_SCHEMA,
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ", "000020": "KOSPI"})
+    client = _BrokerKisClient(
+        {"005930": _kis_bar(target), "100010": _kis_bar(target)},
+        shares={"005930": 5_000_000, "100010": None},
     )
-    monkeypatch.setattr(service, "fetch_broker_daily_bars", lambda *a, **k: (frame, {"005930": "KOSPI"}))
     store = tmp_path / "bars"
     mmap = tmp_path / "market_map.json"
-    result = service.refresh_bars_via_broker(
+    progressed: list[int] = []
+    result = refresh_bars_via_broker(
         store_path=store,
         market_map_path=mmap,
         target_date=target,
+        kis_client=client,
         ls_app_key="k",
         ls_app_secret="s",
-        kiwoom_app_key="k",
-        kiwoom_secret_key="s",
         token_dir=tmp_path / "tok",
+        progress=lambda: progressed.append(1),
     )
     assert result.trading_day == target
-    assert result.appended_rows == 1
-    assert json.loads(mmap.read_text(encoding="utf-8")) == {"005930": "KOSPI"}
+    assert result.appended_rows == 2
+    assert len(progressed) == 3  # one tick per listed symbol, including the one without a KIS bar
+    assert json.loads(mmap.read_text(encoding="utf-8")) == {"005930": "KOSPI", "100010": "KOSDAQ", "000020": "KOSPI"}
+    saved = pl.read_parquet(store / "2026-12.parquet").sort("symbol")
+    assert dict(saved.schema) == BAR_SCHEMA
+    assert saved["symbol"].to_list() == ["005930", "100010"]
 
 
-def test_reconcile_bars_via_broker_noop_and_upgrade(tmp_path, monkeypatch) -> None:
+def test_broker_refresh_computes_cap_from_shares(tmp_path, monkeypatch) -> None:
     import datetime as dt
 
     import polars as pl
 
+    from src.marketdata.service import refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
+    client = _BrokerKisClient(
+        {"005930": _kis_bar(target, close="55000"), "100010": _kis_bar(target, close="10000")},
+        shares={"005930": 5_000_000, "100010": None},
+    )
+    refresh_bars_via_broker(
+        store_path=tmp_path / "bars",
+        market_map_path=tmp_path / "market_map.json",
+        target_date=target,
+        kis_client=client,
+        ls_app_key="k",
+        ls_app_secret="s",
+        token_dir=tmp_path / "tok",
+    )
+    saved = pl.read_parquet(tmp_path / "bars" / "2026-12.parquet").sort("symbol")
+    caps = dict(zip(saved["symbol"].to_list(), saved["market_cap_krw"].to_list(), strict=True))
+    assert caps == {"005930": 55000 * 5_000_000, "100010": None}
+    assert saved.filter(pl.col("symbol") == "005930")["listed_shares"].to_list() == [5_000_000]
+
+
+def test_broker_refresh_nulls_ohl_on_zero_volume(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    import polars as pl
+
+    from src.marketdata.service import refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
+    client = _BrokerKisClient(
+        {"005930": _kis_bar(target), "100010": _kis_bar(target, volume="0")},
+    )
+    refresh_bars_via_broker(
+        store_path=tmp_path / "bars",
+        market_map_path=tmp_path / "market_map.json",
+        target_date=target,
+        kis_client=client,
+        ls_app_key="k",
+        ls_app_secret="s",
+        token_dir=tmp_path / "tok",
+    )
+    saved = pl.read_parquet(tmp_path / "bars" / "2026-12.parquet").sort("symbol")
+    assert saved.filter(pl.col("symbol") == "100010")[["open", "high", "low"]].row(0) == (None, None, None)
+    assert saved.filter(pl.col("symbol") == "005930")["open"].to_list() == [54500.0]
+
+
+def test_broker_refresh_adds_new_listing(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    import json
+
+    from src.marketdata.bar_store import write_market_map
+    from src.marketdata.service import refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    mmap = tmp_path / "market_map.json"
+    write_market_map(mmap, {"005930": "KOSPI"})
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "900001": "KOSDAQ"})
+    client = _BrokerKisClient({"005930": _kis_bar(target), "900001": _kis_bar(target)})
+    refresh_bars_via_broker(
+        store_path=tmp_path / "bars",
+        market_map_path=mmap,
+        target_date=target,
+        kis_client=client,
+        ls_app_key="k",
+        ls_app_secret="s",
+        token_dir=tmp_path / "tok",
+    )
+    assert json.loads(mmap.read_text(encoding="utf-8"))["900001"] == "KOSDAQ"
+
+
+def test_failed_append_keeps_market_map(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    import json
+
     from src.marketdata import service
-    from src.marketdata.schema import BAR_SCHEMA
+    from src.marketdata.bar_store import write_market_map
+
+    target = dt.date(2026, 12, 21)
+    mmap = tmp_path / "market_map.json"
+    write_market_map(mmap, {"005930": "KOSPI"})
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
+    client = _BrokerKisClient({"005930": _kis_bar(target), "100010": _kis_bar(target)})
+
+    def _fail_append(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(service, "append_daily_bars", _fail_append)
+    with pytest.raises(OSError, match="disk full"):
+        service.refresh_bars_via_broker(
+            store_path=tmp_path / "bars",
+            market_map_path=mmap,
+            target_date=target,
+            kis_client=client,
+            ls_app_key="k",
+            ls_app_secret="s",
+            token_dir=tmp_path / "tok",
+        )
+    assert json.loads(mmap.read_text(encoding="utf-8")) == {"005930": "KOSPI"}
+
+
+def test_broker_refresh_fails_closed_on_empty_market_and_zero_rows(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    from src.marketdata.krx_bars import IncompleteMarketError
+    from src.marketdata.service import KisFallbackError, refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    kwargs = {
+        "store_path": tmp_path / "bars",
+        "market_map_path": tmp_path / "market_map.json",
+        "target_date": target,
+        "ls_app_key": "k",
+        "ls_app_secret": "s",
+        "token_dir": tmp_path / "tok",
+    }
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
+    with pytest.raises(IncompleteMarketError):
+        refresh_bars_via_broker(kis_client=_BrokerKisClient({"005930": _kis_bar(target)}), **kwargs)
+    with pytest.raises(KisFallbackError):
+        refresh_bars_via_broker(kis_client=_BrokerKisClient({}), **kwargs)
+    assert not (tmp_path / "market_map.json").exists()
+
+
+def test_repair_leaves_section_null_and_merges_map(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    import json
+
+    import polars as pl
+
+    from src.marketdata.bar_store import write_market_map
+    from src.marketdata.service import refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    mmap = tmp_path / "market_map.json"
+    write_market_map(mmap, {"777777": "KOSPI"})
+    classes = {
+        "005930": {"stock_cert_kind": "보통주", "security_group": "주권", "section": "관리종목(소속부없음)"},
+        "100010": {"stock_cert_kind": "보통주", "security_group": "주권", "section": "관리종목(소속부없음)"},
+    }
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"}, classes)
+    client = _BrokerKisClient({"005930": _kis_bar(target), "100010": _kis_bar(target)}, {"005930": 1_000, "100010": 1_000})
+    refresh_bars_via_broker(
+        store_path=tmp_path / "bars",
+        market_map_path=mmap,
+        target_date=target,
+        kis_client=client,
+        ls_app_key="k",
+        ls_app_secret="s",
+        token_dir=tmp_path / "tok",
+        repair=True,
+    )
+    saved = pl.read_parquet(tmp_path / "bars" / "2026-12.parquet")
+    assert saved["section"].null_count() == saved.height
+    assert json.loads(mmap.read_text(encoding="utf-8")) == {"777777": "KOSPI", "005930": "KOSPI", "100010": "KOSDAQ"}
+
+
+def test_reconcile_bars_via_broker_noop_and_upgrade(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    import json
+
+    from src.marketdata import service
 
     target = dt.date(2026, 9, 2)
     store = tmp_path / "bars"
     mmap = tmp_path / "market_map.json"
     mmap.write_text('{"005930": "KOSPI"}', encoding="utf-8")
     _seed_store(store, [_reconcile_row(target, "005930", 10.0, market_cap=5)])
-    calls: list[dt.date] = []
-    monkeypatch.setattr(service, "fetch_broker_daily_bars", lambda d, **k: calls.append(d))
+    def _no_network(**_k):
+        raise AssertionError("NOOP reconcile must not fetch the LS listing")
+
+    monkeypatch.setattr(service, "fetch_ls_listing", _no_network)
     noop = service.reconcile_bars_via_broker(
         store_path=store,
         market_map_path=mmap,
-        target_date=target,
+        since=target,
+        until=target + dt.timedelta(days=1),
+        kis_client=_BrokerKisClient({}),
         ls_app_key="k",
         ls_app_secret="s",
-        kiwoom_app_key="k",
-        kiwoom_secret_key="s",
         token_dir=tmp_path / "tok",
     )
     assert noop.candidates == ()
-    assert calls == []
 
-    # Upgrade a KIS-fallback day (null market_cap_krw)
     fb_day = dt.date(2026, 9, 3)
     _seed_store(store, [_reconcile_row(fb_day, "005930", 10.0)])
-    upgraded = pl.DataFrame(
-        [
-            {
-                "date": fb_day,
-                "symbol": "005930",
-                "close": 11.0,
-                "volume": 100,
-                "trade_value_100m": 1.0,
-                "daily_change_pct": 10.0,
-                "market": "KOSPI",
-                "open": 10.0,
-                "high": 11.0,
-                "low": 10.0,
-                "base_price": 10.0,
-                "market_cap_krw": 500,
-                "listed_shares": 50,
-                "section": None,
-                "stock_cert_kind": "보통주",
-                "security_group": "주권",
-            }
-        ],
-        schema=BAR_SCHEMA,
-    )
-    monkeypatch.setattr(service, "fetch_broker_daily_bars", lambda d, **k: (upgraded, {"005930": "KOSPI"}))
+    monkeypatch.undo()
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
     res = service.reconcile_bars_via_broker(
         store_path=store,
         market_map_path=mmap,
-        target_date=fb_day,
+        since=fb_day,
+        until=fb_day + dt.timedelta(days=1),
+        kis_client=_BrokerKisClient(
+            {"005930": _kis_bar(fb_day, close="11000"), "100010": _kis_bar(fb_day, close="10000")},
+            shares={"005930": 50},
+        ),
         ls_app_key="k",
         ls_app_secret="s",
-        kiwoom_app_key="k",
-        kiwoom_secret_key="s",
         token_dir=tmp_path / "tok",
     )
     assert res.reconciled == (fb_day,)
+    assert res.failed == ()
     assert res.close_diff_rows == 1
+    assert json.loads(mmap.read_text(encoding="utf-8")) == {"005930": "KOSPI", "100010": "KOSDAQ"}
+
+
+def test_reconcile_continues_after_failed_day(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    from src.execution.contracts import KisApiError
+    from src.marketdata import service
+
+    first = dt.date(2026, 9, 2)
+    second = dt.date(2026, 9, 3)
+    store = tmp_path / "bars"
+    mmap = tmp_path / "market_map.json"
+    mmap.write_text('{"005930": "KOSPI"}', encoding="utf-8")
+    _seed_store(store, [_reconcile_row(first, "005930", 10.0), _reconcile_row(second, "005930", 10.0)])
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
+
+    class _FlakyClient(_BrokerKisClient):
+        def get_daily_bar_with_shares(self, symbol, day):
+            if day == first:
+                raise KisApiError("EGW00000", "boom")
+            return super().get_daily_bar_with_shares(symbol, day)
+
+    client = _FlakyClient(
+        {"005930": _kis_bar(second, close="11000"), "100010": _kis_bar(second, close="10000")},
+        shares={"005930": 50},
+    )
+    res = service.reconcile_bars_via_broker(
+        store_path=store,
+        market_map_path=mmap,
+        since=first,
+        until=second + dt.timedelta(days=1),
+        kis_client=client,
+        ls_app_key="k",
+        ls_app_secret="s",
+        token_dir=tmp_path / "tok",
+    )
+    assert res.candidates == (first, second)
+    assert res.failed == (first,)
+    assert res.reconciled == (second,)
+
+
+def test_malformed_kis_row_skips_only_that_symbol(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+
+    import polars as pl
+
+    from src.marketdata.service import refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    broken = _kis_bar(target)
+    del broken["acml_vol"]
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "000660": "KOSPI", "000270": "KOSPI", "100010": "KOSDAQ"})
+    client = _BrokerKisClient({
+        "005930": _kis_bar(target),
+        "000660": {**_kis_bar(target), "stck_clpr": ""},
+        "000270": broken,
+        "100010": _kis_bar(target),
+    })
+    refresh_bars_via_broker(
+        store_path=tmp_path / "bars", market_map_path=tmp_path / "map.json", target_date=target,
+        kis_client=client, ls_app_key="k", ls_app_secret="s", token_dir=tmp_path / "tok",
+    )
+    saved = pl.read_parquet(tmp_path / "bars" / "2026-12.parquet")
+    assert sorted(saved["symbol"]) == ["005930", "100010"]
+    assert sum("reason=malformed_row" in r.getMessage() for r in caplog.records) == 2
+
+
+def test_repair_without_any_shares_is_reported_as_failed(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    from src.marketdata import service
+
+    # Given: a fallback day and a KIS client whose bars never carry listed shares
+    day = dt.date(2026, 12, 21)
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
+    monkeypatch.setattr(service, "fallback_bar_days", lambda _s, *, since, until: [day])
+    bars = {"005930": _kis_bar(day), "100010": _kis_bar(day)}
+
+    class _NoShares:
+        def get_daily_bar_with_shares(self, symbol, _day):
+            return bars[symbol], None
+
+    result = service.reconcile_bars_via_broker(
+        store_path=tmp_path / "bars", market_map_path=tmp_path / "map.json",
+        since=day - dt.timedelta(days=14), until=day + dt.timedelta(days=1),
+        kis_client=_NoShares(), ls_app_key="k", ls_app_secret="s", token_dir=tmp_path / "tok",
+    )
+    assert result.failed == (day,)
+    assert result.reconciled == ()

@@ -80,7 +80,6 @@ def test_orchestration_no_longer_calls_toss_program_trades(tmp_path, monkeypatch
     from src.orchestration import daemon
     from src.universe.ipc import write_candidates
 
-    monkeypatch.setenv("KRX_OPENAPI_KEY", "k")
     settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
     settings.paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
     pl.DataFrame({
@@ -105,7 +104,7 @@ def test_orchestration_no_longer_calls_toss_program_trades(tmp_path, monkeypatch
     def _must_not_call(*args, **kwargs):
         raise AssertionError("orchestration must not invoke program-trade fetch")
 
-    monkeypatch.setattr(daemon, "refresh_bars", _fake_refresh)
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _fake_refresh)
     monkeypatch.setattr(daemon, "plan_universe", _fake_plan)
     monkeypatch.setattr(service, "backfill_program_trades_history", _must_not_call)
     monkeypatch.setattr(service, "append_program_trades", _must_not_call)

@@ -112,6 +112,18 @@ def _to_int(raw: Any) -> int:
     return int(Decimal(text))
 
 
+def _listed_shares(output1: Any) -> int | None:
+    if not isinstance(output1, Mapping):
+        return None
+    try:
+        value = Decimal(str(output1.get("lstn_stcn", "")).strip())
+    except (ArithmeticError, ValueError):
+        return None
+    if not value.is_finite() or value <= 0 or value != value.to_integral_value():
+        return None
+    return int(value)
+
+
 def _snapshot_raw(output: Mapping[str, Any], key: str) -> Any:
     if key not in output:
         raise KisApiError("SCHEMA", f"missing snapshot field: {key}")
@@ -253,6 +265,11 @@ class KisDataClient:
 
     def get_daily_bar(self, symbol: str, day: dt.date) -> dict[str, str] | None:
         """일자별 itemchartprice(output2 선두행)를 조회한다 (무효 심볼의 전필드 0 응답은 None)."""
+        found = self.get_daily_bar_with_shares(symbol, day)
+        return None if found is None else found[0]
+
+    def get_daily_bar_with_shares(self, symbol: str, day: dt.date) -> tuple[dict[str, str], int | None] | None:
+        """Return the daily bar row with listed shares from ``output1.lstn_stcn`` (None when unusable)."""
         stamp = day.strftime("%Y%m%d")
         params = {
             "fid_cond_mrkt_div_code": "J",
@@ -269,7 +286,7 @@ class KisDataClient:
         row = rows[0]
         if str(row.get("stck_clpr", "0")) == "0":
             return None
-        return cast("dict[str, str]", row)
+        return cast("dict[str, str]", row), _listed_shares(body.get("output1"))
 
     def get_trade_amount_ranking(self, *, market_div: str = "J") -> tuple[KisRankingRow, ...]:
         """거래대금 랭킹(TR FHPST01710000, 거래량순위 화면의 거래금액순 정렬)을 조회한다.
