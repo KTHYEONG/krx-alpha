@@ -151,7 +151,9 @@ def build_session_jobs(
         SnapshotJobKind.INVESTOR_ESTIMATE: [_aware(session_date, t) for t in (*settings.investor_estimate_times, settings.eod_collect_time)],
         SnapshotJobKind.RANKING: _interval_series(intraday_start, settings.ranking_interval_s, intraday_end),
         SnapshotJobKind.INDEX_SNAPSHOT: _interval_series(intraday_start, settings.index_interval_s, intraday_end),
-        SnapshotJobKind.INDEX_MINUTE_BAR: _coverage_series(intraday_start, settings.index_minute_interval_s, intraday_end),
+        SnapshotJobKind.INDEX_MINUTE_BAR: sorted(
+            {*_coverage_series(intraday_start, settings.index_minute_interval_s, intraday_end), eod_collect}
+        ),
         SnapshotJobKind.NEWS_TITLE: _interval_series(
             _aware(session_date, settings.news_start), settings.news_interval_s, run_end
         ),

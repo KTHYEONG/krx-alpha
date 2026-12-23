@@ -1528,3 +1528,90 @@ def test_periodic_error_cancels_queued_bulk_jobs(tmp_path) -> None:
 
     assert ("investor", "005930") in source.calls
     assert not [call for call in source.calls if call[0] in ("program", "bars")]
+
+
+def _run_index_minute_job(store, source, settings, job, now: dt.datetime):
+    return run_snapshot_job(
+        job, source=source, store=store, settings=settings, symbols=(),
+        news_seen=set(), now_fn=lambda: now, wall_ns=_counter(),
+    )
+
+
+def test_index_minute_bar_drops_unsettled_bars(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    settings = SnapshotSettings()
+    source = _FakeSource()
+    source.index_minute = {
+        code: tuple(_index_minute_row(code, bt) for bt in ("101800", "101900", "102000"))
+        for code in settings.index_codes
+    }
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    job = _job(SnapshotJobKind.INDEX_MINUTE_BAR, _t(10, 20), _t(11, 40))
+
+    result = _run_index_minute_job(store, source, settings, job, _t(10, 20, 5))
+
+    assert result.succeeded == len(settings.index_codes)
+    frame = store.frame(SnapshotDataset.INDEX_MINUTE_BAR)
+    assert set(frame["bar_time"].to_list()) == {"101800"}
+    assert frame.height == len(settings.index_codes)
+
+
+def test_index_minute_bar_post_close_job_keeps_close_bar(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    settings = SnapshotSettings()
+    source = _FakeSource()
+    source.index_minute = {
+        code: tuple(_index_minute_row(code, bt) for bt in ("152900", "153000"))
+        for code in settings.index_codes
+    }
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    job = _job(SnapshotJobKind.INDEX_MINUTE_BAR, _t(15, 35), _t(15, 39))
+
+    _run_index_minute_job(store, source, settings, job, _t(15, 35, 5))
+
+    frame = store.frame(SnapshotDataset.INDEX_MINUTE_BAR)
+    assert set(frame["bar_time"].to_list()) == {"152900", "153000"}
+    assert frame.height == 2 * len(settings.index_codes)
+
+
+def test_index_minute_bar_settled_bar_not_frozen_by_earlier_partial(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    settings = SnapshotSettings()
+    code = settings.index_codes[0]
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+
+    partial_source = _FakeSource()
+    partial_source.index_minute = {"*": ({**_index_minute_row(code, "102000"), "close": 822.0},)}
+    job_a = _job(SnapshotJobKind.INDEX_MINUTE_BAR, _t(10, 20), _t(11, 40))
+    _run_index_minute_job(store, partial_source, settings, job_a, _t(10, 20, 5))
+
+    complete_source = _FakeSource()
+    complete_source.index_minute = {"*": ({**_index_minute_row(code, "102000"), "high": 824.0, "close": 823.5},)}
+    job_b = _job(SnapshotJobKind.INDEX_MINUTE_BAR, _t(11, 40), _t(13, 0))
+    _run_index_minute_job(store, complete_source, settings, job_b, _t(11, 40, 5))
+
+    stored = [r for r in store.frame(SnapshotDataset.INDEX_MINUTE_BAR).to_dicts() if r["bar_time"] == "102000"]
+    assert [r["close"] for r in stored] == [823.5]
+
+
+def test_index_minute_bar_rerun_is_idempotent(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    settings = SnapshotSettings()
+    source = _FakeSource()
+    source.index_minute = {"*": (_index_minute_row("c", "152900"), _index_minute_row("c", "153000"))}
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    job = _job(SnapshotJobKind.INDEX_MINUTE_BAR, _t(15, 35), _t(15, 39))
+
+    first = _run_index_minute_job(store, source, settings, job, _t(15, 35, 5))
+    second = _run_index_minute_job(store, source, settings, job, _t(15, 35, 5))
+
+    assert first.rows_added > 0
+    assert second.rows_added == 0

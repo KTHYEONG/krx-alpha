@@ -711,6 +711,9 @@ class SnapshotSettings(BaseSettings):
     ranking_interval_s: int = 60
     index_interval_s: int = 300
     index_minute_interval_s: int = 4800
+    # A bar is stored only once its end lies at least this many seconds before the poll's due time;
+    # vendor bars are stamped by minute start and the in-progress minute is returned.
+    index_minute_settle_s: int = Field(default=60, ge=0, le=600)
     index_codes: tuple[str, ...] = ("0001", "1001", "2001")
     news_start: dt.time = dt.time(8, 0)
     news_interval_s: int = 30

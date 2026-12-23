@@ -138,3 +138,29 @@ def test_uncovered_jobs_rejects_naive_due_at() -> None:
 
     with pytest.raises(ValueError, match="due_at must be tz-aware"):
         uncovered_jobs((naive_job,), [_kst("09:00:30")])
+
+
+def _index_minute_dues(settings) -> list[str]:
+    import datetime as dt
+
+    from src.marketdata.snapshot_plan import SnapshotJobKind, build_session_jobs
+
+    jobs = build_session_jobs(settings, dt.date(2026, 12, 18))
+    return [j.due_at.strftime("%H:%M") for j in jobs if j.kind is SnapshotJobKind.INDEX_MINUTE_BAR]
+
+
+def test_index_minute_bar_includes_post_close_fetch() -> None:
+    from src.core.config import SnapshotSettings
+
+    assert _index_minute_dues(SnapshotSettings()) == ["10:20", "11:40", "13:00", "14:20", "15:30", "15:35"]
+
+
+def test_index_minute_bar_post_close_shifts_with_close() -> None:
+    import datetime as dt
+
+    from src.core.config import SnapshotSettings
+    from src.marketdata.snapshot_plan import shift_snapshot_settings
+
+    shifted = shift_snapshot_settings(SnapshotSettings(), _csat_anchors(dt.date(2026, 11, 19)))
+
+    assert _index_minute_dues(shifted)[-1] == "16:35"

@@ -39,7 +39,7 @@ def test_build_session_jobs_expands_counts_per_kind() -> None:
     counts = Counter(j.kind for j in jobs)
     assert counts[SnapshotJobKind.RANKING] == 390
     assert counts[SnapshotJobKind.INDEX_SNAPSHOT] == 78
-    assert counts[SnapshotJobKind.INDEX_MINUTE_BAR] == 5
+    assert counts[SnapshotJobKind.INDEX_MINUTE_BAR] == 6
     assert counts[SnapshotJobKind.AUCTION_OPEN] == 5
     assert counts[SnapshotJobKind.AUCTION_CLOSE] == 4
     assert counts[SnapshotJobKind.INVESTOR_ESTIMATE] == 6
@@ -157,7 +157,8 @@ def test_index_minute_bar_not_after_defaults_to_run_end_deadline() -> None:
     jobs = build_session_jobs(settings, _SESSION_DATE)
     by_id = {j.job_id: j for j in jobs}
 
-    assert by_id["index_minute_bar@153000"].not_after == dt.datetime(2026, 9, 17, 15, 39, tzinfo=_KST)
+    assert by_id["index_minute_bar@153000"].not_after == by_id["index_minute_bar@153500"].due_at
+    assert by_id["index_minute_bar@153500"].not_after == dt.datetime(2026, 9, 17, 15, 39, tzinfo=_KST)
     assert by_id["index_minute_bar@102000"].not_after == by_id["index_minute_bar@114000"].due_at
 
 

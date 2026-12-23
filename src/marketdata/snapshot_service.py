@@ -323,7 +323,15 @@ def run_snapshot_job(
 
     def index_minute_bars() -> int:
         fetch = partial(source.get_index_minute_bars, session_date=session_date)
-        rows = [stamp(row, observed) for result, observed in budget.each(settings.index_codes, fetch) for row in result]
+        settled_before = (
+            job.due_at.astimezone(_KST) - dt.timedelta(seconds=settings.index_minute_settle_s)
+        ).strftime("%H%M00")
+        rows = [
+            stamp(row, observed)
+            for result, observed in budget.each(settings.index_codes, fetch)
+            for row in result
+            if str(row["bar_time"]) < settled_before
+        ]
         return append(SnapshotDataset.INDEX_MINUTE_BAR, rows)
 
     def news() -> int:
