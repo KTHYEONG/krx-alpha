@@ -141,6 +141,7 @@ def test_refresh_bars_via_kis_fallback_writes_valid_rows_and_skips_invalid(tmp_p
         market_map_path=map_path,
         target_date=dt.date(2026, 9, 10),
         kis_client=_FakeKisClient(),
+        coverage_floor=0.5,
     )
 
     assert result.trading_day == dt.date(2026, 9, 10)
@@ -608,6 +609,7 @@ def test_refresh_bars_via_kis_fallback_skips_bar_from_another_session(tmp_path, 
     with caplog.at_level(logging.WARNING):
         result = refresh_bars_via_kis_fallback(
             store_path=store_path, market_map_path=map_path, target_date=target, kis_client=_MixedDateClient(),
+            coverage_floor=0.5,
         )
 
     assert result.trading_day == target
@@ -1305,3 +1307,265 @@ def test_repair_without_any_shares_is_reported_as_failed(tmp_path, monkeypatch) 
     )
     assert result.failed == (day,)
     assert result.reconciled == ()
+
+
+class _TransportDownClient:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def get_daily_bar(self, symbol: str, day):
+        from src.execution.contracts import KisApiError
+
+        self.calls += 1
+        raise KisApiError("TRANSPORT", "ReadTimeout")
+
+
+def test_kis_fallback_real_floor_rejects_partial_coverage_without_write(tmp_path) -> None:
+    import datetime as dt
+    import json
+
+    from src.execution.contracts import KisApiError
+    from src.marketdata.service import KisFallbackError, refresh_bars_via_kis_fallback
+
+    map_path = tmp_path / "market_map.json"
+    map_path.write_text(json.dumps({"005930": "KOSPI", "000660": "KOSPI"}), encoding="utf-8")
+    store_path = tmp_path / "bars" / "daily"
+
+    class _OneFailsClient:
+        def get_daily_bar(self, symbol: str, day):
+            if symbol == "000660":
+                raise KisApiError("EGW00000", "boom")
+            return _kis_row(bsop_date="20260910")
+
+    with pytest.raises(KisFallbackError, match=r"kis_fallback coverage 1/2 below floor"):
+        refresh_bars_via_kis_fallback(
+            store_path=store_path, market_map_path=map_path, target_date=dt.date(2026, 9, 10),
+            kis_client=_OneFailsClient(),
+        )
+    assert not store_path.exists()
+
+
+def test_kis_fallback_real_floor_rejects_date_mismatch_without_write(tmp_path) -> None:
+    import datetime as dt
+    import json
+
+    from src.marketdata.service import KisFallbackError, refresh_bars_via_kis_fallback
+
+    map_path = tmp_path / "market_map.json"
+    map_path.write_text(json.dumps({"005930": "KOSPI", "000660": "KOSPI"}), encoding="utf-8")
+    store_path = tmp_path / "bars" / "daily"
+
+    class _MixedDateClient:
+        def get_daily_bar(self, symbol: str, day):
+            return _kis_row(bsop_date="20260909" if symbol == "000660" else "20260910")
+
+    with pytest.raises(KisFallbackError, match=r"kis_fallback coverage 1/2 below floor"):
+        refresh_bars_via_kis_fallback(
+            store_path=store_path, market_map_path=map_path, target_date=dt.date(2026, 9, 10),
+            kis_client=_MixedDateClient(),
+        )
+    assert not store_path.exists()
+
+
+def test_kis_fallback_breaker_stops_after_consecutive_transport(tmp_path) -> None:
+    import datetime as dt
+    import json
+
+    from src.marketdata.service import KisFallbackError, refresh_bars_via_kis_fallback
+
+    map_path = tmp_path / "market_map.json"
+    map_path.write_text(json.dumps({f"{i:06d}": "KOSPI" for i in range(10)}), encoding="utf-8")
+    store_path = tmp_path / "bars" / "daily"
+    client = _TransportDownClient()
+
+    with pytest.raises(KisFallbackError, match="transport breaker open"):
+        refresh_bars_via_kis_fallback(
+            store_path=store_path, market_map_path=map_path, target_date=dt.date(2026, 9, 10),
+            kis_client=client, transport_breaker=3,
+        )
+    assert client.calls == 3
+    assert not store_path.exists()
+
+
+def test_kis_bar_rows_breaker_resets_on_success(tmp_path) -> None:
+    import datetime as dt
+
+    from src.execution.contracts import KisApiError
+    from src.marketdata.service import _kis_bar_rows
+
+    target = dt.date(2026, 9, 10)
+    market_map = {f"{i:06d}": "KOSPI" for i in range(9)}
+    order = [f"{i:06d}" for i in range(9)]
+
+    def _lookup(symbol: str):
+        if order.index(symbol) % 3 == 2:
+            return (_kis_row(bsop_date="20260910"), None)
+        raise KisApiError("TRANSPORT", "ReadTimeout")
+
+    rows = _kis_bar_rows(
+        market_map, target_date=target, lookup=_lookup, progress=None, class_map={}, transport_breaker=3,
+    )
+    assert [row["symbol"] for row in rows] == ["000002", "000005", "000008"]
+
+
+def test_refresh_bars_via_broker_below_coverage_floor_stores_nothing(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    from src.marketdata.bar_store import write_market_map
+    from src.marketdata.service import KisFallbackError, refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    mmap = tmp_path / "market_map.json"
+    write_market_map(mmap, {f"{i:06d}": "KOSPI" for i in range(100)})
+    before = mmap.read_bytes()
+    listed = {f"{i:06d}": ("KOSPI" if i % 2 == 0 else "KOSDAQ") for i in range(97)}
+    _patch_listing(monkeypatch, listed)
+    client = _BrokerKisClient({sym: _kis_bar(target) for sym in listed}, dict.fromkeys(listed, 1_000))
+
+    with pytest.raises(KisFallbackError, match=r"bars_refresh coverage 97/100 below floor"):
+        refresh_bars_via_broker(
+            store_path=tmp_path / "bars", market_map_path=mmap, target_date=target, kis_client=client,
+            ls_app_key="k", ls_app_secret="s", token_dir=tmp_path / "tok",
+        )
+    assert not (tmp_path / "bars" / "2026-12.parquet").exists()
+    assert mmap.read_bytes() == before
+
+
+def test_refresh_bars_via_broker_at_floor_passes(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+    import logging
+
+    from src.marketdata.bar_store import write_market_map
+    from src.marketdata.service import refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    mmap = tmp_path / "market_map.json"
+    write_market_map(mmap, {f"{i:06d}": "KOSPI" for i in range(100)})
+    listed = {f"{i:06d}": ("KOSPI" if i % 2 == 0 else "KOSDAQ") for i in range(98)}
+    _patch_listing(monkeypatch, listed)
+    client = _BrokerKisClient({sym: _kis_bar(target) for sym in listed}, dict.fromkeys(listed, 1_000))
+
+    with caplog.at_level(logging.INFO, logger="src.marketdata.service"):
+        result = refresh_bars_via_broker(
+            store_path=tmp_path / "bars", market_map_path=mmap, target_date=target, kis_client=client,
+            ls_app_key="k", ls_app_secret="s", token_dir=tmp_path / "tok",
+        )
+    assert result.appended_rows == 98
+    assert "status=OK rows=98 reference=100" in caplog.text
+
+
+def test_refresh_bars_via_broker_without_reference_map_is_unchecked(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+    import logging
+
+    from src.marketdata.service import refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
+    client = _BrokerKisClient({"005930": _kis_bar(target), "100010": _kis_bar(target)}, {"005930": 1_000, "100010": 1_000})
+
+    with caplog.at_level(logging.WARNING, logger="src.marketdata.service"):
+        result = refresh_bars_via_broker(
+            store_path=tmp_path / "bars", market_map_path=tmp_path / "market_map.json", target_date=target,
+            kis_client=client, ls_app_key="k", ls_app_secret="s", token_dir=tmp_path / "tok",
+        )
+    assert result.appended_rows == 2
+    assert any(rec.levelno == logging.WARNING and "status=COVERAGE_UNCHECKED" in rec.message for rec in caplog.records)
+
+
+def test_repair_below_floor_leaves_day_as_fallback_day(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+    import json
+
+    from src.marketdata.bar_store import write_market_map
+    from src.marketdata.service import fallback_bar_days, reconcile_bars_via_broker
+
+    day = dt.date(2026, 9, 10)
+    store = tmp_path / "bars"
+    _seed_store(store, [_reconcile_row(day, "000000", 10.0)])
+    mmap = tmp_path / "market_map.json"
+    write_market_map(mmap, {f"{i:06d}": "KOSPI" for i in range(100)})
+    listed = {f"{i:06d}": ("KOSPI" if i % 2 == 0 else "KOSDAQ") for i in range(97)}
+    _patch_listing(monkeypatch, listed)
+    client = _BrokerKisClient({sym: _kis_bar(day) for sym in listed}, dict.fromkeys(listed, 1_000))
+
+    result = reconcile_bars_via_broker(
+        store_path=store, market_map_path=mmap, since=day, until=dt.date(2026, 9, 11),
+        kis_client=client, ls_app_key="k", ls_app_secret="s", token_dir=tmp_path / "tok",
+    )
+    assert result.failed == (day,)
+    assert result.reconciled == ()
+    assert fallback_bar_days(store, since=day, until=dt.date(2026, 9, 11)) == [day]
+    assert json.loads(mmap.read_text(encoding="utf-8")).keys() == {f"{i:06d}" for i in range(100)}
+
+
+def test_kis_fallback_below_coverage_floor_raises(tmp_path) -> None:
+    import datetime as dt
+    import json
+
+    from src.marketdata.service import KisFallbackError, refresh_bars_via_kis_fallback
+
+    target = dt.date(2026, 9, 10)
+    map_path = tmp_path / "market_map.json"
+    map_path.write_text(json.dumps({f"{i:06d}": "KOSPI" for i in range(100)}), encoding="utf-8")
+    store_path = tmp_path / "bars" / "daily"
+    good = {f"{i:06d}" for i in range(90)}
+
+    class _PartialClient:
+        def get_daily_bar(self, symbol: str, day):
+            return _kis_row(bsop_date="20260910") if symbol in good else None
+
+    with pytest.raises(KisFallbackError, match=r"kis_fallback coverage 90/100 below floor"):
+        refresh_bars_via_kis_fallback(
+            store_path=store_path, market_map_path=map_path, target_date=target, kis_client=_PartialClient(),
+        )
+    assert not store_path.exists()
+
+
+def test_kis_fallback_progress_exception_propagates(tmp_path) -> None:
+    import datetime as dt
+    import json
+
+    from src.marketdata.service import KisFallbackError, refresh_bars_via_kis_fallback
+
+    map_path = tmp_path / "market_map.json"
+    map_path.write_text(json.dumps({"005930": "KOSPI", "000660": "KOSPI", "035720": "KOSPI"}), encoding="utf-8")
+    calls = {"progress": 0, "lookup": 0}
+
+    def _progress() -> None:
+        calls["progress"] += 1
+        if calls["progress"] == 2:
+            raise KisFallbackError("deadline")
+
+    class _CountingClient:
+        def get_daily_bar(self, symbol: str, day):
+            calls["lookup"] += 1
+            return None
+
+    with pytest.raises(KisFallbackError, match="deadline"):
+        refresh_bars_via_kis_fallback(
+            store_path=tmp_path / "bars", market_map_path=map_path, target_date=dt.date(2026, 9, 10),
+            kis_client=_CountingClient(), progress=_progress,
+        )
+    assert calls["lookup"] == 1
+
+
+def test_refresh_bars_via_broker_with_empty_reference_map_is_unchecked(tmp_path, monkeypatch, caplog) -> None:
+    import datetime as dt
+    import logging
+
+    from src.marketdata.service import refresh_bars_via_broker
+
+    target = dt.date(2026, 12, 21)
+    mmap = tmp_path / "market_map.json"
+    mmap.write_text("{}", encoding="utf-8")
+    _patch_listing(monkeypatch, {"005930": "KOSPI", "100010": "KOSDAQ"})
+    client = _BrokerKisClient({"005930": _kis_bar(target), "100010": _kis_bar(target)}, {"005930": 1_000, "100010": 1_000})
+
+    with caplog.at_level(logging.WARNING, logger="src.marketdata.service"):
+        result = refresh_bars_via_broker(
+            store_path=tmp_path / "bars", market_map_path=mmap, target_date=target, kis_client=client,
+            ls_app_key="k", ls_app_secret="s", token_dir=tmp_path / "tok",
+        )
+    assert result.appended_rows == 2
+    assert "status=COVERAGE_UNCHECKED" in caplog.text

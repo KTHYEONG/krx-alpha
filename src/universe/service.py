@@ -15,7 +15,11 @@ import polars as pl
 
 from src.core.config import UniverseTierSettings
 from src.core.paths import DataPaths
-from src.execution.contracts import KisApiError
+from src.execution.contracts import (
+    KIS_CONSECUTIVE_TRANSPORT_BREAKER,
+    ConsecutiveTransportBreaker,
+    KisApiError,
+)
 from src.marketdata.partitioned_store import scan_month_partitions
 from src.marketdata.snapshot_contracts import SnapshotDataset
 from src.storage.snapshot_store import SnapshotStore, SnapshotStoreError
@@ -64,6 +68,7 @@ def plan_universe(
     wall_ns: Callable[[], int] = time.time_ns,
     tiers: UniverseTierSettings | None = None,
     paths: DataPaths | None = None,
+    status_transport_breaker: int = KIS_CONSECUTIVE_TRANSPORT_BREAKER,
 ) -> UniversePlanResult:
     """Select the session universe, tag or exclude by broker status, and publish candidates.
 
@@ -108,6 +113,7 @@ def plan_universe(
             session_date=session_date,
             snapshot_store=snapshot_store,
             wall_ns=wall_ns,
+            transport_breaker=status_transport_breaker,
         )
     else:
         selected = selected.with_columns([
@@ -160,18 +166,33 @@ def _apply_status_policy(
     session_date: dt.date,
     snapshot_store: SnapshotStore | None,
     wall_ns: Callable[[], int],
+    transport_breaker: int,
 ) -> tuple[pl.DataFrame, int, int, dict[str, int]]:
     verdicts: dict[str, StatusVerdict] = {}
     observations: list[dict[str, object]] = []
     lookup_failed = 0
     symbols = sorted(selected["symbol"].to_list())
-    for symbol in symbols:
+    breaker = ConsecutiveTransportBreaker(limit=transport_breaker)
+    unknown_verdict = StatusVerdict(exclude=False, warning_level=WarningLevel.UNKNOWN, flags=())
+    for index, symbol in enumerate(symbols):
         try:
             status = status_source.get_security_status(symbol)
-        except KisApiError:
+        except KisApiError as exc:
             lookup_failed += 1
-            verdicts[symbol] = StatusVerdict(exclude=False, warning_level=WarningLevel.UNKNOWN, flags=())
+            verdicts[symbol] = unknown_verdict
+            if breaker.record_failure(exc):
+                skipped = symbols[index + 1 :]
+                for rest in skipped:
+                    verdicts[rest] = unknown_verdict
+                lookup_failed += len(skipped)
+                logger.warning(
+                    "[DATA] stage=universe_status status=BREAKER_OPEN consecutive=%d skipped=%d",
+                    breaker.count,
+                    len(skipped),
+                )
+                break
             continue
+        breaker.record_success()
         verdicts[symbol] = classify_security_status(status)
         observations.append({**status, "session_date": session_date, "observed_at_ns": wall_ns()})
     if snapshot_store is not None and observations:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
+from typing import Final, Protocol
 
 from src.core.config import ExecutionMode
 from src.core.errors import KrxAlphaError
@@ -84,6 +84,32 @@ class KisApiError(ExecutionError):
         super().__init__(f"{msg_cd}: {message}")
         self.msg_cd = msg_cd
         self.message = message
+
+
+KIS_TRANSPORT_MSG_CD: Final[str] = "TRANSPORT"
+"""``msg_cd`` raised for connection, timeout and decode failures (brokers/kis/http.py, brokers/kis/auth.py)."""
+KIS_CONSECUTIVE_TRANSPORT_BREAKER: Final[int] = 5
+"""Each TRANSPORT failure already spent ``MAX_TRANSPORT_RETRIES + 1`` attempts; five in a row is an outage."""
+
+
+@dataclass
+class ConsecutiveTransportBreaker:
+    limit: int
+    count: int = 0
+
+    def __post_init__(self) -> None:
+        if self.limit < 1:
+            raise ValueError("breaker limit must be >= 1")
+
+    def record_failure(self, exc: KisApiError) -> bool:
+        if exc.msg_cd != KIS_TRANSPORT_MSG_CD:
+            self.count = 0
+            return False
+        self.count += 1
+        return self.count >= self.limit
+
+    def record_success(self) -> None:
+        self.count = 0
 
 
 class AccountCheckError(ExecutionError):

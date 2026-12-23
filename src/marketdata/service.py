@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import math
 import pathlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -15,7 +16,11 @@ import polars as pl
 from src.brokers.kis.data import KisDataClient
 from src.core.errors import KrxAlphaError
 from src.core.observability import EVENT
-from src.execution.contracts import KisApiError
+from src.execution.contracts import (
+    KIS_CONSECUTIVE_TRANSPORT_BREAKER,
+    ConsecutiveTransportBreaker,
+    KisApiError,
+)
 from src.marketdata.bar_store import append_daily_bars, write_market_map
 from src.marketdata.broker_bars import fetch_ls_listing
 from src.marketdata.krx_bars import (
@@ -41,6 +46,9 @@ from src.marketdata.schema import BAR_SCHEMA
 logger = logging.getLogger(__name__)
 
 _LS_MARKET_NAMES: Final[tuple[str, ...]] = ("KOSPI", "KOSDAQ")
+BARS_COVERAGE_FLOOR: Final[float] = 0.98
+"""From 2026-11-02 to 12-22 KRX-built daily rows were 2767-2773 of a 2774-entry market map (listing churn under 0.3%).
+0.98 tolerates about 55 suspended or date-mismatched symbols and rejects a KOSPI-wide or partial-outage gap."""
 
 
 @dataclass(frozen=True)
@@ -77,12 +85,15 @@ def refresh_bars_via_broker(
     progress: Callable[[], None] | None = None,
     session: Any | None = None,
     repair: bool = False,
+    coverage_floor: float = BARS_COVERAGE_FLOOR,
+    transport_breaker: int = KIS_CONSECUTIVE_TRANSPORT_BREAKER,
 ) -> BarsRefreshResult:
     """Build ``target_date`` bars from the LS listing and KIS daily bars, then store them with the market map.
 
     ``repair=True`` stores the bars as a correction of an existing day: sections are left null (the LS
     designation is as-of now, not as-of ``target_date``) and the market map is merged, not replaced.
     """
+    reference = _market_map_size(pathlib.Path(market_map_path))
     market_map, class_map = fetch_ls_listing(
         ls_app_key=ls_app_key, ls_app_secret=ls_app_secret, token_dir=token_dir, session=session
     )
@@ -92,6 +103,7 @@ def refresh_bars_via_broker(
         lookup=lambda symbol: kis_client.get_daily_bar_with_shares(symbol, target_date),
         progress=progress,
         class_map=class_map,
+        transport_breaker=transport_breaker,
     )
     if not rows:
         raise KisFallbackError(f"broker bars produced 0 rows for {target_date}")
@@ -106,6 +118,9 @@ def refresh_bars_via_broker(
     for market in _LS_MARKET_NAMES:
         if not any(row["market"] == market for row in rows):
             raise IncompleteMarketError(f"partial broker market data for {target_date}: empty {market}")
+    _check_coverage(
+        len(rows), reference, floor=coverage_floor, target_date=target_date, stage="bars_refresh"
+    )
     bars = pl.DataFrame(rows, schema=BAR_SCHEMA)
     store = pathlib.Path(store_path)
     close_diff_rows = volume_diff_rows = 0
@@ -117,10 +132,12 @@ def refresh_bars_via_broker(
     else:
         write_market_map(pathlib.Path(market_map_path), market_map)
     logger.info(
-        "[DATA] stage=bars_refresh source=broker date=%s listed=%d appended=%d status=OK",
+        "[DATA] stage=bars_refresh source=broker date=%s listed=%d appended=%d status=OK rows=%d reference=%s",
         target_date.isoformat(),
         len(market_map),
         appended,
+        len(rows),
+        reference if reference is not None else "-",
     )
     return BarsRefreshResult(
         trading_day=target_date,
@@ -260,6 +277,9 @@ def refresh_bars_via_kis_fallback(
     market_map_path: pathlib.Path,
     target_date: dt.date,
     kis_client: KisDataClient,
+    progress: Callable[[], None] | None = None,
+    coverage_floor: float = BARS_COVERAGE_FLOOR,
+    transport_breaker: int = KIS_CONSECUTIVE_TRANSPORT_BREAKER,
 ) -> BarsRefreshResult:
     """직전 성공 market_map.json 유니버스를 KIS 일봉으로 적재한다 (LS 장애시 폴백).
 
@@ -278,11 +298,15 @@ def refresh_bars_via_kis_fallback(
         market_map,
         target_date=target_date,
         lookup=lambda symbol: _kis_bar_without_shares(kis_client, symbol, target_date),
-        progress=None,
+        progress=progress,
         class_map={},
+        transport_breaker=transport_breaker,
     )
     if not rows:
         raise KisFallbackError(f"kis fallback produced 0 rows for {target_date}")
+    _check_coverage(
+        len(rows), len(market_map), floor=coverage_floor, target_date=target_date, stage="kis_fallback"
+    )
     bars = pl.DataFrame(rows, schema=BAR_SCHEMA)
     appended = append_daily_bars(pathlib.Path(store_path), bars)
     logger.info("[DATA] stage=kis_fallback date=%s appended=%d status=OK", target_date.isoformat(), appended)
@@ -296,6 +320,28 @@ def _kis_bar_without_shares(
     return None if row is None else (row, None)
 
 
+def _market_map_size(path: pathlib.Path) -> int | None:
+    try:
+        market_map = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(market_map, dict) or not market_map:
+        return None
+    return len(market_map)
+
+
+def _check_coverage(
+    rows: int, reference: int | None, *, floor: float, target_date: dt.date, stage: str
+) -> None:
+    if reference is None:
+        logger.warning(
+            "[DATA] stage=%s status=COVERAGE_UNCHECKED reason=no_reference_map date=%s", stage, target_date.isoformat()
+        )
+        return
+    if rows < math.ceil(floor * reference):
+        raise KisFallbackError(f"{stage} coverage {rows}/{reference} below floor {floor} for {target_date}")
+
+
 def _kis_bar_rows(
     market_map: Mapping[str, str],
     *,
@@ -303,18 +349,33 @@ def _kis_bar_rows(
     lookup: Callable[[str], tuple[dict[str, str], int | None] | None],
     progress: Callable[[], None] | None,
     class_map: Mapping[str, Mapping[str, str | None]],
+    transport_breaker: int,
 ) -> list[dict[str, object]]:
     """Build ``BAR_SCHEMA`` rows from KIS daily bars; skips per-symbol KIS errors and session-date mismatches."""
     want = target_date.strftime("%Y%m%d")
+    breaker = ConsecutiveTransportBreaker(limit=transport_breaker)
     rows: list[dict[str, object]] = []
-    for symbol, market in market_map.items():
+    total = len(market_map)
+    for processed, (symbol, market) in enumerate(market_map.items(), start=1):
         if progress is not None:
             progress()
         try:
             found = lookup(symbol)
         except KisApiError as exc:
             logger.warning("[DATA] stage=kis_fallback status=SKIP symbol=%s reason=%s", symbol, str(exc))
+            if breaker.record_failure(exc):
+                logger.warning(
+                    "[DATA] stage=kis_bars status=BREAKER_OPEN consecutive=%d processed=%d total=%d date=%s",
+                    breaker.count,
+                    processed,
+                    total,
+                    target_date.isoformat(),
+                )
+                raise KisFallbackError(
+                    f"kis transport breaker open after {breaker.count} consecutive TRANSPORT failures"
+                ) from exc
             continue
+        breaker.record_success()
         if found is None:
             continue
         bar, shares = found

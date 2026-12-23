@@ -493,3 +493,37 @@ def test_plan_universe_budget_below_one_surfaces_value_error(tmp_path) -> None:
 
     assert not out_path.exists()
     assert not candidates_path.exists()
+
+
+def test_status_breaker_marks_remaining_unknown_without_calls(tmp_path, caplog) -> None:
+    import logging
+
+    from src.execution.contracts import KisApiError
+    from src.universe.service import plan_universe
+
+    bars_root = tmp_path / "bars"
+    entries = [(f"{i:06d}", 500.0 - i, 29.9) for i in range(10)]
+    decision = _seed_tv_bars(bars_root, entries)
+    calls: list[str] = []
+
+    class _DownSource:
+        def get_security_status(self, symbol: str) -> dict:
+            calls.append(symbol)
+            raise KisApiError("TRANSPORT", "ReadTimeout")
+
+    with caplog.at_level(logging.WARNING, logger="src.universe.service"):
+        result = plan_universe(
+            bars_root=bars_root,
+            decision_date=decision,
+            lookback_calendar_days=150,
+            out_path=tmp_path / "universe.parquet",
+            slot_budget=40,
+            session_date=decision,
+            status_source=_DownSource(),
+            status_transport_breaker=3,
+        )
+
+    assert len(calls) == 3
+    assert result.selected == 10
+    assert result.status_unknown == 10
+    assert any("status=BREAKER_OPEN consecutive=3 skipped=7" in rec.message for rec in caplog.records)

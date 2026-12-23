@@ -2195,3 +2195,168 @@ def test_reconcile_bars_at_eod_tries_broker_for_ref_day(tmp_path, monkeypatch, c
         daemon._reconcile_bars_at_eod(cfg, cfg.paths, ref_day)
     assert called == [(ref_day - dt.timedelta(days=cfg.bars_reconcile_lookback_days), ref_day)]
     assert any("source=broker status=SKIP" in r.getMessage() for r in caplog.records)
+
+
+
+def _budget_store(settings, last: dt.date) -> None:
+    import polars as pl
+
+    settings.paths.bars_daily_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "date": [last], "symbol": ["000001"], "close": [1000.0], "volume": [1000],
+        "trade_value_100m": [100.0], "daily_change_pct": [1.0],
+    }).write_parquet(settings.paths.bars_daily_dir / f"{last:%Y-%m}.parquet")
+
+
+def test_orchestration_bars_budget_hands_off_to_degraded_path(tmp_path, monkeypatch, caplog) -> None:
+    # Given: 브로커 갱신이 예산(60s)을 넘겨 진행 신호가 KisFallbackError 로 중단된다
+    import datetime as dt
+    import pathlib
+
+    from src.core.config import CollectorSettings
+    from src.marketdata.toss_calendar import TradingDay
+    from src.orchestration import daemon
+
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data", bars_refresh_budget_s=60.0)
+    _budget_store(settings, dt.date(2026, 9, 9))
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(daemon.time, "monotonic", lambda: clock["t"])
+    outer: list[int] = []
+    lookups: list[str] = []
+
+    def _slow_broker(**kwargs):
+        kwargs["progress"]()
+        clock["t"] += 61.0
+        kwargs["progress"]()
+        raise AssertionError("budget must abort the broker refresh")
+
+    def _fallback(**kwargs):
+        kwargs["progress"]()
+        lookups.append("reached")
+        raise AssertionError("fallback lookup must not run after budget expiry")
+
+    def _plan(**_kwargs):
+        raise AssertionError("plan_universe must not run after a budget failure")
+
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _slow_broker)
+    monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _fallback)
+    monkeypatch.setattr(daemon, "plan_universe", _plan)
+    trading_day = TradingDay(
+        date=dt.date(2026, 9, 14), is_business_day=True,
+        previous_business_day=dt.date(2026, 9, 11), next_business_day=dt.date(2026, 9, 15),
+    )
+
+    # When
+    with caplog.at_level("CRITICAL"):
+        ready = daemon.run_session_orchestration(
+            today=dt.date(2026, 9, 14), settings=settings, trading_day=trading_day,
+            progress=lambda: outer.append(1),
+        )
+
+    # Then
+    assert ready is False
+    assert lookups == []
+    assert "stale_bars_fallback_failed" in caplog.text
+
+
+def test_orchestration_bars_budget_not_hit_proceeds(tmp_path, monkeypatch) -> None:
+    # Given: 브로커 갱신이 예산 안에 끝나 직전 영업일 bars 가 저장된다
+    import datetime as dt
+    import pathlib
+
+    import polars as pl
+
+    from src.core.config import CollectorSettings
+    from src.marketdata.toss_calendar import TradingDay
+    from src.orchestration import daemon
+    from src.universe.ipc import write_candidates
+
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data", bars_refresh_budget_s=60.0)
+    _budget_store(settings, dt.date(2026, 9, 9))
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(daemon.time, "monotonic", lambda: clock["t"])
+    planned: list[dt.date] = []
+    fallback_calls: list[dt.date] = []
+
+    def _broker_ok(**kwargs):
+        kwargs["progress"]()
+        clock["t"] += 10.0
+        kwargs["progress"]()
+        pl.DataFrame({
+            "date": [dt.date(2026, 9, 11)], "symbol": ["000001"], "close": [1000.0], "volume": [1000],
+            "trade_value_100m": [100.0], "daily_change_pct": [1.0],
+        }).write_parquet(settings.paths.bars_daily_dir / "2026-09.parquet")
+
+    def _plan(**kwargs):
+        planned.append(kwargs["decision_date"])
+        write_candidates(settings.paths.candidates, [{"symbol": "000001", "selection_reasons": ["limit_up"]}], rev=1)
+        return daemon.UniversePlanResult(
+            decision_date=kwargs["decision_date"], selected=1, out_path=kwargs["out_path"], candidates_emitted=1
+        )
+
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _broker_ok)
+    monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", lambda **kw: fallback_calls.append(kw["target_date"]))
+    monkeypatch.setattr(daemon, "plan_universe", _plan)
+    trading_day = TradingDay(
+        date=dt.date(2026, 9, 14), is_business_day=True,
+        previous_business_day=dt.date(2026, 9, 11), next_business_day=dt.date(2026, 9, 15),
+    )
+
+    # When
+    ready = daemon.run_session_orchestration(today=dt.date(2026, 9, 14), settings=settings, trading_day=trading_day)
+
+    # Then: 예산 내 완료 -> 기존과 동일하게 유니버스 선정까지 진행
+    assert ready is True
+    assert planned == [dt.date(2026, 9, 11)]
+    assert fallback_calls == []
+
+
+def test_orchestration_fallback_receives_progress(tmp_path, monkeypatch) -> None:
+    # Given: 브로커 갱신이 실패해 KIS 폴백으로 넘어간다
+    import datetime as dt
+    import pathlib
+
+    from src.core.config import CollectorSettings
+    from src.marketdata.toss_calendar import TradingDay
+    from src.orchestration import daemon
+
+    monkeypatch.setenv("LS_APP_KEY", "ls-k")
+    monkeypatch.setenv("LS_APP_SECRET", "ls-s")
+    monkeypatch.setattr(daemon, "_build_kis_client", lambda _paths: object())
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
+    _budget_store(settings, dt.date(2026, 9, 9))
+    outer: list[int] = []
+    seen: dict[str, object] = {}
+
+    def _broker_down(**_kwargs):
+        raise daemon.KisFallbackError("broker down")
+
+    def _fallback(**kwargs):
+        seen["progress"] = kwargs["progress"]
+        before = len(outer)
+        kwargs["progress"]()
+        seen["pinged"] = len(outer) - before
+        raise daemon.KisFallbackError("stop after capture")
+
+    monkeypatch.setattr(daemon, "refresh_bars_via_broker", _broker_down)
+    monkeypatch.setattr(daemon, "refresh_bars_via_kis_fallback", _fallback)
+    trading_day = TradingDay(
+        date=dt.date(2026, 9, 14), is_business_day=True,
+        previous_business_day=dt.date(2026, 9, 11), next_business_day=dt.date(2026, 9, 15),
+    )
+
+    # When
+    ready = daemon.run_session_orchestration(
+        today=dt.date(2026, 9, 14), settings=settings, trading_day=trading_day, progress=lambda: outer.append(1),
+    )
+
+    # Then: 폴백은 진행 신호를 받고, 호출 시 외부 progress 로 전달된다
+    assert ready is False
+    assert callable(seen["progress"])
+    assert seen["pinged"] == 1

@@ -51,3 +51,36 @@ def test_derive_status_maps_broker_cumulative_fields() -> None:
     assert derive_status(base, has_cancel_child=True) is OrderStatus.CANCELLED
     with pytest.raises(BrokerIntegrityError):
         status_of(filled_qty=11, filled_amount_krw=110_000, remaining_qty=0)
+
+
+def test_breaker_trips_on_limit_consecutive_transport() -> None:
+    from src.execution.contracts import ConsecutiveTransportBreaker, KisApiError
+
+    breaker = ConsecutiveTransportBreaker(limit=3)
+    transport = KisApiError("TRANSPORT", "ReadTimeout")
+    assert [breaker.record_failure(transport) for _ in range(3)] == [False, False, True]
+
+
+def test_breaker_resets_on_success_and_non_transport() -> None:
+    from src.execution.contracts import ConsecutiveTransportBreaker, KisApiError
+
+    breaker = ConsecutiveTransportBreaker(limit=3)
+    transport = KisApiError("TRANSPORT", "ReadTimeout")
+    breaker.record_failure(transport)
+    breaker.record_failure(transport)
+    breaker.record_success()
+    assert breaker.record_failure(transport) is False
+    assert breaker.record_failure(transport) is False
+    assert breaker.record_failure(KisApiError("EGW00000", "boom")) is False
+    assert breaker.record_failure(transport) is False
+    assert breaker.record_failure(transport) is False
+    assert breaker.record_failure(transport) is True
+
+
+def test_breaker_rejects_non_positive_limit() -> None:
+    import pytest
+
+    from src.execution.contracts import ConsecutiveTransportBreaker
+
+    with pytest.raises(ValueError, match="must be >= 1"):
+        ConsecutiveTransportBreaker(limit=0)

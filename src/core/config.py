@@ -163,6 +163,9 @@ class CollectorSettings(BaseSettings):
     bars_prefetch_start: dt.time = dt.time(7, 0)
     bars_prefetch_latest_start: dt.time = dt.time(7, 40)
     bars_prefetch_deadline: dt.time = dt.time(7, 55)
+    # Wall-clock budget per orchestration attempt for the 08:20 broker refresh plus KIS fallback. A full healthy map
+    # takes about 154 s (2774 symbols / 18 req/s); 420 s leaves 2.7x headroom and ends before the 08:30 pre-open book.
+    bars_refresh_budget_s: float = Field(default=420.0, gt=0)
     # 61거래행 + 최장 KRX 휴장(약 10일)을 여유 있게 cover: 150역일은 약 100거래일.
     selection_lookback_calendar_days: int = Field(default=150, ge=100)
     journal_retain_days: int = 3

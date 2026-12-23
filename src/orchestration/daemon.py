@@ -423,9 +423,16 @@ def run_session_orchestration(
     paths = settings.paths
     # 단계마다 생존 신호를 보내 장전 준비가 길어져도 외부 감시가 멈춤으로 오판하지 않게 한다.
     tick = progress if progress is not None else (lambda: None)
+    abort_at = time.monotonic() + settings.bars_refresh_budget_s
+
+    def bars_tick() -> None:
+        if time.monotonic() >= abort_at:
+            raise KisFallbackError("bars refresh exceeded its budget")
+        tick()
+
     broker_target = trading_day.previous_business_day if trading_day is not None else None
     if broker_target is not None and latest_partition_date(paths.bars_daily_dir) != broker_target:
-        _refresh_bars_from_broker(paths, broker_target, tick)
+        _refresh_bars_from_broker(paths, broker_target, bars_tick)
     tick()
     decision_date = latest_partition_date(paths.bars_daily_dir)
     if decision_date is None:
@@ -445,6 +452,7 @@ def run_session_orchestration(
                 market_map_path=paths.market_map,
                 target_date=trading_day.previous_business_day,
                 kis_client=_build_kis_client(paths),
+                progress=bars_tick,
             )
         except (MissingCredentialsError, KisFallbackError, KisApiError, KrxBarsError) as exc:
             logger.critical(
