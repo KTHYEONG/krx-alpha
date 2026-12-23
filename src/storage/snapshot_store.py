@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 from collections.abc import Mapping, Sequence
+from typing import Final
 
 import polars as pl
 
@@ -20,13 +21,37 @@ from src.marketdata.snapshot_schema import (
 from src.marketdata.snapshot_validation import (
     normalize_legacy_snapshot_columns,
     snapshot_row_violations,
+    snapshot_violation_reasons,
 )
 
 logger = logging.getLogger(__name__)
 
+# Same bound as the snapshot_job failed_keys field (_format_failed_keys), so one log line stays short.
+_DQ_KEY_SAMPLE_MAX: Final[int] = 20
+
 
 class SnapshotStoreError(KrxAlphaError):
     """Snapshot rows violate the dataset contract or a partition cannot be read safely."""
+
+
+def _dq_summary(dataset: SnapshotDataset, batch: pl.DataFrame, mask: pl.Series) -> tuple[str, str]:
+    rejected_rows = batch.filter(mask)
+    reason_frame = snapshot_violation_reasons(dataset, rejected_rows)
+    reasons = ",".join(
+        f"{name}:{count}"
+        for name in sorted(reason_frame.columns)
+        if (count := int(reason_frame[name].sum())) > 0
+    )
+    key_column = next((c for c in ("symbol", "index_code") if c in SNAPSHOT_SCHEMAS[dataset]), None)
+    if key_column is None:
+        return reasons, "-"
+    keys = sorted(
+        {"null" if value is None else str(value) for value in rejected_rows[key_column].to_list()}
+    )
+    sample = ",".join(keys[:_DQ_KEY_SAMPLE_MAX])
+    if len(keys) > _DQ_KEY_SAMPLE_MAX:
+        sample += f" +{len(keys) - _DQ_KEY_SAMPLE_MAX} more"
+    return reasons, sample
 
 
 class SnapshotStore:
@@ -125,19 +150,24 @@ class SnapshotStore:
         rejected = int(mask.sum())
         total = batch.height
         if rejected > 0:
+            reasons, keys = _dq_summary(dataset, batch, mask)
             if rejected == total:
                 logger.critical(
-                    "[DATA] stage=snapshot_dq dataset=%s rejected=%d total=%d status=FAIL",
+                    "[DATA] stage=snapshot_dq dataset=%s rejected=%d total=%d status=FAIL reasons=%s keys=%s",
                     dataset.value,
                     rejected,
                     total,
+                    reasons,
+                    keys,
                 )
             else:
                 logger.warning(
-                    "[DATA] stage=snapshot_dq dataset=%s rejected=%d total=%d status=WARN",
+                    "[DATA] stage=snapshot_dq dataset=%s rejected=%d total=%d status=WARN reasons=%s keys=%s",
                     dataset.value,
                     rejected,
                     total,
+                    reasons,
+                    keys,
                 )
             batch = batch.filter(~mask)
             if batch.height == 0:

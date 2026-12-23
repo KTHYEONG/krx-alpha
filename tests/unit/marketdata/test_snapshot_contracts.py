@@ -316,3 +316,77 @@ def test_normalize_legacy_snapshot_columns_passes_through_dataset_without_aliase
     out = normalize_legacy_snapshot_columns(SnapshotDataset.RANKING, frame)
 
     assert out.equals(frame)
+
+
+_RULE_VIOLATIONS = {
+    SnapshotDataset.SECURITY_STATUS: [
+        {"last_price": 0},
+        {"lower_limit": 100, "upper_limit": 50},
+        {"lower_limit": 100, "upper_limit": 200, "last_price": 300},
+        {"lower_limit": 100, "upper_limit": 200, "base_price": 50},
+    ],
+    SnapshotDataset.AUCTION_BOOK: [{"expected_price": -1}, {"expected_volume": -1}],
+    SnapshotDataset.AUCTION_BOOK_MARKET: [{"expected_price": -1}, {"expected_volume": -1}],
+    SnapshotDataset.PROGRAM_TRADE: [
+        {"sell_qty": -1},
+        {"buy_qty": -1},
+        {"cum_volume": -1},
+        {"net_qty": 5, "buy_qty": 2, "sell_qty": 0},
+        {"net_value_krw": 5, "buy_value_krw": 2, "sell_value_krw": 0},
+    ],
+    SnapshotDataset.RANKING: [{"rank": 0}, {"trade_value_krw": -1}],
+    SnapshotDataset.INDEX_SNAPSHOT: [
+        {"index_value": 0},
+        {"cum_value_mil_krw": -1},
+        {"advancers": -1},
+        {"decliners": -1},
+    ],
+    SnapshotDataset.STOCK_MINUTE_BAR: [
+        {"open": 0},
+        {"high": 0},
+        {"low": 0},
+        {"close": 0},
+        {"open": 100, "high": 90, "low": 50, "close": 95},
+        {"open": 100, "high": 200, "low": 150, "close": 120},
+        {"volume": -1},
+    ],
+}
+
+
+@pytest.mark.parametrize("dataset", list(_RULE_VIOLATIONS))
+def test_violation_reasons_match_row_violations_mask(dataset: SnapshotDataset) -> None:
+    import polars as pl
+
+    from src.marketdata.snapshot_contracts import snapshot_row_violations, snapshot_violation_reasons, snapshot_violation_rules
+
+    rows = [_common(symbol="005930", bar_time="090100")]
+    rows += [_common(symbol="005930", bar_time="090100", **overrides) for overrides in _RULE_VIOLATIONS[dataset]]
+    frame = _frame(dataset, rows)
+
+    reasons = snapshot_violation_reasons(dataset, frame)
+    mask = snapshot_row_violations(dataset, frame)
+
+    assert reasons.columns == [name for name, _ in snapshot_violation_rules(dataset)]
+    assert reasons.select(pl.any_horizontal(pl.all())).to_series().to_list() == mask.to_list()
+    assert all(reasons[name].any() for name in reasons.columns)
+
+
+def test_violation_rules_empty_for_unvalidated_datasets() -> None:
+    from src.marketdata.snapshot_contracts import snapshot_row_violations, snapshot_violation_rules
+
+    assert snapshot_violation_rules(SnapshotDataset.NEWS_TITLE) == ()
+    row = {"news_id": "n1", "title": "t", **_common()}
+    mask = snapshot_row_violations(SnapshotDataset.NEWS_TITLE, _frame(SnapshotDataset.NEWS_TITLE, [row]))
+    assert mask.to_list() == [False]
+
+
+def test_violation_reasons_null_guarded() -> None:
+    from src.marketdata.snapshot_contracts import snapshot_row_violations, snapshot_violation_reasons
+
+    row = _common(symbol="005930", bar_time="090100", open=None, high=None, low=None, close=None)
+    frame = _frame(SnapshotDataset.STOCK_MINUTE_BAR, [row])
+    reasons = snapshot_violation_reasons(SnapshotDataset.STOCK_MINUTE_BAR, frame)
+
+    assert reasons.null_count().sum_horizontal().to_list() == [0]
+    assert not any(reasons[name].any() for name in reasons.columns)
+    assert snapshot_row_violations(SnapshotDataset.STOCK_MINUTE_BAR, frame).to_list() == [False]

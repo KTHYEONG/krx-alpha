@@ -300,3 +300,104 @@ def test_concurrent_append_and_frame_are_consistent(tmp_path: pathlib.Path) -> N
     assert heights
     assert all(h % per_batch == 0 for h in heights)
     assert heights == sorted(heights)
+
+
+def _stock_bar_row(symbol: str, bar_time: str, **overrides: object) -> dict[str, object]:
+    row: dict[str, object] = {
+        "session_date": _SESSION_DATE,
+        "observed_at_ns": 1_000,
+        "source_tr": "bar_tr",
+        "market_div_code": "J",
+        "symbol": symbol,
+        "bar_time": bar_time,
+        "open": 100,
+        "high": 200,
+        "low": 90,
+        "close": 120,
+        "volume": 10,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_snapshot_dq_fail_logs_symbol_and_reasons(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    store = _store(tmp_path)
+    broken = [_stock_bar_row("000001", f"09{i:02d}00", low=150) for i in range(3)]
+    with caplog.at_level(logging.CRITICAL):
+        added = store.append(SnapshotDataset.STOCK_MINUTE_BAR, broken)
+
+    assert added == 0
+    assert store.frame(SnapshotDataset.STOCK_MINUTE_BAR).height == 0
+    assert any(
+        r.levelno == logging.CRITICAL and "rejected=3 total=3 status=FAIL reasons=low_above_open_close:3 keys=000001" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_snapshot_dq_warn_keys_are_bounded_and_sorted(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    store = _store(tmp_path)
+    broken = [_stock_bar_row(f"{i:06d}", "090000", low=150) for i in reversed(range(25))]
+    valid = _stock_bar_row("999999", "090000")
+    with caplog.at_level(logging.WARNING):
+        added = store.append(SnapshotDataset.STOCK_MINUTE_BAR, [*broken, valid])
+
+    assert added == 1
+    assert store.frame(SnapshotDataset.STOCK_MINUTE_BAR)["symbol"].to_list() == ["999999"]
+    expected_keys = ",".join(f"{i:06d}" for i in range(20))
+    assert any(
+        r.levelno == logging.WARNING
+        and f"status=WARN reasons=low_above_open_close:25 keys={expected_keys} +5 more" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_snapshot_dq_index_dataset_uses_index_code(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    store = _store(tmp_path)
+    row = {
+        "session_date": _SESSION_DATE,
+        "observed_at_ns": 1_000,
+        "source_tr": "index_tr",
+        "market_div_code": "U",
+        "index_code": "001",
+        "bar_time": "090000",
+        "open": 1.0,
+        "high": 1.0,
+        "low": None,
+        "close": 0.0,
+        "volume": 1,
+        "cum_value_mil_krw": 1,
+    }
+    with caplog.at_level(logging.CRITICAL):
+        assert store.append(SnapshotDataset.INDEX_MINUTE_BAR, [row]) == 0
+
+    assert any("reasons=nonpositive_close:1 keys=001" in r.getMessage() for r in caplog.records)
+
+
+def test_snapshot_dq_silent_for_unvalidated_dataset_with_valid_rows(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    store = _store(tmp_path)
+    with caplog.at_level(logging.DEBUG):
+        assert store.append(SnapshotDataset.NEWS_TITLE, [_news_row("n1", "title")]) == 1
+
+    assert "stage=snapshot_dq" not in caplog.text
+
+
+def test_dq_summary_renders_dash_when_dataset_has_no_key_column(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.marketdata.snapshot_validation import snapshot_row_violations
+    from src.storage import snapshot_store
+
+    dataset = SnapshotDataset.STOCK_MINUTE_BAR
+    schema = {name: dtype for name, dtype in SNAPSHOT_SCHEMAS[dataset].items() if name not in ("symbol", "index_code")}
+    monkeypatch.setitem(snapshot_store.SNAPSHOT_SCHEMAS, dataset, schema)
+    row = {k: v for k, v in _stock_bar_row("000001", "090000", low=150).items() if k != "symbol"}
+    batch = pl.DataFrame([row], schema=schema)
+    mask = snapshot_row_violations(dataset, batch)
+
+    assert snapshot_store._dq_summary(dataset, batch, mask) == ("low_above_open_close:1", "-")
