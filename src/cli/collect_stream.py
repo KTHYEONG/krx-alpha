@@ -31,8 +31,7 @@ from src.core.errors import KrxAlphaError
 from src.core.observability import EVENT
 from src.core.session_anchors import SessionAnchors, resolve_session_anchors
 from src.realtime.adapters.json_ws import RejectedPairHold
-from src.realtime.adapters.ls import LS_NXT_STREAMS
-from src.realtime.adapters.registry import RegularAdapterContext, regular_vendor
+from src.realtime.adapters.registry import RegularAdapterContext, regular_vendor, vendor_streams
 from src.realtime.connect_guard import ConnectRateGuard
 from src.realtime.connection_handover import SwapRequest
 from src.realtime.contracts import StreamObserver
@@ -51,7 +50,7 @@ from src.realtime.session import (
 from src.realtime.streamer import RealtimeStreamer
 from src.realtime.streaming_child import HandoverSettings, resolve_clock_overrides, run_streaming_child
 from src.realtime.ws_lease import Lease, LeaseRole, LeaseUnavailable, WsLeaseLedger
-from src.storage.layout import L0_VENDOR_DB, L0_VENDOR_TOSS
+from src.storage.layout import L0_VENDOR_TOSS
 from src.universe.intraday import read_dynamic_admissions
 from src.universe.ipc import CandidateFileError, read_candidates
 
@@ -202,17 +201,6 @@ async def _run_lease_guarded(stream: Awaitable[None], ledger: WsLeaseLedger, lea
 def _armed_when_subscribed(limit: Callable[[], float | None], subscribed: Callable[[], bool]) -> Callable[[], float | None]:
     """Silence watchdog that stays disarmed until the child holds at least one subscribed pair."""
     return lambda: limit() if subscribed() else None
-
-
-def vendor_streams(settings: CollectorSettings, vendor: str, venue: str = "krx") -> tuple[str, ...]:
-    """Logical stream ids a vendor's child subscribes; Toss defaults to trade only and LS-NXT uses the NXT ids."""
-    if vendor == "ls" and venue == "nxt":
-        return LS_NXT_STREAMS
-    if vendor == L0_VENDOR_TOSS:
-        return tuple(settings.toss_streams)
-    if vendor == L0_VENDOR_DB:
-        return tuple(settings.db_streams)
-    return tuple(settings.streams)
 
 
 def _warm_static_pairs(

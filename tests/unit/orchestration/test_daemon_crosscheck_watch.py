@@ -444,3 +444,62 @@ def test_eod_digest_archive_failure_is_logged_and_skips_path(tmp_path, caplog) -
 
     assert result is None
     assert "stage=eod_digest_archive status=FAIL" in caplog.text
+
+
+def _write_stream_journal(journal_root: pathlib.Path, vendor: str, stream: str, day: dt.date) -> None:
+    part = journal_root / vendor / "krx" / "regular" / stream / f"dt={day.isoformat()}"
+    part.mkdir(parents=True, exist_ok=True)
+    (part / "09.jsonl.zst").write_bytes(b"xyz")
+
+
+def _write_empty_manifest(path: pathlib.Path, day: dt.date) -> None:
+    from src.realtime.manifest import SessionManifest
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    SessionManifest(session_date=day, clock_offset_ns=0, started_at_ns=0).save(path)
+
+
+def _toss_runner(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    settings = CollectorSettings(data_root=pathlib.Path(tmp_path) / "data")
+    feed_control = FeedControlSettings(watch_groups=("ls:0",), secondary_feeds=("toss:0",))
+    runtime = resolve_collector_runtime(collector=settings, feed_control=feed_control)
+    return daemon_mod.DaemonRunner(runtime=runtime, shutdown=None, now=lambda: None, sleep=lambda s: None)
+
+
+def test_db_crosscheck_reconciliation_expects_db_streams_only(tmp_path, monkeypatch, caplog) -> None:
+    runner = _runner(tmp_path, monkeypatch, db_feeds_enabled=True)
+    runner.state.orchestrated_for = DAY
+    _write_empty_manifest(runner._paths.db_crosscheck_manifest_path(DAY, 0), DAY)
+    _write_stream_journal(runner._paths.journal_root, "db", "H0STASP0", DAY)
+
+    with caplog.at_level(logging.WARNING, logger=daemon_mod.logger.name):
+        outcomes = runner._reconcile_crosscheck_sessions(DAY, _business_view(DAY), _anchors(DAY))
+
+    assert outcomes[daemon_mod.StreamChildKey.DB_CROSSCHECK] == "ok"
+    assert not any("journal_missing" in r.getMessage() for r in caplog.records)
+
+
+def test_db_crosscheck_reconciliation_still_flags_missing_book_journal(tmp_path, monkeypatch, caplog) -> None:
+    runner = _runner(tmp_path, monkeypatch, db_feeds_enabled=True)
+    runner.state.orchestrated_for = DAY
+    _write_empty_manifest(runner._paths.db_crosscheck_manifest_path(DAY, 0), DAY)
+
+    with caplog.at_level(logging.WARNING, logger=daemon_mod.logger.name):
+        outcomes = runner._reconcile_crosscheck_sessions(DAY, _business_view(DAY), _anchors(DAY))
+
+    assert outcomes[daemon_mod.StreamChildKey.DB_CROSSCHECK] == "gap"
+    gap = [r for r in caplog.records if "journal_missing:H0STASP0" in r.getMessage()]
+    assert gap
+    assert all(r.levelno == logging.WARNING for r in gap)
+
+
+def test_toss_crosscheck_reconciliation_expects_trade_only(tmp_path, monkeypatch) -> None:
+    runner = _toss_runner(tmp_path, monkeypatch)
+    runner.state.orchestrated_for = DAY
+    _write_empty_manifest(runner._paths.toss_manifest_path(DAY, 0), DAY)
+    _write_stream_journal(runner._paths.journal_root, "toss", "H0STCNT0", DAY)
+
+    outcomes = runner._reconcile_crosscheck_sessions(DAY, _business_view(DAY), _anchors(DAY))
+
+    assert outcomes[daemon_mod.StreamChildKey.TOSS_SECONDARY_A] == "ok"

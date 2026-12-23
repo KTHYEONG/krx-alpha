@@ -28,7 +28,12 @@ from src.marketdata.toss_token_store import TossTokenStore, toss_token_path
 from src.realtime.adapters.db import DbRealtimeAdapter
 from src.realtime.adapters.json_ws import RejectedPairHold
 from src.realtime.adapters.kiwoom import KiwoomRealtimeAdapter
-from src.realtime.adapters.ls import LsAftermarketRealtimeAdapter, LsNxtRealtimeAdapter, LsRealtimeAdapter
+from src.realtime.adapters.ls import (
+    LS_NXT_STREAMS,
+    LsAftermarketRealtimeAdapter,
+    LsNxtRealtimeAdapter,
+    LsRealtimeAdapter,
+)
 from src.realtime.adapters.toss import TossRealtimeAdapter
 from src.realtime.contracts import VendorAdapter
 from src.storage.layout import L0_VENDOR_DB, L0_VENDOR_KIWOOM, L0_VENDOR_TOSS
@@ -37,6 +42,17 @@ from src.storage.layout import L0_VENDOR_DB, L0_VENDOR_KIWOOM, L0_VENDOR_TOSS
 LS_NXT_ADAPTER = "ls-nxt"
 # Registry key of the aftermarket LS adapter (KRX aftermarket + NXT aftermarket on one connection); journal vendor "ls".
 LS_AFTER_ADAPTER = "ls-after"
+
+
+def vendor_streams(settings: CollectorSettings, vendor: str, venue: str = "krx") -> tuple[str, ...]:
+    """Logical stream ids a vendor's child subscribes; Toss defaults to trade only and LS-NXT uses the NXT ids."""
+    if vendor == "ls" and venue == "nxt":
+        return LS_NXT_STREAMS
+    if vendor == L0_VENDOR_TOSS:
+        return tuple(settings.toss_streams)
+    if vendor == L0_VENDOR_DB:
+        return tuple(settings.db_streams)
+    return tuple(settings.streams)
 
 
 @dataclass(frozen=True)

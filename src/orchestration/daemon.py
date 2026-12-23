@@ -149,6 +149,7 @@ from src.orchestration.supervisor import ProcessSupervisor, RestartCircuitBreake
 from src.orchestration.symbol_silence import SymbolSilenceWatch
 from src.orchestration.trading_day_gate import TradingDayGate, TradingDayStatus, TradingDayView
 from src.realtime.adapters.ls import LS_NXT_STREAMS
+from src.realtime.adapters.registry import vendor_streams
 from src.realtime.contracts import MarketSession, MarketVenue
 from src.realtime.kis_lease import KisWebSocketLease
 from src.realtime.kis_sharding import (
@@ -5476,13 +5477,14 @@ class DaemonRunner:
                 continue
             assert spec.manifest_path is not None
             assert spec.journal_vendor is not None
+            vendor = spec.journal_vendor(cfg)
             try:
                 reconciled = check_session_reconciliation(
                     manifest_path=spec.manifest_path(paths, ref_day),
                     date=ref_day,
                     journal_root=paths.journal_root,
-                    streams=cfg.streams,
-                    vendor=spec.journal_vendor(cfg),
+                    streams=vendor_streams(cfg, vendor, MarketVenue.KRX.value),
+                    vendor=vendor,
                     venue=MarketVenue.KRX.value,
                     session=MarketSession.REGULAR.value,
                     regular_open=anchors.regular_open,

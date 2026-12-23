@@ -443,6 +443,12 @@ def test_vendor_streams_db_is_book_only() -> None:
     assert collect_stream._warm_static_pairs([("005930", _CNT), ("005930", _ASP)], streams, 1) == [("005930", _ASP)]
 
 
+def test_vendor_streams_registry_is_cli_reexport() -> None:
+    from src.realtime.adapters import registry
+
+    assert collect_stream.vendor_streams is registry.vendor_streams
+
+
 def test_db_open_watch_ends_on_book_frame(caplog) -> None:
     from src.core.session_anchors import standard_session_anchors
     from src.realtime.contracts import L0Frame
