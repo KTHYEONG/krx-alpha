@@ -6,7 +6,7 @@ paths:
 ---
 # Quantitative Engineering Core Directives
 
-> **Financial correctness, temporal causality, and execution realism without phantom alpha; maximize net risk-adjusted growth $g = \mathbb{E}[\ln(1 + r_{\text{net}})]$ within five pillars.**
+> **Financial correctness, temporal causality, and execution realism; no phantom alpha.**
 
 ## 1. Temporal Causality
 - **Point-in-Time Availability:** Every signal, feature, universe selection, and portfolio decision at $T$ uses only data observable at or before $T$.
@@ -36,3 +36,6 @@ paths:
 - Use src.research.eval_api.compare for universe preflight. Reuse production features, sizing, costs and fills. Scratch results are exploratory only.
 - Require a passing canonical baseline vs candidate walk-forward OOS report before strategy/model change /spec or promotion. Preflight alone never qualifies. Evaluation infrastructure specs are exempt.
 - Back up active bundles before replacement. Record reasons for permitted overrides. Never bypass hard invariants.
+
+## Speed Never Trades Away Correctness
+- Never fake performance by truncating date ranges, universe constituents, or precision.

@@ -4,19 +4,11 @@ paths:
   - "tests/**"
   - "docs/**"
 ---
-# Documentation & Code Commenting Directives
+# Comments & Documentation
 
-> **Comments explain the non-obvious "why" behind contracts and constraints, never the mechanical "what"; keep code self-documenting.**
+> **Comment only the non-obvious "why" behind a contract or constraint; names and types carry the "what".**
 
-## 1. Commenting Principles
-- **Self-Documenting Code & Rationale-Only Standard:** Names and strong types carry the "what"; near-zero inline comments, only for non-obvious trade-offs and external constraints. No paraphrase, procedural steps, or session metadata.
-
-## 2. Interface Documentation
-- **Caller Contracts, Not Spec Echoes:** Docstrings are 1-2 line caller contracts (inputs, returns, raised errors); never paste spec narratives, task metadata, or implementation steps.
-- **Private Helpers:** Omit interface docs for private helpers unless their algorithm is complex or non-trivial.
-
-## 3. Architecture Docs (`docs/architecture/`)
-- **Stable Boundaries & Semantics:** Keep architecture docs on stable boundaries, data flows, formal models, and domain invariants, free of transient details; update them in place coherently, never append disconnected notes. Treat code-vs-doc discrepancies as issues to resolve; never assume either side is right.
-
-## 4. Language
-- **All Documentation & In-line Comments:** Concise Technical English.
+- No paraphrase, procedural steps, spec text, or session/task metadata in comments or docstrings.
+- Docstrings are 1-2 line caller contracts (inputs, returns, raised errors). Omit them on private helpers unless the algorithm is non-trivial.
+- **Suppressions** (`noqa`, `type: ignore`, `pragma: no cover`): add one only for a code the gate actually reported, after trying to fix the code. No `type: ignore` in tests (the type gate ignores them). Put the reason on the same line, a few words.
+- `docs/architecture/**` covers stable boundaries, data flows, and invariants; update in place. A code-vs-doc discrepancy is an issue to resolve; assume neither side is right.
