@@ -7,10 +7,11 @@ import asyncio
 import logging
 
 from src.cli import collect_stream
-from src.cli.collect_stream import RegularStreamProfile, vendor_streams
+from src.cli.collect_stream import RegularStreamProfile
 from src.core.config import CollectorSettings
 from src.core.errors import KrxAlphaError
 from src.core.observability import EVENT
+from src.realtime.adapters.registry import vendor_streams
 from src.realtime.contracts import MarketSession, MarketVenue
 from src.realtime.session import StreamRoute, bootstrap_session
 from src.realtime.streamer import RealtimeStreamer
