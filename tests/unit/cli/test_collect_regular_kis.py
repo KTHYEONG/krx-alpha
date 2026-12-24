@@ -338,7 +338,7 @@ def test_nxt_stream_refuses_without_slots_and_allows_shifted_day(monkeypatch, tm
     monkeypatch.setattr(collect_regular_kis, "resolve_session_anchors", lambda *a, **kw: shifted)
     try:
         asyncio.run(collect_regular_kis._run_stream(args))
-    except Exception as exc:  # noqa: BLE001 - later guards may still refuse this environment
+    except Exception as exc:  # later guards may still refuse this environment
         message = str(exc)
     else:
         message = ""

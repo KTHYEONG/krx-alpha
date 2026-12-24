@@ -144,7 +144,7 @@ def run(args: argparse.Namespace) -> int:
             repair_days = pending_repair_symbol_days(
                 paths, sessions[-horizon:], settings=repair_cfg, tape_done=ledger_done
             )
-        except Exception as exc:  # noqa: BLE001 - order degrades, never aborts
+        except Exception as exc:  # order degrades, never aborts
             logger.warning("[DATA] stage=tick_tape_plan status=DEGRADED reason=repair_order error=%s", type(exc).__name__)
             repair_days = frozenset()
         targets = plan_tick_tape_targets(

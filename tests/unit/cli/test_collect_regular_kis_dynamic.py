@@ -227,7 +227,7 @@ def test_nxt_shifted_session_does_not_raise(monkeypatch, tmp_path) -> None:
 
     try:
         _run(_nxt_args(tmp_path))
-    except Exception as exc:  # noqa: BLE001 - later guards may still refuse this environment
+    except Exception as exc:  # later guards may still refuse this environment
         message = str(exc)
     else:
         message = ""

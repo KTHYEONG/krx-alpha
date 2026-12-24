@@ -112,7 +112,7 @@ def test_ls_adapter_connect_issues_token_and_opens_ws(tmp_path) -> None:
 
     asyncio.run(adapter.connect())
 
-    assert http.posts and 'oauth2/token' in http.posts[0]  # noqa: PT018 - verbatim contract skeleton
+    assert http.posts and 'oauth2/token' in http.posts[0]  # verbatim contract skeleton
     assert adapter.name == 'ls'
 def test_ls_adapter_subscribe_normalizes_ack_by_rsp_cd(tmp_path) -> None:
     from src.marketdata.toss_token_store import TossTokenStore, ls_token_path
@@ -180,8 +180,8 @@ def test_ls_adapter_recv_echoes_pingpong_and_returns_data_frame(tmp_path) -> Non
     frame = asyncio.run(adapter.recv())
 
     assert ws.sent == [ping]
-    assert frame.vendor == 'ls' and frame.symbol == '005930' and frame.stream == 'H0STCNT0'  # noqa: PT018 - verbatim contract skeleton
-    assert frame.raw == data and frame.conn_seq == 1 and frame.recv_wall_ns > 0  # noqa: PT018 - verbatim contract skeleton
+    assert frame.vendor == 'ls' and frame.symbol == '005930' and frame.stream == 'H0STCNT0'  # verbatim contract skeleton
+    assert frame.raw == data and frame.conn_seq == 1 and frame.recv_wall_ns > 0  # verbatim contract skeleton
 def test_ls_adapter_recv_raises_vendor_disconnected_on_close(tmp_path) -> None:
     from src.marketdata.toss_token_store import TossTokenStore, ls_token_path
     import asyncio

@@ -20,7 +20,7 @@ _LOCK_TIMEOUT_S = 30.0
 _EXPIRY_MARGIN_S = 600.0
 
 
-class TokenStoreFailureError(RuntimeError):  # noqa: N818 - local public exception contract
+class TokenStoreFailureError(RuntimeError):  # local public exception contract
     """A host token operation failed without exposing token material."""
 
 

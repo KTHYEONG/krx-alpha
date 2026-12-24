@@ -328,7 +328,7 @@ def _kis_token_preflight(
                 extra=page(PageKind.KIS_PREFLIGHT_FAIL),
             )
             outcomes[fingerprint] = f"fail:{exc.msg_cd}"
-        except Exception as exc:  # noqa: BLE001 - 프리플라이트 실패가 오케스트레이션을 막지 않도록 격리
+        except Exception as exc:  # 프리플라이트 실패가 오케스트레이션을 막지 않도록 격리
             logger.critical(
                 "[SYS] stage=kis_token_preflight key_id=%s result=fail reason=%s",
                 fingerprint,
@@ -363,7 +363,7 @@ def _kis_token_preflight(
                 exc.msg_cd,
             )
             outcomes[snapshot_fp] = f"fail:{exc.msg_cd}"
-        except Exception as exc:  # noqa: BLE001 - 프리플라이트 실패가 오케스트레이션을 막지 않도록 격리
+        except Exception as exc:  # 프리플라이트 실패가 오케스트레이션을 막지 않도록 격리
             logger.critical(
                 "[SYS] stage=kis_token_preflight key_id=%s result=fail reason=%s",
                 snapshot_fp,
@@ -591,7 +591,7 @@ def _repair_days_summary(
         return "none"
     try:
         tape_done = read_ledger_done(paths.tick_tape_ledger)
-    except Exception:  # noqa: BLE001 - torn ledger degrades to pending, never fails EOD
+    except Exception:  # torn ledger degrades to pending, never fails EOD
         tape_done = frozenset()
     span = int(cfg.journal_retain_days) + int(repair_settings.hold_max_extra_days) + 1
     pending: list[str] = []
@@ -624,7 +624,7 @@ def _day_tape_attempts(
 def _load_repair_attempts(paths: DataPaths) -> Mapping[tuple[str, dt.date], int]:
     try:
         return read_ledger_attempts(paths.tick_tape_ledger)
-    except Exception:  # noqa: BLE001 - torn ledger degrades to the EOD backstop, never fails EOD
+    except Exception:  # torn ledger degrades to the EOD backstop, never fails EOD
         logger.warning("[DATA] stage=repair_overdue status=DEGRADED reason=attempts_unreadable")
         return {}
 
@@ -637,7 +637,7 @@ def _repair_exhausted(
         return []
     try:
         tape_done = read_ledger_done(paths.tick_tape_ledger)
-    except Exception:  # noqa: BLE001 - torn ledger degrades to pending, never fails EOD
+    except Exception:  # torn ledger degrades to pending, never fails EOD
         tape_done = frozenset()
     attempts = _load_repair_attempts(paths)
     threshold = int(repair_settings.overdue_attempts)
@@ -666,7 +666,7 @@ def _repair_overdue(
         return []
     try:
         tape_done = read_ledger_done(paths.tick_tape_ledger)
-    except Exception:  # noqa: BLE001 - torn ledger degrades to pending, never fails EOD
+    except Exception:  # torn ledger degrades to pending, never fails EOD
         tape_done = frozenset()
     attempts = _load_repair_attempts(paths)
     threshold = int(repair_settings.overdue_attempts)
@@ -747,7 +747,7 @@ def _run_eod_housekeeping(
     if repair_settings is not None and repair_settings.hold_enabled:
         try:
             tape_done = read_ledger_done(paths.tick_tape_ledger)
-        except Exception:  # noqa: BLE001 - torn ledger degrades to pending, never fails EOD
+        except Exception:  # torn ledger degrades to pending, never fails EOD
             tape_done = frozenset()
         cutoff = ref_day - dt.timedelta(days=cfg.journal_retain_days)
         hold = _repair_hold_for(paths, cutoff, repair_settings, tape_done)
@@ -777,7 +777,7 @@ def _run_eod_housekeeping(
                         ref_day.isoformat(),
                         recompressed.failed,
                     )
-            except Exception as exc:  # noqa: BLE001 - recompression is an optional space saver; originals stay intact
+            except Exception as exc:  # recompression is an optional space saver; originals stay intact
                 logger.warning("[DATA] stage=l0_recompress status=FAIL day=%s error=%s", ref_day.isoformat(), exc)
             _kw: dict[str, object] = {"hold": hold} if hold is not None else {}
             with _eod_step(_EOD_STEP_HOUSEKEEPING_NORMALIZE):
@@ -800,7 +800,7 @@ def _run_eod_housekeeping(
                             build_day_dq_report(day, archive_root=paths.archive_root, l1_local_root=paths.l1_local_root),
                             manifest_dir=paths.manifest_dir,
                         )
-                    except Exception as exc:  # noqa: BLE001 - the DQ report is advisory; EOD must continue
+                    except Exception as exc:  # the DQ report is advisory; EOD must continue
                         logger.warning("[DATA] stage=dq_report status=FAIL day=%s error=%s", day.isoformat(), exc)
             if getattr(deleted, "failed", 0) > 0:
                 maintenance_ok = False
@@ -831,7 +831,7 @@ def _run_eod_housekeeping(
             str(e),
             extra=page(PageKind.OFFLOAD_AUTH_EXPIRED) if reason == "auth_expired" else None,
         )
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         offload_ok = False
         logger.error("[DAEMON] stage=eod_maintenance error=%s", str(e), exc_info=True)
     prune_local_secondary(paths, ref_day, SecondaryPatchSettings())
@@ -873,7 +873,7 @@ def _run_eod_housekeeping(
                         quarantine_root=paths.quarantine_root,
                         **({"deletion_guard": guard} if guard is not None else {}),
                     )
-            except Exception as exc:  # noqa: BLE001 - purge failure never fails EOD
+            except Exception as exc:  # purge failure never fails EOD
                 logger.error("[DAEMON] stage=eod_l0_remote_purge status=FAIL error=%s", str(exc), exc_info=True)
         except (KrxAlphaError, OSError) as e:
             maintenance_ok = False
@@ -915,7 +915,7 @@ def _repair_expiring(
         return []
     try:
         tape_done = read_ledger_done(paths.tick_tape_ledger)
-    except Exception:  # noqa: BLE001 - torn ledger degrades to pending, never fails EOD
+    except Exception:  # torn ledger degrades to pending, never fails EOD
         tape_done = frozenset()
     horizon = int(cfg.journal_retain_days) + int(repair_settings.hold_max_extra_days)
     lead = int(repair_settings.expiry_page_lead_days)
@@ -1707,12 +1707,12 @@ def _stop_sync_child(
         proc.terminate()
     try:
         proc.wait(timeout=grace_s)
-    except Exception as exc:  # noqa: BLE001 - SIGKILL fallback stays inside the deadline
+    except Exception as exc:  # SIGKILL fallback stays inside the deadline
         logger.warning("[DAEMON] stage=%s status=WAIT_TIMEOUT reason=%s", stage, str(exc))
         try:
             proc.kill()
             proc.wait()
-        except Exception as kill_exc:  # noqa: BLE001 - shutdown proceeds regardless
+        except Exception as kill_exc:  # shutdown proceeds regardless
             logger.warning("[DAEMON] stage=%s status=KILL_FAIL reason=%s", stage, str(kill_exc))
 
 
@@ -2489,7 +2489,7 @@ class DaemonRunner:
         try:
             repair_cfg = getattr(self, "_repair_cfg", getattr(self._runtime, "repair", None))
             entries = _repair_exhausted(self._paths, identity, self._cfg, repair_cfg)
-        except Exception as exc:  # noqa: BLE001 - judgment never fails the nightly reap
+        except Exception as exc:  # judgment never fails the nightly reap
             st.overdue_judged_for = identity
             logger.error(
                 "[DATA] stage=repair_overdue status=FAIL reason=judge_error error=%s",
@@ -2913,7 +2913,7 @@ class DaemonRunner:
                     progress=lambda: self._maybe_ping(time.monotonic()),
                     tiers=self._universe_tiers,
                 )
-            except Exception as e:  # noqa: BLE001 - isolate orchestration crashes so they never kill the daemon
+            except Exception as e:  # isolate orchestration crashes so they never kill the daemon
                 logger.critical(
                     "[DAEMON] stage=session status=FAIL reason=orchestration_error error=%s",
                     str(e),
@@ -4440,7 +4440,7 @@ class DaemonRunner:
             if any(row.source == "static" for row in read_membership(path)):
                 return
             append_membership(path, self._static_membership_rows(shards, overflow, tier_a=tier_a))
-        except Exception as exc:  # noqa: BLE001 - research metadata must never block collection planning
+        except Exception as exc:  # research metadata must never block collection planning
             logger.error(
                 "[DATA] stage=membership status=FAIL error_type=%s reason=%s date=%s",
                 type(exc).__name__,
@@ -5248,7 +5248,7 @@ class DaemonRunner:
         st = self._state
         try:
             expiring = _repair_expiring(self._paths, ref_day, self._cfg, repair_settings)
-        except Exception as exc:  # noqa: BLE001 - the expiry check never fails EOD
+        except Exception as exc:  # the expiry check never fails EOD
             logger.error(
                 "[DATA] stage=repair_hold status=FAIL reason=expiry_check_error error=%s",
                 type(exc).__name__,

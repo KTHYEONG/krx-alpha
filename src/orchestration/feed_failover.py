@@ -208,7 +208,7 @@ class FeedFailoverSupervisor:
                 nxt_plan=nxt_plan,
                 primaries=primaries,
             )
-        except Exception as exc:  # noqa: BLE001 - failover is advisory; the primary watchdogs keep full authority
+        except Exception as exc:  # failover is advisory; the primary watchdogs keep full authority
             self._on_tick_failure(exc, today)
         else:
             self._failures = 0

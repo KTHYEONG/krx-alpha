@@ -162,7 +162,7 @@ def _finish_counters(
                 l0_files=len(zst_files),
                 l0_bytes=sum(f.stat().st_size for f in zst_files),
             )
-        except Exception as exc:  # noqa: BLE001 - diagnostics-only counters must never change the L1 build
+        except Exception as exc:  # diagnostics-only counters must never change the L1 build
             error = type(exc).__name__
     logger.warning("[DATA] stage=l0_counters status=DEGRADED part=%s error=%s", str(part), error)
     return {"version": L0_COUNTERS_VERSION, "error": error}
@@ -273,7 +273,7 @@ def normalize_l0_partition(
                 if counter_error is None:
                     try:
                         counter_acc.add_batch(df, zf.name[:2])
-                    except Exception as exc:  # noqa: BLE001 - diagnostics-only counters must never change the L1 build
+                    except Exception as exc:  # diagnostics-only counters must never change the L1 build
                         counter_error = type(exc).__name__
                 spill = spill_dir / f"{len(spill_paths):06d}.parquet"
                 df.write_parquet(spill, compression="lz4")

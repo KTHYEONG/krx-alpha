@@ -29,7 +29,7 @@ class KiwoomTickTapeError(KrxAlphaError):
     """Kiwoom tape transport, envelope or auth failure."""
 
 
-class KiwoomTransientError(KiwoomTickTapeError):  # noqa: N818 - spec-fixed vendor signal name
+class KiwoomTransientError(KiwoomTickTapeError):  # spec-fixed vendor signal name
     """Vendor-side transient failure; the same cursor may be retried."""
 
 

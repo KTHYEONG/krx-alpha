@@ -30,7 +30,7 @@ _LS_LOCK_TIMEOUT_S: Final[float] = 30.0
 _LS_EXPIRY_MARGIN_S: Final[float] = 600.0
 
 LS_BASE_URL: Final[str] = "https://openapi.ls-sec.co.kr:8080"
-LS_TOKEN_URL: Final[str] = f"{LS_BASE_URL}/oauth2/token"  # noqa: S105 - public endpoint, not a secret
+LS_TOKEN_URL: Final[str] = f"{LS_BASE_URL}/oauth2/token"  # public endpoint, not a secret
 LS_ETC_URL: Final[str] = f"{LS_BASE_URL}/stock/etc"
 LS_MARKET_DATA_URL: Final[str] = f"{LS_BASE_URL}/stock/market-data"
 

@@ -262,7 +262,7 @@ class KisTokenProvider:
                 },
                 timeout=self._timeout_s,
             )
-        except Exception as exc:  # noqa: BLE001 - 전송 실패도 백오프 대상이다
+        except Exception as exc:  # 전송 실패도 백오프 대상이다
             self._fail_issue(now, type(exc).__name__)
             raise KisApiError("TRANSPORT", type(exc).__name__) from exc
         try:

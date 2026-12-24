@@ -129,7 +129,7 @@ def test_collect_stream_installs_sigterm_handler(tmp_path, monkeypatch) -> None:
     rc = collect_stream.run(args)
 
     assert rc == 0
-    assert registered and registered[0][0] == signal.SIGTERM  # noqa: PT018 - verbatim contract skeleton
+    assert registered and registered[0][0] == signal.SIGTERM  # verbatim contract skeleton
 
 
 def test_collect_stream_forwards_degraded_reason_to_session_config(tmp_path, monkeypatch) -> None:

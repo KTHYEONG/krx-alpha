@@ -52,7 +52,7 @@ def test_module_import_closure_stdlib_only() -> None:
         "import sys; sys.path.insert(0, sys.argv[1]); import src.core.runtime_env_provisioning",
         str(_REPO_ROOT),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)  # noqa: S603, S607 - fixed argv, hermetic probe
+    result = subprocess.run(cmd, capture_output=True, text=True)  # noqa: S603 - fixed argv, hermetic probe
     assert result.returncode == 0, result.stderr
 
 
@@ -90,7 +90,7 @@ def _run(env_path: Path, manifest_path: Path, *, expected_owner: str | None = No
     if expected_owner is not None:
         env["EXPECTED_OWNER"] = expected_owner
     cmd = ["bash", str(_SCRIPT), str(env_path), str(manifest_path)]
-    return subprocess.run(cmd, capture_output=True, text=True, env=env)  # noqa: S603, S607 - fixed argv, hermetic probe
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)  # noqa: S603 - fixed argv, hermetic probe
 
 
 def test_validator_accepts_complete_env(tmp_path) -> None:

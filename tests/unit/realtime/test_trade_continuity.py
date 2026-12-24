@@ -185,7 +185,7 @@ def test_observe_never_raises_on_broken_clock() -> None:
         raise RuntimeError("clock")
 
     watch = TradeContinuityWatch(vendor="ls", monotonic=lambda: 0.0)
-    watch._monotonic = _broken  # noqa: SLF001 - guard: observe swallows failures from the clock path
+    watch._monotonic = _broken  # guard: observe swallows failures from the clock path
     watch.observe(_frame("ls", _ls_raw("005930", 100, 10, 1), at_s=0))
     watch.observe(_frame("ls", _ls_raw("005930", 130, 10, 2), at_s=1))
 

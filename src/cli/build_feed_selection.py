@@ -31,7 +31,7 @@ def run(args: argparse.Namespace) -> int:
     """Build the selection and quality report; 0 when written or NO_SECONDARY, 2 when watch_groups is empty, 4 on failure."""
     try:
         return _run(args)
-    except Exception as exc:  # noqa: BLE001 - setup and I/O failures map to a non-zero exit
+    except Exception as exc:  # setup and I/O failures map to a non-zero exit
         logger.error("[DATA] stage=feed_selection status=FAIL reason=setup error=%s", type(exc).__name__, exc_info=True)
         return 4
 

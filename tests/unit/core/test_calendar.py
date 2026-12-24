@@ -108,7 +108,7 @@ def test_after_market_schedule_rejects_non_monotonic_boundaries():
 
     from src.core.calendar import SessionSchedule
 
-    with pytest.raises(ValueError, match="monotonic"):  # noqa: PT011 - skeleton requires ValueError
+    with pytest.raises(ValueError, match="monotonic"):  # skeleton requires ValueError
         SessionSchedule(after_market_close=time(15, 30))
 
 

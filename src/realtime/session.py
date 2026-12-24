@@ -125,7 +125,7 @@ class CollectorSession:
         exchange_event_time: str = "",
     ) -> None:
         if not check_disk_watermark(self.manifest_path.parent, min_free_gb=self.min_free_disk_gb):
-            raise StorageExhaustedError("free disk below watermark")  # noqa: E701
+            raise StorageExhaustedError("free disk below watermark")
         route = getattr(self, "route", None)
         # 라우팅 세션은 (venue, session, stream) 파티션 키로 검증한다.
         # 경로 불일치 프레임은 저널 미스 KeyError 로 쓰기 전에 거부된다 (모호한 파티션 기록 방지).
@@ -477,7 +477,7 @@ class DynamicPairWatcher:
                 await self.tick(adapter_of())
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - a watcher failure must never stop the receive loop
+            except Exception as exc:  # a watcher failure must never stop the receive loop
                 self._rev = None
                 logger.error(
                     "[DATA] stage=intraday_watch status=ERROR feed=%s error_type=%s",

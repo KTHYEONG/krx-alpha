@@ -126,7 +126,7 @@ def describe_disconnect(exc: BaseException | None) -> dict[str, str]:
             collapsed = " ".join(reason.group(1).split())[:_CLOSE_REASON_MAX]
             if collapsed:
                 fields["close_reason"] = collapsed
-    except Exception:  # noqa: BLE001 - a diagnostic must never raise into the receive loop
+    except Exception:  # a diagnostic must never raise into the receive loop
         return fields
     return fields
 

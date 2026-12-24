@@ -296,11 +296,11 @@ async def test_retiring_the_old_adapter_tolerates_a_failing_close() -> None:
 
     rig = _Rig(new=_Adapter(), max_s=0.05)
     rig.old = _BrokenClose()
-    rig.streamer._adapter = rig.old  # noqa: SLF001 - swap in the failing adapter before the pump starts
+    rig.streamer._adapter = rig.old  # swap in the failing adapter before the pump starts
     rig.start()
     await rig.first_frame()
     rig.request.request()
-    await _until(lambda: rig.streamer._adapter is rig.new)  # noqa: SLF001
+    await _until(lambda: rig.streamer._adapter is rig.new)
     rig.new.q.put_nowait(_frame("n1", "090040", "new"))
     await _until(lambda: "n1" in rig.sink.raws)
     assert await rig.finish() == "stopped"
@@ -318,7 +318,7 @@ async def test_window_starts_a_standby_ahead_of_time_and_holds_both_connections(
     await _until(lambda: "x1" in rig.sink.raws)
     await asyncio.sleep(0.15)
     assert not rig.old.closed
-    assert rig.streamer._adapter is rig.old  # noqa: SLF001
+    assert rig.streamer._adapter is rig.old
     window["open"] = False
     await _until(lambda: rig.old.closed)
     assert await rig.finish() == "stopped"
@@ -348,15 +348,15 @@ async def test_duplicate_memory_is_bounded() -> None:
     await rig.first_frame()
     await _until(lambda: rig.new.subscribed)
     await asyncio.sleep(0.05)
-    original = connection_handover._SEEN_CAP  # noqa: SLF001
-    connection_handover._SEEN_CAP = 8  # noqa: SLF001
+    original = connection_handover._SEEN_CAP
+    connection_handover._SEEN_CAP = 8
     try:
         for index in range(40):
             rig.old.q.put_nowait(_frame(f"o{index}", "090001", "old"))
         await _until(lambda: len(rig.sink.raws) >= 41)
-        assert len(rig.handover._seen) <= 9  # noqa: SLF001
+        assert len(rig.handover._seen) <= 9
     finally:
-        connection_handover._SEEN_CAP = original  # noqa: SLF001
+        connection_handover._SEEN_CAP = original
     assert await rig.finish() == "stopped"
 
 
@@ -364,7 +364,7 @@ def _kst_at(hms: str) -> Any:
     import datetime as dt
     from zoneinfo import ZoneInfo
 
-    return dt.datetime.strptime(hms, "%H%M%S").replace(tzinfo=ZoneInfo("Asia/Seoul"))  # noqa: DTZ007
+    return dt.datetime.strptime(hms, "%H%M%S").replace(tzinfo=ZoneInfo("Asia/Seoul"))
 
 
 def _refresh_handover(**kwargs: Any) -> tuple[Handover, SwapRequest, list[_Adapter]]:
@@ -397,20 +397,20 @@ def _refresh_handover(**kwargs: Any) -> tuple[Handover, SwapRequest, list[_Adapt
 
 
 async def _adopt_standby(handover: Handover, made: list[_Adapter], primary: asyncio.Task[Any]) -> _Adapter:
-    handover._request.request()  # noqa: SLF001
+    handover._request.request()
     handover.maybe_start(eligible=True)
-    assert handover._opening is not None  # noqa: SLF001
-    done = {handover._opening}  # noqa: SLF001
+    assert handover._opening is not None
+    done = {handover._opening}
     await asyncio.wait(done)
     await handover.step(done, primary)
-    assert handover._standby is not None  # noqa: SLF001
-    return handover._standby.adapter  # noqa: SLF001
+    assert handover._standby is not None
+    return handover._standby.adapter
 
 
 async def _reopened(handover: Handover, primary: asyncio.Task[Any]) -> None:
     """Drive step() until the replacement standby opening starts after a refresh teardown."""
     async with asyncio.timeout(2.0):
-        while handover._opening is None:  # noqa: SLF001
+        while handover._opening is None:
             await handover.step(set(), primary)
             await asyncio.sleep(0.001)
 
@@ -425,12 +425,12 @@ async def test_stalled_standby_is_refreshed_on_lag_request() -> None:
         assert handover.standby_lag_s() == 60.0
         request.request()
         handover.maybe_start(eligible=True)
-        assert handover._refresh_pending  # noqa: SLF001
+        assert handover._refresh_pending
         await handover.step(set(), primary)
         await _until(lambda: old.closed)
         await _reopened(handover, primary)
-        assert handover._opening is not None  # noqa: SLF001
-        assert handover._standby is None  # noqa: SLF001
+        assert handover._opening is not None
+        assert handover._standby is None
         assert not primary.done()
     finally:
         primary.cancel()
@@ -451,9 +451,9 @@ async def test_healthy_standby_is_kept() -> None:
         calls_before = len(made)
         request.request()
         handover.maybe_start(eligible=True)
-        assert not handover._refresh_pending  # noqa: SLF001
+        assert not handover._refresh_pending
         assert len(made) == calls_before
-        assert handover._standby is not None  # noqa: SLF001
+        assert handover._standby is not None
     finally:
         primary.cancel()
         await asyncio.gather(primary, return_exceptions=True)
@@ -471,7 +471,7 @@ async def test_silent_standby_counts_as_stalled() -> None:
         assert handover.standby_lag_s() == 15.0
         request.request()
         handover.maybe_start(eligible=True)
-        assert handover._refresh_pending  # noqa: SLF001
+        assert handover._refresh_pending
         await handover.step(set(), primary)
         await _until(lambda: old.closed)
     finally:
@@ -491,14 +491,14 @@ async def test_refresh_cooldown_blocks_second_refresh() -> None:
         handover.maybe_start(eligible=True)
         await handover.step(set(), primary)
         await _reopened(handover, primary)
-        done_opening = handover._opening  # noqa: SLF001
+        done_opening = handover._opening
         assert done_opening is not None
         await asyncio.wait({done_opening})
         await handover.step({done_opening}, primary)
         handover._monotonic_advance["t"] += 10.0  # type: ignore[attr-defined]
         request.request()
         handover.maybe_start(eligible=True)
-        assert not handover._refresh_pending  # noqa: SLF001
+        assert not handover._refresh_pending
     finally:
         primary.cancel()
         await asyncio.gather(primary, return_exceptions=True)
@@ -532,18 +532,18 @@ async def test_request_during_opening_is_retained() -> None:
     try:
         request.request()
         handover.maybe_start(eligible=True)
-        assert handover._opening is not None  # noqa: SLF001
+        assert handover._opening is not None
         request.request()
         handover.maybe_start(eligible=True)
         assert request.peek() is True
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.wait({opening})
         await handover.step({opening}, primary)
         assert request.peek() is True
         request.request()
         handover.maybe_start(eligible=True)
-        assert not handover._refresh_pending  # noqa: SLF001
+        assert not handover._refresh_pending
     finally:
         primary.cancel()
         await asyncio.gather(primary, return_exceptions=True)
@@ -562,11 +562,11 @@ async def test_primary_failure_promotes_fresh_standby_after_refresh() -> None:
         await handover.step(set(), primary)
         await _until(lambda: old_standby.closed)
         await _reopened(handover, primary)
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.wait({opening})
         await handover.step({opening}, primary)
-        fresh = handover._standby.adapter  # noqa: SLF001
+        fresh = handover._standby.adapter
         assert fresh is not old_standby
         cut = await handover.on_primary_failure()
         assert cut is not None
@@ -591,7 +591,7 @@ async def test_refresh_preserves_deduplication_through_opening() -> None:
         assert handover.admit(_frame("during", "090001", "old"), from_standby=False)
         assert not handover.admit(_frame("standby", "090000", "old"), from_standby=False)
         await _reopened(handover, primary)
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.wait({opening})
         await handover.step({opening}, primary)
@@ -614,11 +614,11 @@ async def test_request_below_stall_threshold_is_retained_until_standby_stalls() 
         assert handover.standby_lag_s() == 5.0
         request.request()
         handover.maybe_start(eligible=True)
-        assert not handover._refresh_pending  # noqa: SLF001
+        assert not handover._refresh_pending
         assert request.peek() is True
         wall["now"] = _kst_at("090012")
         handover.maybe_start(eligible=True)
-        assert handover._refresh_pending  # noqa: SLF001
+        assert handover._refresh_pending
         assert request.peek() is False
     finally:
         primary.cancel()
@@ -637,18 +637,18 @@ async def test_request_during_refresh_cooldown_fires_after_cooldown() -> None:
         handover.maybe_start(eligible=True)
         await handover.step(set(), primary)
         await _reopened(handover, primary)
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.wait({opening})
         await handover.step({opening}, primary)
         handover.admit(_frame("f1", "090000", "fresh"), from_standby=True)
         request.request()
         handover.maybe_start(eligible=True)
-        assert not handover._refresh_pending  # noqa: SLF001
+        assert not handover._refresh_pending
         assert request.peek() is True
         handover._monotonic_advance["t"] += 30.0  # type: ignore[attr-defined]
         handover.maybe_start(eligible=True)
-        assert handover._refresh_pending  # noqa: SLF001
+        assert handover._refresh_pending
     finally:
         primary.cancel()
         await asyncio.gather(primary, return_exceptions=True)
@@ -669,7 +669,7 @@ async def test_cut_over_discards_pending_request() -> None:
         assert request.peek() is False
         handover._monotonic_advance["t"] += 600.0  # type: ignore[attr-defined]
         handover.maybe_start(eligible=True)
-        assert handover._opening is None  # noqa: SLF001
+        assert handover._opening is None
     finally:
         primary.cancel()
         await asyncio.gather(primary, return_exceptions=True)
@@ -687,7 +687,7 @@ async def test_primary_does_not_rerecord_dropped_standby_payloads_after_refresh(
         handover.maybe_start(eligible=True, live_connections=2)
         await handover.step(set(), primary)
         await _reopened(handover, primary)
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.wait({opening})
         await handover.step({opening}, primary)
@@ -772,11 +772,11 @@ async def test_state_line_present_absent_opening() -> None:
     assert "standby=absent" in handover.state_line()
     assert "standby_lag_s=na" in handover.state_line()
     primary: asyncio.Task[Any] = asyncio.ensure_future(asyncio.Event().wait())
-    handover._request.request()  # noqa: SLF001
+    handover._request.request()
     handover.maybe_start(eligible=True)
     assert "standby=opening" in handover.state_line()
-    await asyncio.wait({handover._opening})  # type: ignore[arg-type]  # noqa: SLF001
-    await handover.step({handover._opening}, primary)  # type: ignore[arg-type]  # noqa: SLF001
+    await asyncio.wait({handover._opening})  # type: ignore[arg-type]
+    await handover.step({handover._opening}, primary)  # type: ignore[arg-type]
     line = handover.state_line()
     assert "standby=present" in line
     assert "stage=handover_state" in line
@@ -848,7 +848,7 @@ async def test_standby_lost_survives_broken_lag_source(caplog: pytest.LogCapture
     primary: asyncio.Task[Any] = asyncio.ensure_future(asyncio.Event().wait())
     await _adopt_standby(handover, made, primary)
     handover.admit(_frame("s1", "090000", "new"), from_standby=True)
-    await handover._lose_standby("unknown", VendorDisconnected("8:code=1006:reason=x"))  # noqa: SLF001
+    await handover._lose_standby("unknown", VendorDisconnected("8:code=1006:reason=x"))
     (line,) = _records(caplog, "status=STANDBY_LOST")
     assert "standby_lag_s=na" in line
     assert not handover.active
@@ -922,7 +922,7 @@ async def test_stalled_standby_close_does_not_block_primary(caplog: pytest.LogCa
         old.q.put_nowait(_frame("o0", "090000", "old"))
         await _until(lambda: sink.raws == ["o0"])
         request.request()
-        await _until(lambda: handover._standby is not None)  # noqa: SLF001
+        await _until(lambda: handover._standby is not None)
         await asyncio.sleep(0.05)
         refresh_requested = time.monotonic()
         request.request()
@@ -972,19 +972,19 @@ async def test_refresh_reopens_only_after_old_standby_released(tmp_path: Any, ca
     try:
         request.request()
         handover.maybe_start(eligible=True)
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.wait({opening})
         await handover.step({opening}, primary)
-        assert handover._standby is not None  # noqa: SLF001
+        assert handover._standby is not None
         await asyncio.sleep(0.05)
         request.request()
         handover.maybe_start(eligible=True)
-        assert handover._refresh_pending  # noqa: SLF001
+        assert handover._refresh_pending
         await handover.step(set(), primary)
         async with asyncio.timeout(5.0):
-            while handover._standby is None:  # noqa: SLF001
-                current = handover._opening  # noqa: SLF001
+            while handover._standby is None:
+                current = handover._opening
                 done = {current} if current is not None and current.done() else set()
                 await handover.step(done, primary)
                 await asyncio.sleep(0.005)
@@ -1014,7 +1014,7 @@ async def test_refresh_keeps_dedup_while_old_standby_closes() -> None:
         assert not handover.admit(_frame("standby", "090000", "old"), from_standby=False)
         await _reopened(handover, primary)
         await _until(lambda: made[0].closed)
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.wait({opening})
         await handover.step({opening}, primary)
@@ -1043,7 +1043,7 @@ async def test_aclose_waits_for_pending_teardowns_bounded() -> None:
     await handover.aclose()
     assert time.monotonic() - started < 1.0
     assert old.cancelled  # type: ignore[attr-defined]
-    assert not handover._closing  # noqa: SLF001
+    assert not handover._closing
 
 
 def test_close_deadline_validated() -> None:

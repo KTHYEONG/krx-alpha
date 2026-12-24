@@ -77,12 +77,12 @@ def _pending_primary() -> asyncio.Task[Any]:
 async def _adopt(handover: Handover, request: SwapRequest, primary: asyncio.Task[Any]) -> _Adapter:
     request.request()
     handover.maybe_start(eligible=True)
-    opening = handover._opening  # noqa: SLF001 - bring-up completion is the observable under test
+    opening = handover._opening  # bring-up completion is the observable under test
     assert opening is not None
     await asyncio.wait({opening})
     await handover.step({opening}, primary)
-    assert handover._standby is not None  # noqa: SLF001
-    return handover._standby.adapter  # noqa: SLF001
+    assert handover._standby is not None
+    return handover._standby.adapter
 
 
 async def _close(handover: Handover, primary: asyncio.Task[Any]) -> None:
@@ -169,7 +169,7 @@ async def test_cut_over_on_a_full_ledger_leaves_one_primary_for_the_owner(tmp_pa
         assert primary.cancelled()
         rows = _rows(tmp_path)
         assert [(row["owner"], row["role"]) for row in rows] == [("owner", "primary")]
-        assert rows[0]["token"] == handover._primary_lease.token  # noqa: SLF001
+        assert rows[0]["token"] == handover._primary_lease.token
         assert rows[0]["token"] != primary_lease.token
     finally:
         await _close(handover, primary)
@@ -186,8 +186,8 @@ async def test_lapsed_primary_lease_is_reacquired_without_dropping_the_connectio
         clock.advance(_TTL_S + 1)
         assert await handover.step(set(), primary) is None
         assert not primary.done()
-        assert handover._primary_lease is not None  # noqa: SLF001
-        assert handover._primary_lease.token != primary_lease.token  # noqa: SLF001
+        assert handover._primary_lease is not None
+        assert handover._primary_lease.token != primary_lease.token
         assert [(row["owner"], row["role"]) for row in _rows(tmp_path)] == [("owner", "primary")]
     finally:
         await _close(handover, primary)
@@ -225,7 +225,7 @@ async def test_standby_slot_lost_while_connecting_cancels_the_bring_up(tmp_path:
     try:
         request.request()
         handover.maybe_start(eligible=True)
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.sleep(0.01)
         assert not opening.done()
@@ -262,7 +262,7 @@ async def test_handover_without_ledger_cuts_over_with_no_lease_state() -> None:
         cut = await handover.step(set(), primary)
         assert cut is not None
         assert cut.adapter is new
-        assert handover._primary_lease is None  # noqa: SLF001
+        assert handover._primary_lease is None
         handover.release_primary_lease()
     finally:
         await _close(handover, primary)
@@ -294,7 +294,7 @@ async def test_bring_up_finished_after_its_slot_lapsed_is_closed_not_adopted(tmp
     try:
         request.request()
         handover.maybe_start(eligible=True)
-        opening = handover._opening  # noqa: SLF001
+        opening = handover._opening
         assert opening is not None
         await asyncio.wait({opening})
         clock.advance(_TTL_S + 1)
@@ -370,7 +370,7 @@ async def test_lapsed_primary_with_a_full_ledger_leaves_the_owner_without_a_prim
         ledger.acquire("rival", LeaseRole.PRIMARY)
         ledger.acquire("rival", LeaseRole.PRIMARY)
         assert await handover.step(set(), primary) is None
-        assert handover._primary_lease is None  # noqa: SLF001
+        assert handover._primary_lease is None
         assert not primary.done()
         assert [(row["owner"], row["role"]) for row in _rows(tmp_path)] == [
             ("rival", "primary"),
@@ -414,7 +414,7 @@ async def test_standby_preempted_mid_cut_over_is_released_and_primary_reacquired
         assert "[SYS] stage=ws_lease status=PROMOTE_FAILED reason=standby_not_promotable" in caplog.text
         rows = _rows(tmp_path)
         assert [(row["owner"], row["role"]) for row in rows] == [("owner", "primary")]
-        assert rows[0]["token"] == handover._primary_lease.token  # noqa: SLF001
+        assert rows[0]["token"] == handover._primary_lease.token
         assert rows[0]["token"] != primary_lease.token
     finally:
         await _close(handover, primary)

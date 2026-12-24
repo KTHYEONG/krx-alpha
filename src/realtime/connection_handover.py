@@ -226,7 +226,7 @@ class Handover:
             if adapter is not None:
                 await self._close(adapter)
             raise
-        except Exception as exc:  # noqa: BLE001 - a standby failure must never touch the live connection
+        except Exception as exc:  # a standby failure must never touch the live connection
             described = describe_disconnect(exc)
             logger.warning(
                 "[DATA] stage=stream_handover status=OPEN_FAILED error_type=%s close_code=%s reason=%s",
@@ -351,7 +351,7 @@ class Handover:
 
     async def _cut_over(self, reason: str, cause: BaseException | None = None) -> CutOver:
         standby = self._standby
-        assert standby is not None  # noqa: S101 - callers check
+        assert standby is not None  # callers check
         silence = _fmt_s(self._primary_silence_s())
         if reason == "primary_failed":
             described = describe_disconnect(cause)
@@ -453,7 +453,7 @@ class Handover:
     def _safe_standby_lag_s(self) -> float | None:
         try:
             return self.standby_lag_s()
-        except Exception:  # noqa: BLE001 - a diagnostic must never raise into the receive loop
+        except Exception:  # a diagnostic must never raise into the receive loop
             logger.debug("[DATA] stage=handover_state status=LAG_UNAVAILABLE", exc_info=True)
             return None
 
@@ -473,7 +473,7 @@ class Handover:
                 f" standby_lag_s={_fmt_s(self.standby_lag_s())} primary_silence_s={_fmt_s(self._primary_silence_s())}"
                 f" dropped_duplicates={self._dropped}"
             )
-        except Exception:  # noqa: BLE001 - a diagnostic must never raise into the receive loop
+        except Exception:  # a diagnostic must never raise into the receive loop
             logger.debug("[DATA] stage=handover_state status=FORMAT_FAILED", exc_info=True)
             return ""
 
@@ -497,7 +497,7 @@ class Handover:
 
     def _renew(self, lease: Lease) -> bool:
         """Renew `lease`; False only when the ledger reports it gone, an unreadable ledger keeps it."""
-        assert self._ledger is not None  # noqa: S101 - callers check
+        assert self._ledger is not None  # callers check
         try:
             return self._ledger.renew(lease)
         except LeaseUnavailable as exc:
@@ -505,7 +505,7 @@ class Handover:
             return True
 
     def _acquire_primary(self) -> Lease | None:
-        assert self._ledger is not None  # noqa: S101 - callers check
+        assert self._ledger is not None  # callers check
         try:
             return self._ledger.acquire(self._owner, LeaseRole.PRIMARY)
         except LeaseUnavailable:

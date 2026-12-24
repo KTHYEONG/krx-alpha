@@ -358,7 +358,7 @@ def test_streamed_days_survive_a_later_symbol_crash_via_checkpoint(tmp_path, mon
     monkeypatch.setattr(module, "_FLUSH_ROW_LIMIT", 1)
     paths = DataPaths(tmp_path)
 
-    class _Crash(BaseException):  # noqa: N818 - simulates a hard kill that bypasses `except Exception`
+    class _Crash(BaseException):  # simulates a hard kill that bypasses `except Exception`
         pass
 
     session = _Session(pages={"A": _walk_day_pages(DAY, OLDER), "B": _walk_day_pages(DAY, OLDER)})

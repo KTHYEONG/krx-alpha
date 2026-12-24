@@ -199,7 +199,7 @@ def main(
                 f"[SYS] stage=window_gate status=malformed file={exc.path} reason={exc.reason}",
                 file=sys.stderr,
                 flush=True,
-            )  # noqa: T201 - CLI protocol
+            )  # CLI protocol
             return EXIT_MALFORMED
         instant = now()
         inside = active_windows(windows, instant, exclude_project=exclude)

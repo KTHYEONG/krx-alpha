@@ -1049,11 +1049,11 @@ def test_io_idle_timeout_is_passed_to_every_rclone_call(tmp_path, monkeypatch) -
     monkeypatch.setenv("KRX_ALPHA_BACKUP_RCLONE_IO_IDLE_TIMEOUT_S", "45")
     archiver = GDriveArchiver.try_from_env()
     assert archiver is not None
-    archiver._runner = _runner  # noqa: SLF001 - capture the argv without a real rclone
+    archiver._runner = _runner  # capture the argv without a real rclone
     archiver.remote_files("l1/")
 
     assert calls == [[*calls[0][:-2], "--timeout", "45s"]]
-    assert GDriveArchiver(runner=_runner)._idle_flags == []  # noqa: SLF001 - explicit construction stays flag-free
+    assert GDriveArchiver(runner=_runner)._idle_flags == []  # explicit construction stays flag-free
 
 
 def test_remote_objects_flags_duplicate_names_and_matches_fails_closed(tmp_path) -> None:
@@ -1365,8 +1365,8 @@ def test_lsjson_files_only_default_unchanged() -> None:
         return SimpleNamespace(returncode=3, stdout="", stderr="")
 
     arc = GDriveArchiver(remote_name="gdrive", remote_path="quant-lake/live/krx-alpha/data", runner=_runner)
-    arc._lsjson_recursive("l1")  # noqa: SLF001 - pin the argv of the default listing
-    arc._lsjson_recursive("l0", files_only=False)  # noqa: SLF001
+    arc._lsjson_recursive("l1")  # pin the argv of the default listing
+    arc._lsjson_recursive("l0", files_only=False)
     assert "--files-only" in calls[0]
     assert "--files-only" not in calls[1]
 
@@ -1569,7 +1569,7 @@ def test_try_from_env_passes_rclone_transfers_setting(tmp_path, monkeypatch) -> 
 
     archiver = remote.GDriveArchiver.try_from_env()
     assert archiver is not None
-    archiver._runner = _runner  # noqa: SLF001 - capture the argv without a real rclone
+    archiver._runner = _runner  # capture the argv without a real rclone
     archiver.sync_l1_tree(tmp_path)
 
     (copy_args,) = [c for c in calls if c[1] == "copy"]

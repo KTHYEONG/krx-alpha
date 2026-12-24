@@ -37,7 +37,7 @@ class DqGrade(StrEnum):
     PASS = "PASS"  # noqa: S105
     INFO = "INFO"
     WARN = "WARN"
-    FAIL = "FAIL"  # noqa: S105
+    FAIL = "FAIL"
 
 
 _SEVERITY: dict[DqGrade, int] = {grade: rank for rank, grade in enumerate(DqGrade)}

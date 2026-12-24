@@ -30,7 +30,7 @@ class KisWebSocketLease:
     def is_free(self) -> bool:
         """True when no live holder owns the key's lock; never blocks and leaves the lock unheld."""
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self._path, "a+b") as handle:  # noqa: SIM115 - probe handle is closed in the same block
+        with open(self._path, "a+b") as handle:  # probe handle is closed in the same block
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:

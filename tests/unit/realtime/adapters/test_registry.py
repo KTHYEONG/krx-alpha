@@ -128,8 +128,8 @@ def test_toss_entry_builds_adapter_on_the_shared_token_path(monkeypatch, tmp_pat
     adapter = entry.build(creds, RegularAdapterContext(object(), settings, tmp_path, None))  # type: ignore[arg-type]
     assert isinstance(adapter, TossRealtimeAdapter)
     assert adapter.capacity_pairs == 60
-    assert adapter._token_store._path == toss_token_path(tmp_path, "key")  # noqa: SLF001 - shared-file identity with kca
-    assert adapter._declare_spacing_s == 0.3  # noqa: SLF001
+    assert adapter._token_store._path == toss_token_path(tmp_path, "key")  # shared-file identity with kca
+    assert adapter._declare_spacing_s == 0.3
 
 
 def test_ls_nxt_entry_journals_as_ls_and_needs_no_market_map(monkeypatch, tmp_path) -> None:
@@ -151,7 +151,7 @@ def test_ls_entries_share_the_process_rejected_pair_hold(tmp_path) -> None:
     ctx = RegularAdapterContext(object(), CollectorSettings(), tmp_path, {"005930": "KOSPI"}, None, hold)  # type: ignore[arg-type]
     creds = AppCredentials("key", "secret")
     built = [regular_vendor(name).build(creds, ctx) for name in ("ls", "ls", "ls-nxt")]
-    assert all(adapter._rejected_hold is hold for adapter in built)  # noqa: SLF001 - shared-state identity
+    assert all(adapter._rejected_hold is hold for adapter in built)  # shared-state identity
 
 
 def test_ls_after_registered_as_ls_with_market_map() -> None:

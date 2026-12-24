@@ -323,7 +323,7 @@ class RealtimeStreamer:
     async def _retire_adapter(self) -> None:
         try:
             await close_within(self._adapter, self._close_deadline_s, role="retired")
-        except Exception:  # noqa: BLE001 - the retired connection is already replaced
+        except Exception:  # the retired connection is already replaced
             logger.debug("[DATA] stage=stream_close status=SUPPRESSED reason=retired")
 
     def _connect_pairs(self) -> list[tuple[str, str]]:

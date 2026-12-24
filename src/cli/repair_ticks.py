@@ -75,7 +75,7 @@ def run(args: argparse.Namespace) -> int:
     """Run `run_repair`; returns 0 ok/degraded-with-progress, 2 skip or nothing to do, 4 setup failure or FAIL."""
     try:
         return _run(args)
-    except Exception as exc:  # noqa: BLE001 - invalid configuration and I/O map to setup failure
+    except Exception as exc:  # invalid configuration and I/O map to setup failure
         logger.error("[DATA] stage=repair_ticks status=FAIL reason=setup error=%s", type(exc).__name__, exc_info=True)
         return 4
 

@@ -157,7 +157,7 @@ class SymbolSilenceWatch:
     def tick(self, now: dt.datetime, today: dt.date, anchors: SessionAnchors) -> None:
         try:
             self._tick(now, today, anchors)
-        except Exception as exc:  # noqa: BLE001 - an observe-only watch must never break the daemon loop
+        except Exception as exc:  # an observe-only watch must never break the daemon loop
             self._warn_tick_fail(exc)
 
     def _tick(self, now: dt.datetime, today: dt.date, anchors: SessionAnchors) -> None:

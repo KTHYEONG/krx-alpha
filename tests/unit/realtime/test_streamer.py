@@ -110,7 +110,7 @@ def test_streamer_pump_subscribes_records_frames_and_returns_on_disconnect() -> 
     assert adapter.subscribed == [("005930", "H0STCNT0")]
     assert [f.raw for f in sink.records] == ["a", "b"]
     # flush_every=1 -> 프레임당 1회 + 절단 시 1회
-    assert len(sink.acks) == 1 and sink.flushed >= 3 and "aclose" in adapter.log  # noqa: PT018 - verbatim contract skeleton
+    assert len(sink.acks) == 1 and sink.flushed >= 3 and "aclose" in adapter.log  # verbatim contract skeleton
 
 
 def test_streamer_run_forever_records_gap_between_reconnect_cycles() -> None:
@@ -210,7 +210,7 @@ def test_streamer_pump_stops_on_event_and_flushes() -> None:
 
     reason = asyncio.run(streamer.pump(stop))
 
-    assert reason == "stopped" and sink.flushed >= 1  # noqa: PT018 - verbatim contract skeleton
+    assert reason == "stopped" and sink.flushed >= 1  # verbatim contract skeleton
 
 
 def test_streamer_pump_interrupts_blocked_recv_on_stop() -> None:
@@ -3011,7 +3011,7 @@ def test_retire_and_final_close_are_bounded(caplog) -> None:
         old.q.put_nowait(_frame("o0", "090000", "old"))
         await _until(lambda: sink.raws == ["o0"])
         request.request()
-        await _until(lambda: handover._standby is not None)  # noqa: SLF001
+        await _until(lambda: handover._standby is not None)
         old.q.put_nowait(VendorDisconnected("gone"))
         started = time.monotonic()
         new.q.put_nowait(_frame("x1", "090001", "new"))

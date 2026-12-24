@@ -101,7 +101,7 @@ def evaluate_repaired_loss(
     recovered_by_symbol: dict[str, int] = dict.fromkeys(info, 0)
     try:
         indexed = _indexed_audit_intervals(audit)
-    except Exception:  # noqa: BLE001 - torn audit degrades to no recovery
+    except Exception:  # torn audit degrades to no recovery
         indexed = []
     for interval_id, symbol, interval in indexed:
         if not isinstance(interval, Mapping) or interval.get("kind") != "confirmed":
@@ -188,7 +188,7 @@ def _merged_ticks_valid(paths: DataPaths, day: dt.date, vendor: str) -> bool:
         mod = importlib.import_module("src.storage.l0_repair_merge")
         validator = mod.repaired_ticks_valid
         return bool(validator(paths, day, vendor))
-    except Exception:  # noqa: BLE001 - missing module or torn file degrades to pending
+    except Exception:  # missing module or torn file degrades to pending
         return False
 
 

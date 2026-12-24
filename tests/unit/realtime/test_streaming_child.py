@@ -325,7 +325,7 @@ def test_runner_builds_a_handover_whose_standby_comes_from_the_adapter_factory(m
     handover = captured["handover"]
     assert isinstance(handover, Handover)
     assert len(built) == 1
-    assert handover._factory() is built[1]  # noqa: SLF001 - the standby adapter must come from the same factory
+    assert handover._factory() is built[1]  # the standby adapter must come from the same factory
 
 
 def test_runner_feeds_recorded_frames_to_the_lag_monitor(monkeypatch) -> None:
@@ -357,7 +357,7 @@ def test_runner_feeds_recorded_frames_to_the_lag_monitor(monkeypatch) -> None:
 
     sink = captured["sink"]
     assert isinstance(sink, LagMonitoringSink)
-    assert sink._monitor is monitor  # noqa: SLF001 - wiring guard: every recorded frame reaches the monitor
+    assert sink._monitor is monitor  # wiring guard: every recorded frame reaches the monitor
 
 
 @pytest.mark.parametrize(("vendor", "observed"), [("kis", True), ("db", False)])
@@ -390,7 +390,7 @@ def test_runner_wires_trade_continuity_for_ls_and_kis_only(monkeypatch, vendor, 
     watches = []
     node = sink
     while isinstance(node, LagMonitoringSink):
-        if isinstance(node._monitor, TradeContinuityWatch):  # noqa: SLF001 - wiring guard
-            watches.append(node._monitor)  # noqa: SLF001
-        node = node._inner  # noqa: SLF001
+        if isinstance(node._monitor, TradeContinuityWatch):  # wiring guard
+            watches.append(node._monitor)
+        node = node._inner
     assert bool(watches) is observed

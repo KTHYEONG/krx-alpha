@@ -179,7 +179,7 @@ def test_dynamic_feed_for_warm_child_is_db_vendor(tmp_path) -> None:
         static_pairs=[],
     )
     assert isinstance(watch, DynamicPairWatcher)
-    assert watch._feed == DynamicFeed(  # noqa: SLF001 - identity of the admissions this child consumes
+    assert watch._feed == DynamicFeed(  # identity of the admissions this child consumes
         vendor="db",
         feed="db:1",
         streams=(_ASP,),

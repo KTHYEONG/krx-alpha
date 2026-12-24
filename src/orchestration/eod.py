@@ -454,7 +454,7 @@ def log_session_audit(
         loss_ratio = totals.loss_ratio
         with_loss = totals.symbols_with_loss
         no_counter = totals.symbols_without_counter
-    except Exception:  # noqa: BLE001
+    except Exception:
         logger.warning("[DATA] stage=session_audit status=UNAVAILABLE reason=summary_error date=%s", date.isoformat())
         return
     if status == "OK":
@@ -503,7 +503,7 @@ def log_session_audit(
             )
             _log_stream_latency(entry, threshold_s=settings.latency_alert_threshold_s, date=date)
             _log_event_holes(entry, date=date)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.debug("[DATA] stage=ingest_latency status=SKIP date=%s", date.isoformat())
             continue
     try:
@@ -513,7 +513,7 @@ def log_session_audit(
             window_start=anchors.regular_open,
             window_end=anchors.regular_close,
         )
-    except Exception:  # noqa: BLE001
+    except Exception:
         return
     grouped: dict[str, list[LatencyBreach]] = {}
     for breach in breaches:
@@ -608,9 +608,9 @@ def aftermarket_eod_ready(
 ) -> bool:
     # 그날 애프터마켓 종료(앵커) 전에는 EOD 준비 완료로 보지 않는다.
     if now.astimezone(_KST).time() < after_market_end:
-        return False  # noqa: E701
+        return False
     if not manifests:
-        return False  # noqa: E701 - 대상 manifest 없이 성공 표기 금지
+        return False  # 대상 manifest 없이 성공 표기 금지
     closed: list[bool] = []
     routes: set[tuple[str, str]] = set()
     loaded: dict[tuple[str, int], SessionManifest] = {}

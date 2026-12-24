@@ -239,7 +239,7 @@ class LagMonitor:
             self._lag_conns.append(frame.conn_id)
             self._lag_symbols.append(frame.symbol)
             self._lag_streams.append(frame.stream)
-        except Exception:  # noqa: BLE001 - monitoring must never break the receive loop
+        except Exception:  # monitoring must never break the receive loop
             logger.debug("[DATA] stage=ingest_lag status=SKIP", exc_info=True)
 
     @staticmethod

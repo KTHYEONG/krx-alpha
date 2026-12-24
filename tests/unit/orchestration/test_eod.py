@@ -918,7 +918,7 @@ def test_aftermarket_eod_ready_requires_both_closed_manifests(tmp_path):
             writer_closed_at_ns=closed,
         )
         manifest.save(path)
-        paths.append(path)  # noqa: E702 - verbatim contract skeleton
+        paths.append(path)  # verbatim contract skeleton
     now = dt.datetime(2026, 9, 15, 20, 1, tzinfo=ZoneInfo("Asia/Seoul"))
     assert aftermarket_eod_ready(manifests=paths, date=dt.date(2026, 9, 15), now=now) is False
 

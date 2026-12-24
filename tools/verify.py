@@ -399,9 +399,10 @@ def main() -> None:
     def check_ruff() -> tuple[str, int, list[JsonDiag], str]:
         if args.skip_lint or not py_files:
             return "ruff", 0, [], ""
-        res = run_cmd(["uv", "run", "ruff", "check", *py_files, "--quiet"])
+        # Safe autofixes first; concise output keeps every remaining error visible in one run.
+        res = run_cmd(["uv", "run", "ruff", "check", *py_files, "--fix", "--output-format=concise", "--quiet"])
         if res.returncode != 0:
-            out = "\n".join((res.stdout or res.stderr).strip().splitlines()[:10])
+            out = "\n".join((res.stdout or res.stderr).strip().splitlines()[:30])
             return "ruff", 1, [{"file": py_files[0], "line": 0, "error": out, "fix_hint": "Fix ruff lint errors"}], "FAIL | Ruff Lint Failed"
         return "ruff", 0, [], ""
 
@@ -411,7 +412,7 @@ def main() -> None:
         target_mypy = [f for f in py_files if f.startswith(("src/", "deploy/shared/"))] or py_files
         res = run_cmd(["uv", "run", "mypy", *target_mypy, "--ignore-missing-imports"])
         if res.returncode != 0:
-            out = "\n".join((res.stdout or res.stderr).strip().splitlines()[:10])
+            out = "\n".join((res.stdout or res.stderr).strip().splitlines()[:30])
             return "mypy", 1, [{"file": target_mypy[0], "line": 0, "error": out, "fix_hint": "Fix mypy type errors"}], "FAIL | Mypy Type Check Failed"
         return "mypy", 0, [], ""
 

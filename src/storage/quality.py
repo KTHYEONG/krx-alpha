@@ -124,8 +124,8 @@ class QuoteQualitySummary:
 
 class DqStatus(StrEnum):
     PASS = "PASS"  # noqa: S105
-    WARN = "WARN"  # noqa: S105
-    FAIL = "FAIL"  # noqa: S105
+    WARN = "WARN"
+    FAIL = "FAIL"
 
 
 DQ_METADATA_KEY: str = "krx_alpha.dq"

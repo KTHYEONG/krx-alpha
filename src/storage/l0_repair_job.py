@@ -285,7 +285,7 @@ def _run_locked(
                 ):
                     try:
                         merge = build_repaired_ticks(paths=paths, journal_root=journal_root, day=day, vendor=vendor)
-                    except Exception as exc:  # noqa: BLE001 - isolate all per-day failures, not KeyboardInterrupt
+                    except Exception as exc:  # isolate all per-day failures, not KeyboardInterrupt
                         failed += 1
                         logger.error(
                             "[DATA] stage=repair_ticks status=FAIL day=%s vendor=%s error=%s run_id=%s",
@@ -319,7 +319,7 @@ def _run_locked(
                                 paths, day, vendor, settings=repair_settings, tape_done=tape_done
                             )
                 after_state = repair.state.value
-        except Exception as exc:  # noqa: BLE001 - isolate all per-day failures, not KeyboardInterrupt
+        except Exception as exc:  # isolate all per-day failures, not KeyboardInterrupt
             failed += 1
             logger.error(
                 "[DATA] stage=repair_ticks status=FAIL day=%s vendor=%s error=%s run_id=%s",
@@ -351,7 +351,7 @@ def _run_locked(
                 ).state
                 is RepairState.UNAUDITED
             )
-        except Exception:  # noqa: BLE001 - unreadable state cannot certify a clean summary
+        except Exception:  # unreadable state cannot certify a clean summary
             pending_unaudited = True
     status = "FAIL" if attempted and failed == attempted else "DEGRADED" if failed or pending_unaudited else "OK"
     return RepairRunSummary(status, len({day for day, _ in units}), audited, gapfilled, waiting, failed, run_id, merged)
@@ -395,7 +395,7 @@ def run_repair(
                     only_day=only_day,
                     should_stop=should_stop,
                 )
-    except Exception as exc:  # noqa: BLE001 - setup failures fail closed; KeyboardInterrupt propagates
+    except Exception as exc:  # setup failures fail closed; KeyboardInterrupt propagates
         logger.error(
             "[DATA] stage=repair_ticks status=FAIL reason=setup error=%s run_id=%s",
             type(exc).__name__,

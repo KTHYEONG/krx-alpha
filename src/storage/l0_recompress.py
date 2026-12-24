@@ -73,7 +73,7 @@ def recompress_sealed_day(
             failed += 1
             logger.critical("[DATA] stage=l0_recompress status=VERIFY_FAIL path=%s", path)
             continue
-        except Exception as exc:  # noqa: BLE001 - one file must never abort the day
+        except Exception as exc:  # one file must never abort the day
             failed += 1
             logger.warning("[DATA] stage=l0_recompress status=FAIL path=%s error=%s", path, exc)
             continue

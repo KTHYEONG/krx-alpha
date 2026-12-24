@@ -213,8 +213,8 @@ def _footer_is_current(
 
 
 def _download(archiver: GDriveArchiver, repo_path: str, dest: pathlib.Path) -> bool:
-    remote = f"{archiver._remote_name}:{archiver._remote_path}/{repo_path}"  # noqa: SLF001 - same remote as uploads
-    return bool(archiver._run(["rclone", "copyto", remote, str(dest)]).returncode == 0)  # noqa: SLF001
+    remote = f"{archiver._remote_name}:{archiver._remote_path}/{repo_path}"  # same remote as uploads
+    return bool(archiver._run(["rclone", "copyto", remote, str(dest)]).returncode == 0)
 
 
 def _reencode_one(

@@ -236,7 +236,7 @@ class FeedHealthSink:
         self._inner.record(frame)
         try:
             self._tracker.observe(frame)
-        except Exception as exc:  # noqa: BLE001 - health accounting must never break the receive loop
+        except Exception as exc:  # health accounting must never break the receive loop
             self._failures += 1
             now = self._monotonic()
             if self._last_warn is None or now - self._last_warn >= _WARN_EVERY_S:
