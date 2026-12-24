@@ -30,7 +30,6 @@ TR_INVESTOR_ESTIMATE: str = "HHPTJ04160200"
 TR_PROGRAM_TRADE: str = "FHPPG04650101"
 TR_INDEX_PRICE: str = "FHPUP02100000"
 TR_INDEX_MINUTE_CHART: str = "FHKUP03500200"
-TR_MINUTE_CHART: str = "FHKST03010200"
 TR_NEWS_TITLE: str = "FHKST01011800"
 TR_TIME_CONCLUSION: str = "FHPST01060000"
 TR_HISTORICAL_MINUTE_CHART: str = "FHKST03010230"
@@ -45,7 +44,6 @@ _PATH_INVESTOR_ESTIMATE = "/uapi/domestic-stock/v1/quotations/investor-trend-est
 _PATH_PROGRAM_TRADE = "/uapi/domestic-stock/v1/quotations/program-trade-by-stock"
 _PATH_INDEX_PRICE = "/uapi/domestic-stock/v1/quotations/inquire-index-price"
 _PATH_INDEX_MINUTE_CHART = "/uapi/domestic-stock/v1/quotations/inquire-time-indexchartprice"
-_PATH_MINUTE_CHART = "/uapi/domestic-stock/v1/quotations/inquire-time-itemchartprice"
 _PATH_NEWS_TITLE = "/uapi/domestic-stock/v1/quotations/news-title"
 _PATH_TIME_CONCLUSION = "/uapi/domestic-stock/v1/quotations/inquire-time-itemconclusion"
 _PATH_HISTORICAL_MINUTE_CHART = "/uapi/domestic-stock/v1/quotations/inquire-time-dailychartprice"
@@ -600,88 +598,6 @@ class KisDataClient:
         ordered = tuple(bars[key] for key in sorted(bars))
         logger.debug(
             "[DATA] stage=kis_snapshot tr=%s symbol=%s rows=%d", TR_INDEX_MINUTE_CHART, index_code, len(ordered)
-        )
-        return ordered
-
-    def get_stock_minute_bars(
-        self,
-        symbol: str,
-        *,
-        session_date: dt.date,
-        session_open: dt.time,
-        session_close: dt.time,
-    ) -> tuple[dict[str, object], ...]:
-        """Fetch same-day KRX one-minute bars inside the regular session window.
-
-        The endpoint pages backward in 30-bar windows keyed by an inclusive time
-        cursor, so the method walks the cursor from ``session_close`` toward
-        ``session_open`` and stops on exhaustion.
-
-        Returns:
-            Bars sorted by ``bar_time`` ascending, unique per ``bar_time``.
-
-        Raises:
-            KisApiError: On transport/API failure, schema violation, a bar whose
-                low/high does not bound its open and close, or when the page cap
-                is exceeded.
-        """
-        stamp = session_date.strftime("%Y%m%d")
-        open_s = session_open.strftime("%H%M%S")
-        close_s = session_close.strftime("%H%M%S")
-        bars: dict[str, dict[str, object]] = {}
-        cursor = close_s
-        for _ in range(_MAX_PAGES):
-            params = {
-                "FID_ETC_CLS_CODE": "",
-                "FID_COND_MRKT_DIV_CODE": "J",
-                "FID_INPUT_ISCD": symbol,
-                "FID_INPUT_HOUR_1": cursor,
-                "FID_PW_DATA_INCU_YN": "N",
-            }
-            body, _ = self._transport.get(_PATH_MINUTE_CHART, TR_MINUTE_CHART, params)
-            rows = body.get("output2") or []
-            if not rows:
-                break
-            day_rows = [raw for raw in rows if str(raw.get("stck_bsop_date", "")) == stamp]
-            fresh = False
-            min_hour: str | None = None
-            for raw in day_rows:
-                hour = _snapshot_code(raw, "stck_cntg_hour")
-                if len(hour) != 6 or not hour.isdigit():
-                    raise KisApiError("SCHEMA", f"malformed bar time: {hour}")
-                if min_hour is None or hour < min_hour:
-                    min_hour = hour
-                if hour < open_s or hour > close_s or hour in bars:
-                    continue
-                open_p = _snapshot_int(raw, "stck_oprc")
-                high = _snapshot_int(raw, "stck_hgpr")
-                low = _snapshot_int(raw, "stck_lwpr")
-                close_p = _snapshot_int(raw, "stck_prpr")
-                if low > min(open_p, close_p) or max(open_p, close_p) > high:
-                    raise KisApiError("SCHEMA", f"bar range violated: {hour}")
-                bars[hour] = {
-                    "source_tr": TR_MINUTE_CHART,
-                    "market_div_code": "J",
-                    "symbol": symbol,
-                    "bar_time": hour,
-                    "open": open_p,
-                    "high": high,
-                    "low": low,
-                    "close": close_p,
-                    "volume": _snapshot_int(raw, "cntg_vol"),
-                }
-                fresh = True
-            if not fresh:
-                break
-            assert min_hour is not None
-            if min_hour <= open_s:
-                break
-            cursor = (dt.datetime.strptime(min_hour, "%H%M%S") - dt.timedelta(seconds=60)).strftime("%H%M%S")
-        else:
-            raise KisApiError("PAGINATION", f"exceeded {_MAX_PAGES} pages")
-        ordered = tuple(bars[key] for key in sorted(bars))
-        logger.debug(
-            "[DATA] stage=kis_snapshot tr=%s symbol=%s rows=%d", TR_MINUTE_CHART, symbol, len(ordered)
         )
         return ordered
 

@@ -28,7 +28,7 @@ def test_shift_snapshot_settings_moves_session_times_on_csat_day() -> None:
 
     assert min(job.due_at for job in by_kind[SnapshotJobKind.AUCTION_OPEN]).time() == dt.time(9, 40)
     assert max(job.due_at for job in by_kind[SnapshotJobKind.AUCTION_CLOSE]).time() == dt.time(16, 29, 30)
-    assert [job.due_at.time() for job in by_kind[SnapshotJobKind.EOD_MINUTE_BARS]] == [dt.time(16, 35)]
+    assert max(job.due_at for job in by_kind[SnapshotJobKind.PROGRAM_TRADE]).time() == dt.time(16, 35)
 
 
 def test_shift_snapshot_settings_keeps_standard_plan_identical() -> None:

@@ -21,7 +21,6 @@ from src.brokers.kis.data import (
     TR_INDEX_MINUTE_CHART,
     TR_INDEX_PRICE,
     TR_INVESTOR_ESTIMATE,
-    TR_MINUTE_CHART,
     TR_NEWS_TITLE,
     TR_PRICE,
     TR_PROGRAM_TRADE,
@@ -65,7 +64,6 @@ __all__ = [
     "TR_INDEX_MINUTE_CHART",
     "TR_INDEX_PRICE",
     "TR_INVESTOR_ESTIMATE",
-    "TR_MINUTE_CHART",
     "TR_NEWS_TITLE",
     "TR_ORDERABLE",
     "TR_PRICE",
@@ -214,13 +212,6 @@ class KisRestClient:
 
     def get_index_minute_bars(self, index_code: str, *, session_date: dt.date) -> tuple[dict[str, object], ...]:
         return self._data.get_index_minute_bars(index_code, session_date=session_date)
-
-    def get_stock_minute_bars(
-        self, symbol: str, *, session_date: dt.date, session_open: dt.time, session_close: dt.time
-    ) -> tuple[dict[str, object], ...]:
-        return self._data.get_stock_minute_bars(
-            symbol, session_date=session_date, session_open=session_open, session_close=session_close
-        )
 
     def get_time_conclusions(
         self, symbol: str, *, start: dt.time, end: dt.time

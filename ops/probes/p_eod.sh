@@ -165,7 +165,9 @@ for sdir in sorted(glob.glob("l0/*/*/*/*")):
     v = "SKIP(not_planned)" if g == "db/krx/regular" and tr not in db_planned_trs(D) else f"SKIP({sk})" if not fs and sk else "FAIL" if not fs or miss or zero else "PASS"
     print(f"C2 {v} stream={sdir[3:]} files={len(fs)} missing_hours={miss or '-'} zero={zero} mb={mb:.1f} acked={nsym(g, D) or 0}")
 # C5 snapshot presence + run summary (row thresholds in Q container part)
-kinds = sorted(os.path.basename(k) for k in glob.glob("l1/snapshot/*"))
+# retired writer: its leftover directory is ignored, not counted or reported missing
+RETIRED_KINDS = {"stock_minute_bar"}
+kinds = sorted(k for k in (os.path.basename(p) for p in glob.glob("l1/snapshot/*")) if k not in RETIRED_KINDS)
 def _snap_present(k): return os.path.exists(f"l1/snapshot/{k}/dt={D}.parquet") or (k == "investor_estimate" and os.path.exists(f"l1/snapshot/investor_estimate_market/dt={D}.parquet"))
 miss = [k for k in kinds if not _snap_present(k)]
 sm = [l for l in L if "stage=snapshot_summary" in l and (t := ts(l)) and t.date() == Dd]; ex = [l for l in L if "stage=snapshot_expired" in l and (t := ts(l)) and t.date() == Dd]
@@ -319,13 +321,16 @@ else:
     if not judged: print(f"Q1 UNKNOWN dt={F} reason=no_first_build_partition")
 # C5 snapshot rows vs expectation for D
 PER = {"security_status": (1, 1.0), "auction_book": (9, 1.0), "program_trade": (14, 0.99), "investor_estimate": (20, 0.95)}
-FIX = {"stock_minute_bar": (23460, 1.0), "index_minute_bar": (1173, 1.0), "index_snapshot": (234, 0.99), "ranking": (23400, 0.96)}
+FIX = {"index_minute_bar": (1173, 1.0), "index_snapshot": (234, 0.99), "ranking": (23400, 0.96)}
 plan = set()
 for mf in [f"/app/data/manifest/{D}.json", *sorted(glob.glob(f"/app/data/manifest/ls/{D}.krx.shard-*.json"))]:
     try: plan |= {a["symbol"] for a in json.load(open(mf))["subscription_acks"] if a.get("accepted")}
     except OSError: pass
+# retired writer: its leftover directory is ignored, not counted or reported missing
+RETIRED_KINDS = {"stock_minute_bar"}
 for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
     kind = os.path.basename(k); f = f"{k}/dt={D}.parquet"; baseline = "last5"
+    if kind in RETIRED_KINDS: continue
     if not os.path.exists(f):
         if kind == "investor_estimate" and os.path.exists(f"/app/data/l1/snapshot/investor_estimate_market/dt={D}.parquet"): continue  # c080e73: per-symbol file retired, market sweep owns it
         print(f"C5 FAIL kind={kind} MISSING"); continue
@@ -374,11 +379,9 @@ else:
 # Q5 snapshot content invariants (newest partitions)
 def last(kind): return sorted(glob.glob(f"/app/data/l1/snapshot/{kind}/dt=*.parquet"))[-1]
 def cnt(df, e): return int(df.select(e.sum()).item())
-d = pl.read_parquet(last("stock_minute_bar"), columns=["symbol", "bar_time", "open", "high", "low", "close"])
-b1 = cnt(d, (c("high") < c("low")) | (c("open") > c("high")) | (c("open") < c("low")) | (c("close") > c("high")) | (c("close") < c("low"))); d1 = d.height - d.select("symbol", "bar_time").unique().height
 d = pl.read_parquet(last("news_title"), columns=["news_id", "title"]); d2 = d.height - d["news_id"].n_unique(); n2 = int(d["title"].null_count())
 d = pl.read_parquet(last("program_trade"), columns=["net_qty", "buy_qty", "sell_qty"]); m3 = cnt(d, (c("net_qty") - (c("buy_qty") - c("sell_qty"))).abs() > 0)
-print(f"Q5 {'PASS' if not (b1 or d1 or d2 or n2 or m3) else 'FAIL'} minute_bad_ohlc={b1} minute_dup={d1} news_dup_id={d2} news_null_title={n2} program_net_mismatch={m3}")
+print(f"Q5 {'PASS' if not (d2 or n2 or m3) else 'FAIL'} news_dup_id={d2} news_null_title={n2} program_net_mismatch={m3}")
 # C7 daily bars and program-trade stores
 # Only the two newest monthly files: they hold the last 6 dates and every row EOD can have rewritten (full-history scan peaked ~800 MB > 384m, OOM 2026-11-02).
 bf = sorted(glob.glob("/app/data/bars/daily/*.parquet"))[-2:]; bd = pl.scan_parquet(bf).select("date", "symbol", "high", "low", "close")

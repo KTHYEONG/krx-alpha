@@ -109,20 +109,6 @@ def _index_minute_row(code: str, bar_time: str = "090000") -> dict:
     }
 
 
-def _bar_row(symbol: str, bar_time: str = "093000") -> dict:
-    return {
-        "source_tr": "FHKST03010200",
-        "market_div_code": "J",
-        "symbol": symbol,
-        "bar_time": bar_time,
-        "open": 70000,
-        "high": 70100,
-        "low": 69900,
-        "close": 70050,
-        "volume": 10,
-    }
-
-
 def _news_row(news_id: str, hour: int = 10, minute: int = 0, second: int = 0) -> dict:
     return {
         "source_tr": "FHKST01011800",
@@ -159,7 +145,6 @@ class _FakeSource:
         self.program: dict = {}
         self.index: dict = {}
         self.index_minute: dict = {}
-        self.bars: dict = {}
         self.news: dict = {}
         self.trade_rows: tuple = ()
         self.fluct_rows: tuple = ()
@@ -186,13 +171,6 @@ class _FakeSource:
     def get_index_minute_bars(self, index_code: str, **kwargs) -> tuple:
         self.calls.append(("index_minute", index_code, kwargs))
         behavior = self.index_minute.get(index_code, self.index_minute.get("*"))
-        if isinstance(behavior, BaseException):
-            raise behavior
-        return behavior() if callable(behavior) else behavior
-
-    def get_stock_minute_bars(self, symbol: str, **kwargs) -> tuple:
-        self.calls.append(("bars", symbol, kwargs))
-        behavior = self.bars.get(symbol, self.bars.get("*"))
         if isinstance(behavior, BaseException):
             raise behavior
         return behavior() if callable(behavior) else behavior
@@ -476,78 +454,6 @@ def test_session_coalesces_expired_news_only(tmp_path, caplog) -> None:
     assert result.coalesced > 0
 
 
-def _seed_ranking(store, rows: list) -> None:
-    store.append(SnapshotDataset.RANKING, rows)
-
-
-def test_eod_targets_include_alphanumeric_movers(tmp_path) -> None:
-    from src.core.config import DataPaths, SnapshotSettings
-    from src.marketdata.snapshot_service import _eod_targets
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("0161M0", 1, 50)])
-
-    assert "0161M0" in _eod_targets(store, SnapshotSettings(), ("005930",))
-
-
-def test_eod_minute_bars_selects_first_seen_non_universe_symbols(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [
-        _ranking_row("000001", 3, 100),
-        _ranking_row("000002", 5, 50),
-        _ranking_row("000003", 1, 40),
-        _ranking_row("000004", 2, 30),
-    ])
-    store.append(SnapshotDataset.STOCK_MINUTE_BAR, [{
-        "session_date": SESSION_DATE, "observed_at_ns": 31, "source_tr": "FHKST03010200",
-        "market_div_code": "J", "symbol": "000004", "bar_time": "093000",
-        "open": 1, "high": 1, "low": 1, "close": 1, "volume": 1,
-    }])
-    source = _FakeSource()
-    source.bars = {"*": lambda: (_bar_row("x"),)}
-    job = _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 39))
-    settings = SnapshotSettings(stock_minute_max_symbols=1)
-
-    result = run_snapshot_job(
-        job, source=source, store=store, settings=settings, symbols=("000003",),
-        news_seen=set(), now_fn=lambda: _t(15, 35, 5), wall_ns=_counter(),
-    )
-
-    requested = [call[1] for call in source.calls if call[0] == "bars"]
-    assert requested == ["000002"]
-    kwargs = source.calls[0][2]
-    assert kwargs["session_open"] == settings.intraday_start
-    assert kwargs["session_close"] == settings.intraday_end
-    assert result.rows_added == 1
-
-
-def test_eod_minute_bars_skips_empty_results_and_empty_ranking(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    job = _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 39))
-
-    empty = run_snapshot_job(
-        job, source=_FakeSource(), store=store, settings=SnapshotSettings(), symbols=(),
-        news_seen=set(), now_fn=lambda: _t(15, 35, 5), wall_ns=_counter(),
-    )
-    assert (empty.attempted, empty.rows_added) == (0, 0)
-
-    _seed_ranking(store, [_ranking_row("000001", 1, 50)])
-    source = _FakeSource()
-    source.bars = {"*": ()}
-    result = run_snapshot_job(
-        job, source=source, store=store, settings=SnapshotSettings(), symbols=(),
-        news_seen=set(), now_fn=lambda: _t(15, 35, 5), wall_ns=_counter(),
-    )
-    assert (result.attempted, result.succeeded, result.rows_added) == (1, 1, 0)
-
-
 def test_investor_job_skips_failed_symbols_and_truncates(tmp_path) -> None:
     from src.core.config import DataPaths
     from src.storage.snapshot_store import SnapshotStore
@@ -593,6 +499,55 @@ def test_program_job_skips_failed_symbol_then_truncates(tmp_path) -> None:
     assert result.rows_added == 0
 
 
+def test_program_failed_key_recorded_without_retry(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    source = _FakeSource()
+    source.program = {"000001": _program_row("000001"), "000002": KisApiError("TRANSPORT", "ConnectionError")}
+    job = _job(SnapshotJobKind.PROGRAM_TRADE, _t(9, 30), _t(10, 0))
+
+    result = run_snapshot_job(
+        job, source=source, store=store, settings=SnapshotSettings(), symbols=("000001", "000002"),
+        news_seen=set(), now_fn=lambda: _t(9, 30, 5), wall_ns=_counter(),
+    )
+
+    assert result.failed_keys == ("000002",)
+    assert result.failed == 1
+    assert store.frame(SnapshotDataset.PROGRAM_TRADE)["symbol"].to_list() == ["000001"]
+
+
+def test_program_deadline_skip_is_not_a_failure(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    source = _FakeSource()
+    source.program = {"*": lambda: _program_row("x")}
+    job = _job(SnapshotJobKind.PROGRAM_TRADE, _t(9, 30), _t(9, 30, 30))
+    ticks = [_t(9, 30, 5), _t(9, 30, 31)]
+
+    result = run_snapshot_job(
+        job, source=source, store=store, settings=SnapshotSettings(), symbols=("000001", "000002"),
+        news_seen=set(), now_fn=lambda: ticks.pop(0), wall_ns=_counter(),
+    )
+
+    assert result.truncated is True
+    assert result.failed_keys == ()
+    assert result.failed == 0
+
+
+def test_transport_retry_backoff_config_bound() -> None:
+    import pytest
+
+    from pydantic import ValidationError
+
+    for value in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            SnapshotSettings(transport_retry_backoff_s=value)
+
+
 def test_index_job_skips_failed_code_then_truncates(tmp_path) -> None:
     from src.core.config import DataPaths
     from src.storage.snapshot_store import SnapshotStore
@@ -611,27 +566,6 @@ def test_index_job_skips_failed_code_then_truncates(tmp_path) -> None:
     assert (result.attempted, result.succeeded, result.failed) == (2, 1, 1)
     assert result.truncated is True
     assert result.rows_added == 1
-
-
-def test_eod_job_skips_failed_symbol_then_truncates(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("000001", 1, 50), _ranking_row("000002", 2, 60)])
-    source = _FakeSource()
-    source.bars = {"000001": KisApiError("EGW00000", "bad"), "000002": (_bar_row("000002"),)}
-    job = _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 39))
-    ticks = [_t(15, 35, 5), _t(15, 39, 1)]
-
-    result = run_snapshot_job(
-        job, source=source, store=store, settings=SnapshotSettings(), symbols=(),
-        news_seen=set(), now_fn=lambda: ticks.pop(0), wall_ns=_counter(),
-    )
-
-    assert (result.attempted, result.succeeded, result.failed) == (1, 0, 1)
-    assert result.truncated is True
-    assert result.rows_added == 0
 
 
 def test_all_failing_job_counts_as_failed_without_rows(tmp_path) -> None:
@@ -659,7 +593,6 @@ def _session_source() -> _FakeSource:
     source.program = {"*": lambda: _program_row("s")}
     source.index = {"*": lambda: _index_row("c")}
     source.index_minute = {"*": lambda: (_index_minute_row("c"),)}
-    source.bars = {"*": lambda: (_bar_row("s"),)}
     source.news = {None: (_news_row("n1", 10, 0),), "*": ()}
     source.trade_rows = (KisRankingRow("005930", 1, 1.5, 100),)
     source.fluct_rows = (KisRankingRow("000660", 1, 29.9, 0),)
@@ -972,132 +905,6 @@ def test_index_minute_bar_job_with_empty_bars_persists_nothing(tmp_path) -> None
     assert result.truncated is False
 
 
-def test_eod_failed_key_recorded_without_resweep(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("000001", 1, 50), _ranking_row("000002", 2, 60)])
-    source = _FakeSource()
-    source.bars = {"000001": (_bar_row("000001"),), "000002": KisApiError("TRANSPORT", "ConnectionError")}
-    job = _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 39))
-
-    result = run_snapshot_job(
-        job, source=source, store=store, settings=SnapshotSettings(eod_minute_resweeps=0), symbols=(),
-        news_seen=set(), now_fn=lambda: _t(15, 35, 5), wall_ns=_counter(),
-    )
-
-    assert result.failed_keys == ("000002",)
-    assert result.failed == 1
-    assert store.frame(SnapshotDataset.STOCK_MINUTE_BAR)["symbol"].to_list() == ["000001"]
-
-
-def test_eod_resweep_recovers_failed_symbol_once(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("000001", 1, 50), _ranking_row("000002", 2, 60)])
-    state = {"n": 0}
-
-    def _flaky():
-        if state["n"] == 0:
-            state["n"] += 1
-            raise KisApiError("TRANSPORT", "ConnectionError")
-        return (_bar_row("000002"),)
-
-    source = _FakeSource()
-    source.bars = {"000001": lambda: (_bar_row("000001"),), "000002": _flaky}
-    job = _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 39))
-
-    result = run_snapshot_job(
-        job, source=source, store=store, settings=SnapshotSettings(eod_minute_resweeps=1), symbols=(),
-        news_seen=set(), now_fn=lambda: _t(15, 35, 5), wall_ns=_counter(),
-    )
-
-    assert result.failed == 0
-    assert result.failed_keys == ()
-    assert (result.attempted, result.succeeded) == (3, 2)
-    frame = store.frame(SnapshotDataset.STOCK_MINUTE_BAR)
-    assert sorted(frame["symbol"].to_list()) == ["000001", "000002"]
-
-
-def test_eod_resweep_never_duplicates_on_full_success(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("000001", 1, 50), _ranking_row("000002", 2, 60)])
-    source = _FakeSource()
-    source.bars = {key: (_bar_row(key),) for key in ("000001", "000002")}
-    job = _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 39))
-
-    result = run_snapshot_job(
-        job, source=source, store=store, settings=SnapshotSettings(eod_minute_resweeps=3), symbols=(),
-        news_seen=set(), now_fn=lambda: _t(15, 35, 5), wall_ns=_counter(),
-    )
-
-    assert result.failed == 0
-    assert sum(1 for call in source.calls if call[0] == "bars") == 2
-    frame = store.frame(SnapshotDataset.STOCK_MINUTE_BAR)
-    assert frame.select("symbol", "bar_time").unique().height == frame.height == 2
-
-
-def test_eod_deadline_skip_is_not_a_failure(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("000001", 1, 50), _ranking_row("000002", 2, 60)])
-    source = _FakeSource()
-    source.bars = {"*": lambda: (_bar_row("x"),)}
-    job = _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 35, 30))
-    ticks = [_t(15, 35, 5), _t(15, 35, 31)]
-
-    result = run_snapshot_job(
-        job, source=source, store=store, settings=SnapshotSettings(eod_minute_resweeps=1), symbols=(),
-        news_seen=set(), now_fn=lambda: ticks.pop(0), wall_ns=_counter(),
-    )
-
-    assert result.truncated is True
-    assert result.failed_keys == ()
-    assert result.failed == 0
-
-
-def test_eod_resweep_respects_deadline(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("000001", 1, 50), _ranking_row("000002", 2, 60)])
-    source = _FakeSource()
-    source.bars = {"000001": KisApiError("TRANSPORT", "ConnectionError"), "000002": lambda: (_bar_row("000002"),)}
-    job = _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 35, 30))
-    ticks = [_t(15, 35, 5), _t(15, 35, 5), _t(15, 35, 31)]
-
-    run_snapshot_job(
-        job, source=source, store=store, settings=SnapshotSettings(eod_minute_resweeps=3), symbols=(),
-        news_seen=set(), now_fn=lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0], wall_ns=_counter(),
-    )
-
-    after_deadline = sum(1 for call in source.calls if call[0] == "bars")
-    assert after_deadline == 2
-
-
-def test_eod_minute_resweeps_config_bound() -> None:
-    import pytest
-
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError):
-        SnapshotSettings(eod_minute_resweeps=4)
-    with pytest.raises(ValidationError):
-        SnapshotSettings(eod_minute_resweeps=-1)
-    for value in (-1.0, float("nan"), float("inf")):
-        with pytest.raises(ValidationError):
-            SnapshotSettings(transport_retry_backoff_s=value)
-
-
 def test_format_failed_keys_truncates_beyond_twenty() -> None:
     from src.marketdata.snapshot_service import _format_failed_keys
 
@@ -1105,42 +912,6 @@ def test_format_failed_keys_truncates_beyond_twenty() -> None:
     rendered = _format_failed_keys(keys)
     assert rendered == ",".join(keys[:20]) + " +5 more"
     assert _format_failed_keys(()) == ""
-
-
-def test_eod_resweeps_do_not_expand_target_cap(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("000001", 1, 50), _ranking_row("000002", 2, 60)])
-    source = _FakeSource()
-    source.bars = {key: (_bar_row(key),) for key in ("000001", "000002")}
-    result = run_snapshot_job(
-        _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 39)),
-        source=source, store=store, settings=SnapshotSettings(stock_minute_max_symbols=1), symbols=(),
-        news_seen=set(), now_fn=lambda: _t(15, 35), wall_ns=_counter(),
-    )
-    assert result.attempted == 1
-    assert [call[1] for call in source.calls] == ["000001"]
-    assert store.frame(SnapshotDataset.STOCK_MINUTE_BAR)["symbol"].to_list() == ["000001"]
-
-
-def test_eod_persistent_failure_counts_final_symbol_not_attempts(tmp_path) -> None:
-    from src.core.config import DataPaths
-    from src.storage.snapshot_store import SnapshotStore
-
-    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
-    _seed_ranking(store, [_ranking_row("000001", 1, 50)])
-    source = _FakeSource()
-    source.bars = {"*": KisApiError("TRANSPORT", "ConnectionError")}
-    result = run_snapshot_job(
-        _job(SnapshotJobKind.EOD_MINUTE_BARS, _t(15, 35), _t(15, 39)),
-        source=source, store=store, settings=SnapshotSettings(eod_minute_resweeps=3), symbols=(),
-        news_seen=set(), now_fn=lambda: _t(15, 35), wall_ns=_counter(),
-    )
-    assert (result.attempted, result.succeeded, result.failed) == (4, 0, 1)
-    assert result.failed_keys == ("000001",)
-    assert store.frame(SnapshotDataset.STOCK_MINUTE_BAR).is_empty()
 
 
 def test_partial_index_failure_log_includes_key_and_reason(tmp_path, caplog) -> None:
@@ -1527,7 +1298,7 @@ def test_periodic_error_cancels_queued_bulk_jobs(tmp_path) -> None:
         )
 
     assert ("investor", "005930") in source.calls
-    assert not [call for call in source.calls if call[0] in ("program", "bars")]
+    assert not [call for call in source.calls if call[0] == "program"]
 
 
 def _run_index_minute_job(store, source, settings, job, now: dt.datetime):

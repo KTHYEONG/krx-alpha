@@ -29,7 +29,6 @@ class SnapshotJobKind(StrEnum):
     INDEX_SNAPSHOT = "index_snapshot"
     INDEX_MINUTE_BAR = "index_minute_bar"
     NEWS_TITLE = "news_title"
-    EOD_MINUTE_BARS = "eod_minute_bars"
 
 
 @dataclass(frozen=True)
@@ -107,9 +106,10 @@ def _shift_time(value: dt.time, delta: dt.timedelta) -> dt.time:
 def shift_snapshot_settings(settings: SnapshotSettings, anchors: SessionAnchors) -> SnapshotSettings:
     """Move every snapshot time with the session it samples.
 
-    Opening-auction samples follow the open shift; closing-auction, EOD minute
-    bars, run end and intraday end follow the close shift; intraday starts,
-    investor-estimate times and news start follow the open shift.
+    Opening-auction samples follow the open shift; closing-auction, the
+    post-close collection time, run end and intraday end follow the close
+    shift; intraday starts, investor-estimate times and news start follow the
+    open shift.
 
     Raises:
         ValueError: If the shifted times violate the session order against the
@@ -157,7 +157,6 @@ def build_session_jobs(
         SnapshotJobKind.NEWS_TITLE: _interval_series(
             _aware(session_date, settings.news_start), settings.news_interval_s, run_end
         ),
-        SnapshotJobKind.EOD_MINUTE_BARS: [eod_collect],
     }
     program_start = _add_seconds(intraday_start, settings.program_trade_interval_s)
     per_kind[SnapshotJobKind.PROGRAM_TRADE] = [

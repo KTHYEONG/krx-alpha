@@ -14,15 +14,12 @@ from functools import partial
 from typing import Final, Protocol, TypeVar, assert_never, cast
 from zoneinfo import ZoneInfo
 
-import polars as pl
-
 from src.brokers.kis.data import (
     TR_FLUCTUATION,
     TR_TRADE_AMOUNT,
     KisRankingRow,
 )
 from src.core.config import SnapshotSettings
-from src.core.symbols import KRX_SHORT_CODE_PATTERN
 from src.execution.contracts import KisApiError
 from src.marketdata.snapshot_plan import (
     SnapshotJob,
@@ -41,7 +38,7 @@ _EXPIRED_JOBS_LOGGED = 8
 SNAPSHOT_HEARTBEAT_S: float = 600.0
 
 BULK_JOB_KINDS: Final[frozenset[SnapshotJobKind]] = frozenset(
-    {SnapshotJobKind.PROGRAM_TRADE, SnapshotJobKind.INVESTOR_ESTIMATE, SnapshotJobKind.EOD_MINUTE_BARS}
+    {SnapshotJobKind.PROGRAM_TRADE, SnapshotJobKind.INVESTOR_ESTIMATE}
 )
 
 
@@ -53,9 +50,6 @@ class SnapshotSource(Protocol):
     def get_program_trade_latest(self, symbol: str) -> dict[str, object] | None: ...
     def get_index_snapshot(self, index_code: str) -> dict[str, object]: ...
     def get_index_minute_bars(self, index_code: str, *, session_date: dt.date) -> tuple[dict[str, object], ...]: ...
-    def get_stock_minute_bars(
-        self, symbol: str, *, session_date: dt.date, session_open: dt.time, session_close: dt.time
-    ) -> tuple[dict[str, object], ...]: ...
     def get_news_titles(self, *, before: tuple[str, str] | None = None) -> tuple[dict[str, object], ...]: ...
     def get_trade_amount_ranking(self) -> tuple[KisRankingRow, ...]: ...
     def get_fluctuation_ranking(self) -> tuple[KisRankingRow, ...]: ...
@@ -103,7 +97,6 @@ _KIND_DATASET: dict[SnapshotJobKind, SnapshotDataset] = {
     SnapshotJobKind.INDEX_SNAPSHOT: SnapshotDataset.INDEX_SNAPSHOT,
     SnapshotJobKind.INDEX_MINUTE_BAR: SnapshotDataset.INDEX_MINUTE_BAR,
     SnapshotJobKind.NEWS_TITLE: SnapshotDataset.NEWS_TITLE,
-    SnapshotJobKind.EOD_MINUTE_BARS: SnapshotDataset.STOCK_MINUTE_BAR,
 }
 
 _T = TypeVar("_T")
@@ -112,31 +105,6 @@ _T = TypeVar("_T")
 def _ns_to_kst_cursor(published_at_ns: int) -> tuple[str, str]:
     moment = dt.datetime.fromtimestamp(published_at_ns // 1_000_000_000, tz=_KST)
     return moment.strftime("%Y%m%d"), moment.strftime("%H%M%S")
-
-
-def _eod_targets(
-    store: SnapshotStore, settings: SnapshotSettings, symbols: tuple[str, ...]
-) -> tuple[str, ...]:
-    ranked = store.frame(SnapshotDataset.RANKING)
-    if ranked.height == 0:
-        return ()
-    barred = store.frame(SnapshotDataset.STOCK_MINUTE_BAR)
-    have = set(barred["symbol"].to_list()) if barred.height else set()
-    cands = (
-        ranked.filter(
-            ~pl.col("symbol").is_in(list(symbols))
-            & ~pl.col("symbol").is_in(sorted(have))
-            & pl.col("symbol").str.contains(KRX_SHORT_CODE_PATTERN)
-        )
-        .group_by("symbol")
-        .agg(
-            pl.col("observed_at_ns").min().alias("_first_ns"),
-            pl.col("rank").min().alias("_min_rank"),
-        )
-        .sort(["_first_ns", "_min_rank", "symbol"])
-        .head(settings.stock_minute_max_symbols)
-    )
-    return tuple(cands["symbol"].to_list())
 
 
 @dataclass
@@ -363,38 +331,6 @@ def run_snapshot_job(
         news_seen.update(new_ids)
         return added
 
-    def eod_minute_bars() -> int:
-        fetch = partial(
-            source.get_stock_minute_bars,
-            session_date=session_date,
-            session_open=settings.intraday_start,
-            session_close=settings.intraday_end,
-        )
-        succeeded: set[str] = set()
-
-        def _fetch(key: str) -> tuple[dict[str, object], ...]:
-            rows: tuple[dict[str, object], ...] = fetch(key)
-            succeeded.add(key)
-            return rows
-
-        added = 0
-        initial_targets = set(_eod_targets(store, settings, symbols))
-        for _ in range(settings.eod_minute_resweeps + 1):
-            targets = tuple(
-                k for k in _eod_targets(store, settings, symbols) if k in initial_targets and k not in succeeded
-            )
-            if not targets:
-                break
-            for result, observed in budget.each(targets, _fetch):
-                added += append(SnapshotDataset.STOCK_MINUTE_BAR, [stamp(row, observed) for row in result])
-            if budget.truncated:
-                break
-        if budget.failed_keys:
-            pruned = [key for key in budget.failed_keys if key not in succeeded]
-            budget.failed_keys[:] = pruned
-            budget.failed = len(pruned)
-        return added
-
     match job.kind:
         case SnapshotJobKind.AUCTION_OPEN:
             rows_added = auction("open")
@@ -412,8 +348,6 @@ def run_snapshot_job(
             rows_added = index_minute_bars()
         case SnapshotJobKind.NEWS_TITLE:
             rows_added = news()
-        case SnapshotJobKind.EOD_MINUTE_BARS:
-            rows_added = eod_minute_bars()
         case _:  # pragma: no cover - mypy proves the match exhaustive over SnapshotJobKind
             assert_never(job.kind)
     return SnapshotJobResult(

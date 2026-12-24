@@ -498,7 +498,6 @@ def test_snapshot_settings_rejects_each_contract_violation() -> None:
         {"news_interval_s": 0},
         {"program_trade_interval_s": 0},
         {"news_max_pages": 0},
-        {"stock_minute_max_symbols": -1},
         {"rest_rate_per_s": 0.0},
         {"idle_sleep_cap_s": 0.0},
         {"index_codes": ()},

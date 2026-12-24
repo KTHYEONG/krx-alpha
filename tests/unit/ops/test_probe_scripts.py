@@ -149,6 +149,15 @@ def _run_eod(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def test_p_eod_ignores_retired_minute_bar_kind() -> None:
+    # 2026-12-24: the stock_minute_bar writer is retired; its archived directory must neither count nor open.
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    lines = [line for line in body.splitlines() if "stock_minute_bar" in line]
+    assert lines == ['RETIRED_KINDS = {"stock_minute_bar"}', 'RETIRED_KINDS = {"stock_minute_bar"}']
+    assert body.count("RETIRED_KINDS") == 4
+    assert "minute_bad_ohlc" not in body
+
+
 def test_p_eod_no_longer_decodes_l0_on_the_host() -> None:
     # 2026-12-11: the host Q1 scan decoded 23.1M records (740 s, 692 s CPU); the L1 build now stores the counters.
     body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")

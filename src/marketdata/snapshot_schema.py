@@ -19,6 +19,7 @@ class SnapshotDataset(StrEnum):
     INDEX_SNAPSHOT = "index_snapshot"
     INDEX_MINUTE_BAR = "index_minute_bar"
     NEWS_TITLE = "news_title"
+    # Writer retired; archived partitions only, superseded by l1/history/minute.
     STOCK_MINUTE_BAR = "stock_minute_bar"
     AUCTION_BOOK_MARKET = "auction_book_market"
     INVESTOR_ESTIMATE_MARKET = "investor_estimate_market"

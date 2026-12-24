@@ -44,7 +44,6 @@ def test_build_session_jobs_expands_counts_per_kind() -> None:
     assert counts[SnapshotJobKind.AUCTION_CLOSE] == 4
     assert counts[SnapshotJobKind.INVESTOR_ESTIMATE] == 6
     assert counts[SnapshotJobKind.PROGRAM_TRADE] == 14
-    assert counts[SnapshotJobKind.EOD_MINUTE_BARS] == 1
     assert counts[SnapshotJobKind.NEWS_TITLE] == 918
 
 
@@ -69,7 +68,7 @@ def test_build_session_jobs_orders_same_instant_by_kind_priority() -> None:
     kinds = [j.kind for j in at_eod]
 
     assert kinds.index(SnapshotJobKind.INVESTOR_ESTIMATE) < kinds.index(SnapshotJobKind.PROGRAM_TRADE)
-    assert kinds.index(SnapshotJobKind.PROGRAM_TRADE) < kinds.index(SnapshotJobKind.EOD_MINUTE_BARS)
+    assert kinds.index(SnapshotJobKind.PROGRAM_TRADE) < kinds.index(SnapshotJobKind.INDEX_MINUTE_BAR)
     assert kinds == sorted(kinds, key=lambda k: list(SnapshotJobKind).index(k))
     assert jobs == build_session_jobs(_settings(), _SESSION_DATE)
 

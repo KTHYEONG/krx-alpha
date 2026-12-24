@@ -728,8 +728,6 @@ class SnapshotSettings(BaseSettings):
     program_trade_interval_s: int = 1800
     eod_collect_time: dt.time = dt.time(15, 35)
     run_end: dt.time = dt.time(15, 39)
-    stock_minute_max_symbols: int = 60
-    eod_minute_resweeps: int = Field(default=1, ge=0, le=3)
     idle_sleep_cap_s: float = 5.0
     # Host-wide KIS pacing reservation lead for snapshot collection (standard work).
     rest_max_lead_s: float = Field(default=1.0, gt=0)
@@ -769,8 +767,6 @@ class SnapshotSettings(BaseSettings):
             raise ValueError("index_minute_interval_s must be in (0, 5400] seconds")
         if self.news_max_pages < 1:
             raise ValueError("news_max_pages must be >= 1")
-        if self.stock_minute_max_symbols < 0:
-            raise ValueError("stock_minute_max_symbols must be >= 0")
         if self.rest_rate_per_s <= 0:
             raise ValueError("rest_rate_per_s must be positive")
         if self.idle_sleep_cap_s <= 0:
