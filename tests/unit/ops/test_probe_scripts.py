@@ -948,6 +948,8 @@ def test_c5_news_title_uses_same_weekday_baseline(tmp_path: Path) -> None:
         _write_parquet(news / f"dt={day}.parquet", rows, footer_rows=rows)
     for day, rows in (("2026-12-03", 5300), ("2026-12-07", 5900), ("2026-12-08", 5600), ("2026-12-09", 5500), ("2026-12-10", 5300)):
         _write_parquet(news / f"dt={day}.parquet", rows, footer_rows=rows)
+    (tmp_path / "app" / "data" / "calendar").mkdir(parents=True)
+    (tmp_path / "app" / "data" / "calendar" / "dt=2026-12-11.json").write_text("{}", encoding="utf-8")
     out = _run_q4_c5(tmp_path, "2026-12-11")
     c5 = [line for line in out.splitlines() if line.startswith("C5 ") and "kind=news_title" in line]
     assert len(c5) == 1
@@ -1013,3 +1015,44 @@ def test_q4_l1_local_lines(tmp_path: Path) -> None:
     assert any(
         line.startswith(f"Q4 WARN part=l1_local/{part} loss=") for line in out.splitlines()
     )
+
+
+_CLOSED_DAY = "2026-11-23"  # Monday absent from the fixture calendar
+
+
+def _closed_day_lines(tmp_path: Path) -> list[str]:
+    _data, env = _eod_fixture(tmp_path)
+    env["D"] = _CLOSED_DAY
+    result = _run_eod(env)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+def test_closed_day_runs_storage_checks(tmp_path: Path) -> None:
+    lines = _closed_day_lines(tmp_path)
+    for prefix in ("B6 ", "Q2 ", "B4 ", "B5 "):
+        assert any(line.startswith(prefix) for line in lines), prefix
+    assert not any(line.startswith(tuple(f"C{n} FAIL" for n in (2, 3, 4, 5))) for line in lines)
+
+
+def test_closed_day_marks_session_rows_skip(tmp_path: Path) -> None:
+    lines = _closed_day_lines(tmp_path)
+    for sid in ("C3", "C4", "C2", "C5"):
+        assert lines.count(f"{sid} SKIP(holiday)") == 1, sid
+
+
+def test_container_c5_skipped_on_closed_day(tmp_path: Path) -> None:
+    news = tmp_path / "app" / "data" / "l1" / "snapshot" / "news_title"
+    _write_parquet(news / "dt=2026-12-09.parquet", 5000, footer_rows=5000)
+    out = _run_q4_c5(tmp_path, "2026-12-10")
+    lines = out.splitlines()
+    assert lines.count("C5 SKIP(holiday)") == 1
+    assert not any(line.startswith("C5 FAIL") for line in lines)
+    assert not any(line.startswith("C5 ") and "kind=" in line for line in lines)
+
+
+def test_container_c5_guarded_by_session_day() -> None:
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert 'session_day: bool = os.path.exists(f"/app/data/calendar/dt={D}.json")' in body
+    assert 'for k in (sorted(glob.glob("/app/data/l1/snapshot/*")) if session_day else []):' in body
+    assert "if session_day and os.path.exists(rd_path):" in body

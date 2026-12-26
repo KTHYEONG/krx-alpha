@@ -101,7 +101,8 @@ def skip_reason(g: str) -> str | None:
     if g == "kis/nxt/regular" and legacy_shifted(D): return "shifted_legacy"
     return None
 print("R8 " + ("SKIP(holiday)" if not biz else f"SKIP(no_premarket_next_day) pool={N}" if nxt_pre_scheduled(N) is False and not u else (f"{'PASS' if u and len(u['candidates']) == u['selected_count'] == min(u['capacity'], u['eligible_count']) else 'FAIL'} pool={N} n={len(u['candidates']) if u else 'MISSING'} generated={u['generated_at'][:16] if u else '-'}")))
-if not biz: sys.exit(0)
+# retired writer: its leftover directory is ignored, not counted or reported missing
+RETIRED_KINDS = {"stock_minute_bar"}
 # C3 manifests and C4 universe consistency
 def acked(m): return {(a["symbol"], a["tr_id"]) for a in m["subscription_acks"] if a.get("accepted")}
 cand = jl("candidates.json") or {"candidates": [], "rev": None}; cs = {c["symbol"] for c in cand["candidates"]}
@@ -120,62 +121,63 @@ def planned(g: str, day: str, tr: str | None = None) -> bool:
     if g == "db/krx/regular" and tr is not None: return tr in db_planned_trs(day)
     ms = manifests_by_group(day)
     return g not in ms or any(os.path.exists(p) for p in ms[g])
-syms = {}
-for g, fs in groups.items():
-    ms = [(p, jl(p)) for p in fs]; ms = [(p, m) for p, m in ms if m]
-    if not ms and (r := skip_reason(g)): print(f"C3 SKIP({r}) group={g}"); syms[g] = set(); continue
-    if not ms: print(f"C3 FAIL group={g} manifest=MISSING"); syms[g] = set(); continue
-    bad = []; un = 0; gapmax = 0.0; vgap = 0.0; off = 0.0; boots = 0; late = 0.0; own = 0
-    for p, m in ms:
-        shard_no = int(m_.group(1)) if (m_ := re.search(r"shard-(\d+)\.json$", p)) else 0
-        a = acked(m); pl = {(x["symbol"], x["tr_id"]) for x in m.get("planned_pairs") or []}
-        un += len(pl - a); boots = max(boots, len(m["boots"])); off = max(off, abs(m["clock_offset_ns"]) / 1e6)
-        for x in m["gaps"]:
-            s0, s1 = x["gap_start_ns"] / 1e9, x["gap_end_ns"] / 1e9
-            if g == "ls/krx/regular" and not overlaps_peer(s0, s1, peer):
-                if stalled_inside(s0, s1, stalls.get(shard_no, [])): own += 1; gapmax = max(gapmax, s1 - s0)
-                else: vgap = max(vgap, s1 - s0)
-            else: gapmax = max(gapmax, s1 - s0)
-        if m.get("degraded_reason"): bad.append(f"{os.path.basename(p)}:degraded={m['degraded_reason']}")
-        if m.get("expected_close_ns") and m.get("writer_closed_at_ns"): late = max(late, (m["writer_closed_at_ns"] - m["expected_close_ns"]) / 1e9)
-        elif g != "ls/krx/regular" and not m.get("writer_closed_at_ns"): bad.append(f"{os.path.basename(p)}:not_closed")
-    syms[g] = {s for _, m in ms for s, _ in acked(m)}
-    if g == "ls/krx/regular" and ms[0][1].get("candidates_rev") == cand.get("rev") and syms[g] != cs: bad.append(f"acked_syms!=candidates({len(syms[g])}/{len(cs)})")
-    v = "FAIL" if bad or un or off >= CLOCK_FAIL_MS else ("WARN" if off >= CLOCK_WARN_MS or boots > 1 or gapmax > 30 or vgap > VENDOR_GAP_MAX_S or late > (130 if g in ("kis/krx/regular", "kis/nxt/regular") else 10) else "PASS")
-    print(f"C3 {v} group={g} files={len(ms)} acked_syms={len(syms[g])} unacked={un} boots={boots} max_gap_s={gapmax:.1f} vendor_gap_s={vgap:.1f} own_stall_gaps={own} clock_ms={off:.3f} close_late_s={late:.1f} issues={bad or '-'}")
-for venue, suf in (("krx", ""), ("nxt", ".nxt")):
-    u = jl(f"universe/aftermarket/{D}{suf}.json"); g = f"kis/{venue}/{'krx_after' if venue == 'krx' else 'nxt_after'}"
-    if not u: print(f"C4 FAIL universe=aftermarket{suf or '.krx'} MISSING"); continue
-    s = [c["symbol"] for c in u["candidates"]]; plan = {x["symbol"] for p in groups[g] for x in (jl(p) or {}).get("planned_pairs", [])}
-    ok = len(s) == len(set(s)) == u["selected_count"] == min(u["capacity"], u["eligible_count"]) and plan == set(s) and syms.get(g) == plan
-    print(f"C4 {'PASS' if ok else 'FAIL'} universe=aftermarket{suf or '.krx'} n={len(s)} want={min(u['capacity'], u['eligible_count'])} planned_eq={plan == set(s)} acked_eq={syms.get(g) == plan} generated={u['generated_at'][11:16]}")
-pm = jl(f"universe/premarket/{D}.json")
-print("C4 SKIP(no_premarket) universe=premarket" if nxt_pre_scheduled(D) is False and not pm else f"C4 {'PASS' if pm and {c['symbol'] for c in pm['candidates']} == syms['kis/nxt/nxt_pre'] else 'FAIL'} universe=premarket n={len(pm['candidates']) if pm else 'MISSING'} acked={len(syms['kis/nxt/nxt_pre'])}")
-# C2 L0 hour coverage and size vs trailing local days (per acked symbol)
-H = {"ls/krx/regular": range(9, 20), "kis/krx/regular": range(9, 16), "kis/krx/krx_after": range(16, 20), "kis/nxt/nxt_after": range(16, 20), "kis/nxt/nxt_pre": [8], "kis/nxt/regular": range(9, 15)}
-def nsym(g, d):
-    fs = [x.replace(D, d) for x in groups[g]] if g in ("ls/krx/regular", "kis/nxt/nxt_pre") else glob.glob(groups[g][0].rsplit(".shard", 1)[0].replace(D, d) + ".shard-*.json") if groups.get(g) else []
-    return len({s for p in fs if (m := jl(p)) for s, _ in acked(m)}) or None
-for sdir in sorted(glob.glob("l0/*/*/*/*")):
-    g = "/".join(sdir.split("/")[1:4]); fs = glob.glob(f"{sdir}/dt={D}/*.zst")
-    hrs = {int(os.path.basename(x)[:2]) for x in fs}; miss = sorted(set(H.get(g, [])) - hrs); zero = sum(os.path.getsize(x) == 0 for x in fs)
-    mb = sum(map(os.path.getsize, fs)) / 1e6
-    sk = skip_reason(g)
-    tr = sdir.rsplit("/", 1)[1]
-    v = "SKIP(not_planned)" if g == "db/krx/regular" and tr not in db_planned_trs(D) else f"SKIP({sk})" if not fs and sk else "FAIL" if not fs or miss or zero else "PASS"
-    print(f"C2 {v} stream={sdir[3:]} files={len(fs)} missing_hours={miss or '-'} zero={zero} mb={mb:.1f} acked={nsym(g, D) or 0}")
-# C5 snapshot presence + run summary (row thresholds in Q container part)
-# retired writer: its leftover directory is ignored, not counted or reported missing
-RETIRED_KINDS = {"stock_minute_bar"}
-kinds = sorted(k for k in (os.path.basename(p) for p in glob.glob("l1/snapshot/*")) if k not in RETIRED_KINDS)
-def _snap_present(k): return os.path.exists(f"l1/snapshot/{k}/dt={D}.parquet") or (k == "investor_estimate" and os.path.exists(f"l1/snapshot/investor_estimate_market/dt={D}.parquet"))
-miss = [k for k in kinds if not _snap_present(k)]
-sm = [l for l in L if "stage=snapshot_summary" in l and (t := ts(l)) and t.date() == Dd]; ex = [l for l in L if "stage=snapshot_expired" in l and (t := ts(l)) and t.date() == Dd]
-late_exp = [l for l in ex if ts(l).strftime("%H%M") > "0830"]; s = sm[-1] if sm else ""
-v = "UNKNOWN" if not cover else "FAIL" if miss or not sm or f(s, "failed_jobs") != "0" or late_exp or f(s, "missed") not in ("-", "0") else ("WARN" if int(f(s, "expired") if f(s, "expired") != "-" else 0) > 45 else "PASS")
-print(f"C5 {v} kinds={len(kinds) - len(miss)}/{len(kinds)} missing={miss or '-'} executed={f(s, 'executed')} expired={f(s, 'expired')} missed={f(s, 'missed')} failed_jobs={f(s, 'failed_jobs')} expired_after_0830={len(late_exp)} no_success={sum('status=NO_SUCCESS' in l for l in L)} store_fail={sum('STORE_FAIL' in l for l in L)} dq_fail={sum('snapshot_dq' in l and 'status=FAIL' in l for l in L)}")
-mj = [m[1] for l in L if "stage=snapshot_missed" in l and (t := ts(l)) and t.date() == Dd and (m := re.search(r"job=(\S+)", l))]
-if mj: print(f"C5S INFO missed_jobs={','.join(mj[:8])}")
+if not biz:
+    for sid in ("C3", "C4", "C2", "C5"): print(f"{sid} SKIP(holiday)")
+else:
+    syms = {}
+    for g, fs in groups.items():
+        ms = [(p, jl(p)) for p in fs]; ms = [(p, m) for p, m in ms if m]
+        if not ms and (r := skip_reason(g)): print(f"C3 SKIP({r}) group={g}"); syms[g] = set(); continue
+        if not ms: print(f"C3 FAIL group={g} manifest=MISSING"); syms[g] = set(); continue
+        bad = []; un = 0; gapmax = 0.0; vgap = 0.0; off = 0.0; boots = 0; late = 0.0; own = 0
+        for p, m in ms:
+            shard_no = int(m_.group(1)) if (m_ := re.search(r"shard-(\d+)\.json$", p)) else 0
+            a = acked(m); pl = {(x["symbol"], x["tr_id"]) for x in m.get("planned_pairs") or []}
+            un += len(pl - a); boots = max(boots, len(m["boots"])); off = max(off, abs(m["clock_offset_ns"]) / 1e6)
+            for x in m["gaps"]:
+                s0, s1 = x["gap_start_ns"] / 1e9, x["gap_end_ns"] / 1e9
+                if g == "ls/krx/regular" and not overlaps_peer(s0, s1, peer):
+                    if stalled_inside(s0, s1, stalls.get(shard_no, [])): own += 1; gapmax = max(gapmax, s1 - s0)
+                    else: vgap = max(vgap, s1 - s0)
+                else: gapmax = max(gapmax, s1 - s0)
+            if m.get("degraded_reason"): bad.append(f"{os.path.basename(p)}:degraded={m['degraded_reason']}")
+            if m.get("expected_close_ns") and m.get("writer_closed_at_ns"): late = max(late, (m["writer_closed_at_ns"] - m["expected_close_ns"]) / 1e9)
+            elif g != "ls/krx/regular" and not m.get("writer_closed_at_ns"): bad.append(f"{os.path.basename(p)}:not_closed")
+        syms[g] = {s for _, m in ms for s, _ in acked(m)}
+        if g == "ls/krx/regular" and ms[0][1].get("candidates_rev") == cand.get("rev") and syms[g] != cs: bad.append(f"acked_syms!=candidates({len(syms[g])}/{len(cs)})")
+        v = "FAIL" if bad or un or off >= CLOCK_FAIL_MS else ("WARN" if off >= CLOCK_WARN_MS or boots > 1 or gapmax > 30 or vgap > VENDOR_GAP_MAX_S or late > (130 if g in ("kis/krx/regular", "kis/nxt/regular") else 10) else "PASS")
+        print(f"C3 {v} group={g} files={len(ms)} acked_syms={len(syms[g])} unacked={un} boots={boots} max_gap_s={gapmax:.1f} vendor_gap_s={vgap:.1f} own_stall_gaps={own} clock_ms={off:.3f} close_late_s={late:.1f} issues={bad or '-'}")
+    for venue, suf in (("krx", ""), ("nxt", ".nxt")):
+        u = jl(f"universe/aftermarket/{D}{suf}.json"); g = f"kis/{venue}/{'krx_after' if venue == 'krx' else 'nxt_after'}"
+        if not u: print(f"C4 FAIL universe=aftermarket{suf or '.krx'} MISSING"); continue
+        s = [c["symbol"] for c in u["candidates"]]; plan = {x["symbol"] for p in groups[g] for x in (jl(p) or {}).get("planned_pairs", [])}
+        ok = len(s) == len(set(s)) == u["selected_count"] == min(u["capacity"], u["eligible_count"]) and plan == set(s) and syms.get(g) == plan
+        print(f"C4 {'PASS' if ok else 'FAIL'} universe=aftermarket{suf or '.krx'} n={len(s)} want={min(u['capacity'], u['eligible_count'])} planned_eq={plan == set(s)} acked_eq={syms.get(g) == plan} generated={u['generated_at'][11:16]}")
+    pm = jl(f"universe/premarket/{D}.json")
+    print("C4 SKIP(no_premarket) universe=premarket" if nxt_pre_scheduled(D) is False and not pm else f"C4 {'PASS' if pm and {c['symbol'] for c in pm['candidates']} == syms['kis/nxt/nxt_pre'] else 'FAIL'} universe=premarket n={len(pm['candidates']) if pm else 'MISSING'} acked={len(syms['kis/nxt/nxt_pre'])}")
+    # C2 L0 hour coverage and size vs trailing local days (per acked symbol)
+    H = {"ls/krx/regular": range(9, 20), "kis/krx/regular": range(9, 16), "kis/krx/krx_after": range(16, 20), "kis/nxt/nxt_after": range(16, 20), "kis/nxt/nxt_pre": [8], "kis/nxt/regular": range(9, 15)}
+    def nsym(g, d):
+        fs = [x.replace(D, d) for x in groups[g]] if g in ("ls/krx/regular", "kis/nxt/nxt_pre") else glob.glob(groups[g][0].rsplit(".shard", 1)[0].replace(D, d) + ".shard-*.json") if groups.get(g) else []
+        return len({s for p in fs if (m := jl(p)) for s, _ in acked(m)}) or None
+    for sdir in sorted(glob.glob("l0/*/*/*/*")):
+        g = "/".join(sdir.split("/")[1:4]); fs = glob.glob(f"{sdir}/dt={D}/*.zst")
+        hrs = {int(os.path.basename(x)[:2]) for x in fs}; miss = sorted(set(H.get(g, [])) - hrs); zero = sum(os.path.getsize(x) == 0 for x in fs)
+        mb = sum(map(os.path.getsize, fs)) / 1e6
+        sk = skip_reason(g)
+        tr = sdir.rsplit("/", 1)[1]
+        v = "SKIP(not_planned)" if g == "db/krx/regular" and tr not in db_planned_trs(D) else f"SKIP({sk})" if not fs and sk else "FAIL" if not fs or miss or zero else "PASS"
+        print(f"C2 {v} stream={sdir[3:]} files={len(fs)} missing_hours={miss or '-'} zero={zero} mb={mb:.1f} acked={nsym(g, D) or 0}")
+    # C5 snapshot presence + run summary (row thresholds in Q container part)
+    kinds = sorted(k for k in (os.path.basename(p) for p in glob.glob("l1/snapshot/*")) if k not in RETIRED_KINDS)
+    def _snap_present(k): return os.path.exists(f"l1/snapshot/{k}/dt={D}.parquet") or (k == "investor_estimate" and os.path.exists(f"l1/snapshot/investor_estimate_market/dt={D}.parquet"))
+    miss = [k for k in kinds if not _snap_present(k)]
+    sm = [l for l in L if "stage=snapshot_summary" in l and (t := ts(l)) and t.date() == Dd]; ex = [l for l in L if "stage=snapshot_expired" in l and (t := ts(l)) and t.date() == Dd]
+    late_exp = [l for l in ex if ts(l).strftime("%H%M") > "0830"]; s = sm[-1] if sm else ""
+    v = "UNKNOWN" if not cover else "FAIL" if miss or not sm or f(s, "failed_jobs") != "0" or late_exp or f(s, "missed") not in ("-", "0") else ("WARN" if int(f(s, "expired") if f(s, "expired") != "-" else 0) > 45 else "PASS")
+    print(f"C5 {v} kinds={len(kinds) - len(miss)}/{len(kinds)} missing={miss or '-'} executed={f(s, 'executed')} expired={f(s, 'expired')} missed={f(s, 'missed')} failed_jobs={f(s, 'failed_jobs')} expired_after_0830={len(late_exp)} no_success={sum('status=NO_SUCCESS' in l for l in L)} store_fail={sum('STORE_FAIL' in l for l in L)} dq_fail={sum('snapshot_dq' in l and 'status=FAIL' in l for l in L)}")
+    mj = [m[1] for l in L if "stage=snapshot_missed" in l and (t := ts(l)) and t.date() == Dd and (m := re.search(r"job=(\S+)", l))]
+    if mj: print(f"C5S INFO missed_jobs={','.join(mj[:8])}")
 # B6 retention + Q2 L1 lag rule
 _l0d = sorted({x.split("dt=")[1] for x in glob.glob("l0/*/*/*/*/dt=*") if x.split("dt=")[1] < D}, reverse=True)
 cut = _l0d[2] if len(_l0d) >= 3 else (Dd - dt.timedelta(days=3)).isoformat(); dg = {}
@@ -262,6 +264,7 @@ _l0d = sorted({x.split("dt=")[1] for x in glob.glob("/app/data/l0/*/*/*/*/dt=*")
 l1_cut = _l0d[2] if len(_l0d) >= 3 else (dt.date.fromisoformat(D) - dt.timedelta(days=3)).isoformat()
 F = max((x[-15:-5] for x in glob.glob("/app/data/calendar/dt=*.json") if x[-15:-5] < l1_cut), default=None)
 eod_day = dt.date.fromisoformat(D).weekday() < 5
+session_day: bool = os.path.exists(f"/app/data/calendar/dt={D}.json")
 def _dq_items(v):
     return ",".join(v) if v else "-"
 def _dq_map(m, keys):
@@ -328,7 +331,8 @@ for mf in [f"/app/data/manifest/{D}.json", *sorted(glob.glob(f"/app/data/manifes
     except OSError: pass
 # retired writer: its leftover directory is ignored, not counted or reported missing
 RETIRED_KINDS = {"stock_minute_bar"}
-for k in sorted(glob.glob("/app/data/l1/snapshot/*")):
+if not session_day: print("C5 SKIP(holiday)")
+for k in (sorted(glob.glob("/app/data/l1/snapshot/*")) if session_day else []):
     kind = os.path.basename(k); f = f"{k}/dt={D}.parquet"; baseline = "last5"
     if kind in RETIRED_KINDS: continue
     if not os.path.exists(f):
@@ -366,9 +370,9 @@ try:
     from src.core.session_anchors import resolve_session_anchors
     from src.marketdata.snapshot_plan import SnapshotJobKind, build_session_jobs, shift_snapshot_settings, uncovered_jobs
 except ImportError:
-    print("C5 UNKNOWN kind=ranking_due reason=image_lacks_uncovered_jobs")
+    if session_day: print("C5 UNKNOWN kind=ranking_due reason=image_lacks_uncovered_jobs")
 else:
-    if os.path.exists(rd_path):  # a missing partition is already a FAIL in the loop above
+    if session_day and os.path.exists(rd_path):  # a missing partition is already a FAIL in the loop above
         rd_day = dt.date.fromisoformat(D); kst = ZoneInfo("Asia/Seoul")
         rd_settings = shift_snapshot_settings(SnapshotSettings(), resolve_session_anchors(DataPaths(pathlib.Path("/app/data")).session_calendar_dir, rd_day))
         rd_jobs = [j for j in build_session_jobs(rd_settings, rd_day) if j.kind is SnapshotJobKind.RANKING]
