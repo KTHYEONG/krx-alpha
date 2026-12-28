@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Final, Protocol, runtime_checkable
 
 from src.core.errors import KrxAlphaError
 
@@ -18,6 +18,9 @@ __all__ = [
     "VendorAuthRejected",
     "VendorDisconnected",
 ]
+
+
+CONNECT_STEP_TIMEOUT_S: Final[float] = 10.0
 
 
 class MarketVenue(StrEnum):

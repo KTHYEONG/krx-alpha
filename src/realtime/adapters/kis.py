@@ -12,6 +12,7 @@ from typing import Any
 import aiohttp
 
 from src.realtime.contracts import (
+    CONNECT_STEP_TIMEOUT_S,
     L0Frame,
     MarketVenue,
     VendorAck,
@@ -116,20 +117,22 @@ class KisRealtimeAdapter:
             await self._lease.acquire()
         phase = "approval"
         try:
-            async with self._http.post(
-                KIS_APPROVAL_URL,
-                json={"grant_type": "client_credentials", "appkey": self._app_key, "secretkey": self._app_secret},
-            ) as resp:
-                data = await resp.json()
-                status = getattr(resp, "status", 200)
-                if status != 200:
-                    raise VendorAuthRejected(_auth_rejected_reason(status, data))
-                approval = data.get("approval_key") if isinstance(data, dict) else None
-                if not approval:
-                    raise VendorAuthRejected(f"auth_rejected:{status}:no_approval_key")
-                self._approval_key = str(approval)
+            async with asyncio.timeout(CONNECT_STEP_TIMEOUT_S):
+                async with self._http.post(
+                    KIS_APPROVAL_URL,
+                    json={"grant_type": "client_credentials", "appkey": self._app_key, "secretkey": self._app_secret},
+                ) as resp:
+                    data = await resp.json()
+                    status = getattr(resp, "status", 200)
+                    if status != 200:
+                        raise VendorAuthRejected(_auth_rejected_reason(status, data))
+                    approval = data.get("approval_key") if isinstance(data, dict) else None
+                    if not approval:
+                        raise VendorAuthRejected(f"auth_rejected:{status}:no_approval_key")
+                    self._approval_key = str(approval)
             phase = "ws"
-            self._ws = await self._http.ws_connect(KIS_WS_URL)
+            async with asyncio.timeout(CONNECT_STEP_TIMEOUT_S):
+                self._ws = await self._http.ws_connect(KIS_WS_URL)
         except (VendorAuthRejected, VendorDisconnected):
             raise
         except (aiohttp.ClientError, TimeoutError, OSError, ValueError) as exc:

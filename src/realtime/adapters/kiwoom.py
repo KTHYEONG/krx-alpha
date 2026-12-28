@@ -12,6 +12,7 @@ from typing import Any, Final
 import aiohttp
 
 from src.realtime.contracts import (
+    CONNECT_STEP_TIMEOUT_S,
     L0Frame,
     MarketSession,
     MarketVenue,
@@ -182,9 +183,10 @@ class KiwoomRealtimeAdapter:
                 raise VendorDisconnected(f"token_store_failed:{type(exc).__name__}") from exc
             raise VendorDisconnected(f"connect_failed:{type(exc).__name__}") from exc
         try:
-            self._ws = await self._http.ws_connect(
-                self._ws_url, headers={"User-Agent": self._user_agent}, compress=0, heartbeat=None
-            )
+            async with asyncio.timeout(CONNECT_STEP_TIMEOUT_S):
+                self._ws = await self._http.ws_connect(
+                    self._ws_url, headers={"User-Agent": self._user_agent}, compress=0, heartbeat=None
+                )
         except (aiohttp.ClientError, OSError, ValueError) as exc:
             raise VendorDisconnected(f"connect_failed:{type(exc).__name__}") from exc
         self._seq = 0

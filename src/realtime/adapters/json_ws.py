@@ -22,7 +22,7 @@ from deploy.shared.host_broker_contract import (
 from src.marketdata.host_token_store import AsyncRotatingTokenStore, TokenStoreFailureError
 from src.marketdata.toss_token_store import IssuedToken as TossIssuedToken
 from src.marketdata.toss_token_store import TokenStoreLockTimeout, TossTokenStore
-from src.realtime.contracts import L0Frame, VendorAck, VendorAuthRejected, VendorDisconnected
+from src.realtime.contracts import CONNECT_STEP_TIMEOUT_S, L0Frame, VendorAck, VendorAuthRejected, VendorDisconnected
 
 LOCAL_REJECT_PREFIX = "local:"
 
@@ -194,24 +194,25 @@ class JsonWsOAuthAdapter(ABC):
 
     async def _issue_token(self) -> IssuedToken:
         try:
-            async with self._http.post(
-                self._token_url,
-                data={
-                    "grant_type": "client_credentials",
-                    "appkey": self._app_key,
-                    "appsecretkey": self._app_secret,
-                    "scope": "oob",
-                },
-            ) as resp:
-                data = await resp.json()
-                if not isinstance(data, dict):
-                    raise VendorDisconnected("connect_failed:token_response_not_object")
-                status = getattr(resp, "status", None)
-                if "access_token" not in data:
-                    exc = self._token_failure(status, str(data.get("error_code", "")))
-                    if exc is not None:
-                        raise exc
-                token = str(data["access_token"])
+            async with asyncio.timeout(CONNECT_STEP_TIMEOUT_S):
+                async with self._http.post(
+                    self._token_url,
+                    data={
+                        "grant_type": "client_credentials",
+                        "appkey": self._app_key,
+                        "appsecretkey": self._app_secret,
+                        "scope": "oob",
+                    },
+                ) as resp:
+                    data = await resp.json()
+                    if not isinstance(data, dict):
+                        raise VendorDisconnected("connect_failed:token_response_not_object")
+                    status = getattr(resp, "status", None)
+                    if "access_token" not in data:
+                        exc = self._token_failure(status, str(data.get("error_code", "")))
+                        if exc is not None:
+                            raise exc
+                    token = str(data["access_token"])
         except (VendorAuthRejected, VendorDisconnected):
             raise
         except (TimeoutError, aiohttp.ClientError, ValueError, KeyError, OSError) as exc:
@@ -239,7 +240,8 @@ class JsonWsOAuthAdapter(ABC):
             raise VendorDisconnected(f"token_store_failed:{type(exc).__name__}") from exc
         self._token = token
         try:
-            self._ws = await (self._http.ws_connect(self._ws_url, heartbeat=self._heartbeat_s)).__aenter__()
+            async with asyncio.timeout(CONNECT_STEP_TIMEOUT_S):
+                self._ws = await (self._http.ws_connect(self._ws_url, heartbeat=self._heartbeat_s)).__aenter__()
         except VendorAuthRejected:
             if not self.REPLACE_TOKEN_ON_WS_AUTH_REJECT:
                 raise

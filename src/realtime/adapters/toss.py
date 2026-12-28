@@ -16,6 +16,7 @@ import aiohttp
 from src.marketdata.toss_auth import is_invalid_token_envelope
 from src.marketdata.toss_token_store import IssuedToken, TokenStoreLockTimeout, TossTokenStore
 from src.realtime.contracts import (
+    CONNECT_STEP_TIMEOUT_S,
     L0Frame,
     MarketSession,
     MarketVenue,
@@ -133,9 +134,10 @@ class TossRealtimeAdapter:
         except (TokenStoreLockTimeout, OSError) as exc:
             raise VendorDisconnected(f"token_store_failed:{type(exc).__name__}") from exc
         try:
-            self._ws = await self._http.ws_connect(
-                self._ws_url, headers={"Authorization": f"Bearer {token}"}, heartbeat=None, max_msg_size=0
-            )
+            async with asyncio.timeout(CONNECT_STEP_TIMEOUT_S):
+                self._ws = await self._http.ws_connect(
+                    self._ws_url, headers={"Authorization": f"Bearer {token}"}, heartbeat=None, max_msg_size=0
+                )
         except aiohttp.WSServerHandshakeError as exc:
             if exc.status in (401, 403):
                 await self._replace_rejected(token)

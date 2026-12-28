@@ -338,7 +338,13 @@ for k in (sorted(glob.glob("/app/data/l1/snapshot/*")) if session_day else []):
     if not os.path.exists(f):
         if kind == "investor_estimate" and os.path.exists(f"/app/data/l1/snapshot/investor_estimate_market/dt={D}.parquet"): continue  # c080e73: per-symbol file retired, market sweep owns it
         print(f"C5 FAIL kind={kind} MISSING"); continue
-    df = pl.read_parquet(f, columns=[x for x in ("symbol", "session_date", "observed_at_ns") if x in pq.read_schema(f).names]); n = df.height
+    cols = ("symbol", "session_date", "observed_at_ns") + (("bar_time",) if kind == "index_minute_bar" else ())
+    df = pl.read_parquet(f, columns=[x for x in cols if x in pq.read_schema(f).names])
+    if "bar_time" in df.columns:  # vendor bars outside the day's session are not counted; hours shift on some days (CSAT, first session of the year)
+        cal_day = json.load(open(f"/app/data/calendar/dt={D}.json"))
+        lo_t, hi_t = (cal_day.get(k, d).replace(":", "") for k, d in (("regular_open", "09:00:00"), ("regular_close", "15:30:00")))
+        df = df.filter(pl.col("bar_time").is_between(pl.lit(lo_t), pl.lit(hi_t)))
+    n = df.height
     # foreign-incorporated issuers (code prefix 9) never return program-trade rows (0 of 19 symbol-days 11-07..12-07)
     if kind in PER: exp, lo = PER[kind][0] * sum(1 for s in plan if not (kind == "program_trade" and s.startswith("9"))), PER[kind][1]
     elif kind in FIX: exp, lo = FIX[kind]

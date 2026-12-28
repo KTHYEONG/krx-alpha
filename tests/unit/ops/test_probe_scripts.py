@@ -1056,3 +1056,11 @@ def test_container_c5_guarded_by_session_day() -> None:
     assert 'session_day: bool = os.path.exists(f"/app/data/calendar/dt={D}.json")' in body
     assert 'for k in (sorted(glob.glob("/app/data/l1/snapshot/*")) if session_day else []):' in body
     assert "if session_day and os.path.exists(rd_path):" in body
+
+
+def test_p_eod_index_bars_after_close_are_not_counted() -> None:
+    # 2026-12-28: vendor post-close index bars (15:31/15:32) pushed C5 index_minute_bar to 1177/1173.
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert '("bar_time",) if kind == "index_minute_bar"' in body
+    assert '("regular_open", "09:00:00"), ("regular_close", "15:30:00")' in body  # shifted days must not be cut at 15:30
+    assert 'df.filter(pl.col("bar_time").is_between(pl.lit(lo_t), pl.lit(hi_t)))' in body

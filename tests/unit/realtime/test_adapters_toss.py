@@ -339,7 +339,7 @@ def test_real_store_without_shared_token_never_issues(tmp_path) -> None:
     store = TossTokenStore(toss_token_path(tmp_path, "app-key"))
     adapter = TossRealtimeAdapter(http=FakeHTTP(), token_store=store)
     with pytest.raises(VendorDisconnected, match="token_unavailable"):
-        asyncio.run(adapter.connect())
+        asyncio.run(asyncio.wait_for(adapter.connect(), 5.0))
     assert store.read() is None
 
 
@@ -373,3 +373,17 @@ def test_real_sample_frames_parse() -> None:
         assert (await adapter.recv()).exchange_event_time == "094524"
 
     asyncio.run(run())
+
+
+class _HangingWSHTTP(FakeHTTP):
+    async def ws_connect(self, url: str, **kwargs: Any) -> FakeWS:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+def test_toss_handshake_hang_times_out_as_disconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("src.realtime.adapters.toss.CONNECT_STEP_TIMEOUT_S", 0.01)
+    adapter, _, _ = _adapter(http=_HangingWSHTTP())
+
+    with pytest.raises(VendorDisconnected, match="connect_failed:TimeoutError"):
+        asyncio.run(asyncio.wait_for(adapter.connect(), 5.0))

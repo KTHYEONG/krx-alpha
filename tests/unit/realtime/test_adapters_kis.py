@@ -466,7 +466,7 @@ def test_kis_connect_approval_post_network_error_disconnects() -> None:
             raise AssertionError("ws must not open")
 
     with pytest.raises(VendorDisconnected, match="connect_failed:ClientConnectorError:approval"):
-        asyncio.run(_kis_connect_adapter(Http()).connect())
+        asyncio.run(asyncio.wait_for(_kis_connect_adapter(Http()).connect(), 5.0))
 
 
 def test_kis_connect_ws_failure_disconnects_and_aclose_safe(tmp_path) -> None:
@@ -538,7 +538,7 @@ def test_kis_connect_approval_json_decode_error_disconnects() -> None:
             raise AssertionError("ws must not open")
 
     with pytest.raises(VendorDisconnected, match="connect_failed:ValueError"):
-        asyncio.run(_kis_connect_adapter(Http()).connect())
+        asyncio.run(asyncio.wait_for(_kis_connect_adapter(Http()).connect(), 5.0))
 
 
 def test_kis_connect_auth_rejection_unchanged() -> None:
@@ -1170,7 +1170,7 @@ def _approval_403(payload):
             raise AssertionError("ws must not open after auth rejection")
 
     with pytest.raises(VendorAuthRejected) as info:
-        asyncio.run(_kis_connect_adapter(Http()).connect())
+        asyncio.run(asyncio.wait_for(_kis_connect_adapter(Http()).connect(), 5.0))
     return str(info.value)
 
 
@@ -1182,3 +1182,67 @@ def test_kis_approval_403_without_or_with_bad_code_keeps_bare_reason() -> None:
     assert _approval_403({}) == "auth_rejected:403"
     assert _approval_403({"error_code": "has space"}) == "auth_rejected:403"
     assert _approval_403([{"error_code": "EGW00103"}]) == "auth_rejected:403"
+
+
+class _HangingCtx:
+    async def __aenter__(self):
+        import asyncio
+
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *a):
+        return False
+
+
+def test_kis_connect_approval_hang_times_out_as_disconnect(monkeypatch) -> None:
+    import asyncio
+
+    import pytest
+
+    from src.realtime.contracts import VendorDisconnected
+
+    monkeypatch.setattr("src.realtime.adapters.kis.CONNECT_STEP_TIMEOUT_S", 0.01)
+
+    class Http:
+        def post(self, *a, **k):
+            return _HangingCtx()
+
+        async def ws_connect(self, *a):
+            raise AssertionError("ws must not open")
+
+    with pytest.raises(VendorDisconnected, match="connect_failed:TimeoutError:approval"):
+        asyncio.run(asyncio.wait_for(_kis_connect_adapter(Http()).connect(), 5.0))
+
+
+def test_kis_connect_ws_hang_times_out_as_disconnect(monkeypatch) -> None:
+    import asyncio
+
+    import pytest
+
+    from src.realtime.contracts import VendorDisconnected
+
+    monkeypatch.setattr("src.realtime.adapters.kis.CONNECT_STEP_TIMEOUT_S", 0.01)
+
+    class Response:
+        status = 200
+
+        async def json(self):
+            return {"approval_key": "approved"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class Http:
+        def post(self, *a, **k):
+            return Response()
+
+        async def ws_connect(self, *a):
+            import asyncio
+
+            await asyncio.Event().wait()
+
+    with pytest.raises(VendorDisconnected, match="connect_failed:TimeoutError:ws"):
+        asyncio.run(asyncio.wait_for(_kis_connect_adapter(Http()).connect(), 5.0))

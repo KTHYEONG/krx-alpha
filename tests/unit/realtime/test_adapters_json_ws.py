@@ -291,3 +291,48 @@ def test_db_ws_auth_rejection_preserves_error_without_rotating_token(tmp_path) -
     assert caught.value is rejected
     assert adapter._token == "cached"
     replacement.assert_not_awaited()
+
+
+class _HangingCtx:
+    async def __aenter__(self):
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class _HangingWSHttp:
+    def __init__(self, *, hang_post: bool):
+        self._hang_post = hang_post
+
+    def post(self, url, **kw):
+        return _HangingCtx() if self._hang_post else _Resp()
+
+    def ws_connect(self, url, **kw):
+        return _HangingCtx()
+
+
+def test_ls_token_post_hang_times_out_as_disconnect(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("src.realtime.adapters.json_ws.CONNECT_STEP_TIMEOUT_S", 0.01)
+    ls = LsRealtimeAdapter(
+        app_key="k",
+        app_secret="s",
+        http=_HangingWSHttp(hang_post=True),
+        market_of={"005930": "KOSPI"},
+        token_store=TossTokenStore(ls_token_path(tmp_path, "k")),
+    )
+    with pytest.raises(VendorDisconnected, match="connect_failed:TimeoutError"):
+        asyncio.run(asyncio.wait_for(ls.connect(), 5.0))
+
+
+def test_ls_handshake_hang_times_out_as_disconnect(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("src.realtime.adapters.json_ws.CONNECT_STEP_TIMEOUT_S", 0.01)
+    ls = LsRealtimeAdapter(
+        app_key="k",
+        app_secret="s",
+        http=_HangingWSHttp(hang_post=False),
+        market_of={"005930": "KOSPI"},
+        token_store=TossTokenStore(ls_token_path(tmp_path, "k")),
+    )
+    with pytest.raises(VendorDisconnected, match="connect_failed:TimeoutError"):
+        asyncio.run(asyncio.wait_for(ls.connect(), 5.0))
