@@ -377,7 +377,7 @@ def test_tiered_rejects_bad_budget_and_ranks() -> None:
         )
     bad = UniverseTierSettings.model_construct(
         core_enabled=True, core_enter_rank=60, core_exit_rank=59,
-        core_warmup_sessions=2, follow_sessions=1,
+        core_warmup_sessions=2, follow_sessions=1, downside_enabled=False,
     )
     with pytest.raises(ValueError, match="core_exit_rank"):
         select_universe_tiered(frame, dt.date(2026, 3, 10), slot_budget=100, tiers=bad)

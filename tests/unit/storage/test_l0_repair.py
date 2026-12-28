@@ -46,7 +46,7 @@ def _write_audit(paths, day, vendor, doc):
     return target
 
 
-def test_repair_defaults_inert(monkeypatch) -> None:
+def test_repair_defaults_hold_and_job_on(monkeypatch) -> None:
     import os
 
     from src.core.config import RepairSettings
@@ -54,8 +54,8 @@ def test_repair_defaults_inert(monkeypatch) -> None:
     for name in [n for n in os.environ if n.startswith("KRX_ALPHA_REPAIR_")]:
         monkeypatch.delenv(name, raising=False)
     settings = RepairSettings()
-    assert settings.hold_enabled is False
-    assert settings.job_enabled is False
+    assert settings.hold_enabled is True
+    assert settings.job_enabled is True
     assert settings.merge_required is False
     assert set(settings.repair_vendors) <= set(settings.gate_vendors)
 

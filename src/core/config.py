@@ -523,7 +523,7 @@ class TickTapeBackfillSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="KRX_ALPHA_TICK_TAPE_", extra="ignore")
 
-    enabled: bool = False
+    enabled: bool = True
     rate_per_s: float = Field(default=2.0, gt=0, le=5.0)
     max_pages_per_run: int = Field(default=20000, ge=1)
     window_start_kst: dt.time = dt.time(23, 30)
@@ -550,7 +550,7 @@ class TickTapeOverflowSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="KRX_ALPHA_TICK_TAPE_C_", extra="ignore")
 
-    enabled: bool = False
+    enabled: bool = True
     max_symbols: int = Field(default=60, ge=0)
     deadline: dt.time = dt.time(4, 30)
 
@@ -686,7 +686,7 @@ class SnapshotSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="KRX_ALPHA_SNAPSHOT_", extra="ignore")
 
-    enabled: bool = False
+    enabled: bool = True
     kis_data_slot: str = "1"
     rest_rate_per_s: float = 18.0
     request_timeout_s: float = 5.0
@@ -1131,8 +1131,8 @@ class RepairSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="KRX_ALPHA_REPAIR_", extra="ignore")
 
-    hold_enabled: bool = False
-    job_enabled: bool = False
+    hold_enabled: bool = True
+    job_enabled: bool = True
     merge_required: bool = False
     hold_max_extra_days: int = Field(default=7, ge=0, le=10)
     gate_vendors: tuple[str, ...] = ("ls", "kis")
@@ -1208,12 +1208,12 @@ class UniverseTierSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="KRX_ALPHA_UNIVERSE_", extra="ignore")
 
-    core_enabled: bool = False
+    core_enabled: bool = True
     core_enter_rank: int = Field(default=60, ge=1)
     core_exit_rank: int = Field(default=75, ge=1)
     core_warmup_sessions: int = Field(default=20, ge=1)
     follow_sessions: int = Field(default=3, ge=0)
-    downside_enabled: bool = False
+    downside_enabled: bool = True
 
     @model_validator(mode="after")
     def check_core_rank_order(self) -> UniverseTierSettings:

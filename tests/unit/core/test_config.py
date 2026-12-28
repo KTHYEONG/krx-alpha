@@ -426,14 +426,14 @@ def _clear_snapshot_env(monkeypatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
-def test_snapshot_settings_defaults_are_valid_and_disabled(monkeypatch) -> None:
+def test_snapshot_settings_defaults_are_valid_and_enabled(monkeypatch) -> None:
     from src.core.config import SnapshotSettings
     from src.core.calendar import SessionSchedule
 
     _clear_snapshot_env(monkeypatch)
     settings = SnapshotSettings()
 
-    assert settings.enabled is False
+    assert settings.enabled is True
     assert settings.run_end < SessionSchedule().market_close
 
 
@@ -1292,7 +1292,7 @@ def test_regular_kis_capacity_branches_are_fail_closed() -> None:
     assert constructed.max_symbols == 0
 
 
-def test_repair_defaults_inert(monkeypatch) -> None:
+def test_repair_defaults_hold_and_job_on(monkeypatch) -> None:
     import os
 
     from src.core.config import RepairSettings
@@ -1300,8 +1300,8 @@ def test_repair_defaults_inert(monkeypatch) -> None:
     for name in [n for n in os.environ if n.startswith("KRX_ALPHA_REPAIR_")]:
         monkeypatch.delenv(name)
     settings = RepairSettings()
-    assert settings.hold_enabled is False
-    assert settings.job_enabled is False
+    assert settings.hold_enabled is True
+    assert settings.job_enabled is True
     assert settings.merge_required is False
     assert set(settings.repair_vendors) <= set(settings.gate_vendors)
 

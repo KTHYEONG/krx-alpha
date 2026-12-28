@@ -197,12 +197,12 @@ def test_layer_rank_registers_runtime_env_provisioning() -> None:
     assert LAYER_RANK["src/cli/provision_kis_keypool.py"] == 7
 
 
-def test_compose_enables_snapshot_collection() -> None:
+def test_compose_leaves_snapshot_collection_to_code_default() -> None:
     from pathlib import Path
 
     compose = Path("docker-compose.yml").read_text(encoding="utf-8")
 
-    assert "KRX_ALPHA_SNAPSHOT_ENABLED=true" in compose
+    assert "KRX_ALPHA_SNAPSHOT_ENABLED" not in compose
 
 
 def test_compose_research_universe_flags_resolve_within_ls_capacity() -> None:
@@ -221,8 +221,8 @@ def test_compose_research_universe_flags_resolve_within_ls_capacity() -> None:
 
     assert settings.ls_active_sessions <= settings.ls_max_sessions - 1
     assert settings.universe_slot_budget == settings.subscription_symbol_budget
-    assert env["KRX_ALPHA_UNIVERSE_DOWNSIDE_ENABLED"] == "true"
-    assert env["KRX_ALPHA_TICK_TAPE_C_ENABLED"] == "true"
+    assert "KRX_ALPHA_UNIVERSE_DOWNSIDE_ENABLED" not in env
+    assert "KRX_ALPHA_TICK_TAPE_C_ENABLED" not in env
 
 
 def test_compose_keeps_intraday_admission_off_until_live_subscribe_gate() -> None:

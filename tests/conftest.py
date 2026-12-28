@@ -103,6 +103,24 @@ def _hermetic_credentials_and_network(monkeypatch) -> None:
     monkeypatch.setattr(socket.socket, "connect", _guarded_connect)
 
 
+# Production switches default ON in code; unit tests written against the pre-rollout baseline pin them OFF here.
+_LEGACY_BASELINE_OFF_ENV: tuple[str, ...] = (
+    "KRX_ALPHA_SNAPSHOT_ENABLED",
+    "KRX_ALPHA_UNIVERSE_CORE_ENABLED",
+    "KRX_ALPHA_UNIVERSE_DOWNSIDE_ENABLED",
+    "KRX_ALPHA_TICK_TAPE_ENABLED",
+    "KRX_ALPHA_TICK_TAPE_C_ENABLED",
+    "KRX_ALPHA_REPAIR_HOLD_ENABLED",
+    "KRX_ALPHA_REPAIR_JOB_ENABLED",
+)
+
+
+@pytest.fixture(autouse=True)
+def _legacy_baseline_switches_off(monkeypatch) -> None:
+    for var in _LEGACY_BASELINE_OFF_ENV:
+        monkeypatch.setenv(var, "false")
+
+
 @pytest.fixture(autouse=True)
 def _isolated_broker_admission_dir(tmp_path, monkeypatch) -> None:
     """Route the shared token/pacing cache at an isolated dir with the host marker.

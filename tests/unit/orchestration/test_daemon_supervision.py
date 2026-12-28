@@ -430,7 +430,7 @@ def test_daemon_without_snapshot_flag_keeps_existing_spawn_set(tmp_path, monkeyp
     from src.orchestration.daemon import run_collector_daemon
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("KRX_ALPHA_SNAPSHOT_ENABLED", raising=False)
+    monkeypatch.setenv("KRX_ALPHA_SNAPSHOT_ENABLED", "false")
     _snapshot_ready_daemon(monkeypatch, daemon_mod)
     created = _snapshot_fake_supervisor(monkeypatch, daemon_mod)
 

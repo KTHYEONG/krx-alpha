@@ -36,17 +36,7 @@ TOGGLE_NAME_RE = re.compile(r"(?i)(enable|disable|resend|_on_|allow|auto_adopt|f
 KINDS = frozenset(
     {"env_binding", "safety_interlock", "component", "deployed_component", "experiment", "legacy_rollout"}
 )
-LEGACY_ROLLOUT = frozenset(
-    {
-        "SnapshotSettings.enabled",
-        "UniverseTierSettings.core_enabled",
-        "UniverseTierSettings.downside_enabled",
-        "TickTapeBackfillSettings.enabled",
-        "TickTapeOverflowSettings.enabled",
-        "RepairSettings.hold_enabled",
-        "RepairSettings.job_enabled",
-    }
-)
+LEGACY_ROLLOUT: frozenset[str] = frozenset()
 REVIEW_GRACE_DAYS = 14
 TODAY: date = date.today()
 
@@ -329,6 +319,16 @@ def test_legacy_rollout_list_is_frozen_and_set_in_compose() -> None:
         "X_ENABLED": {"kind": "legacy_rollout", "default": False, "exit_condition": "x", "review_by": TODAY.isoformat()}
     }
     assert legacy_violations(synthetic, TODAY) != []
+
+
+def test_production_switches_default_on() -> None:
+    assert config_module.SnapshotSettings().enabled is True
+    assert config_module.UniverseTierSettings().core_enabled is True
+    assert config_module.UniverseTierSettings().downside_enabled is True
+    assert config_module.TickTapeBackfillSettings().enabled is True
+    assert config_module.TickTapeOverflowSettings().enabled is True
+    assert config_module.RepairSettings().hold_enabled is True
+    assert config_module.RepairSettings().job_enabled is True
 
 
 def test_compose_does_not_duplicate_defaults() -> None:

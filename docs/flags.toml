@@ -2,59 +2,59 @@
 
 [[flag]]
 name = "SnapshotSettings.enabled"
-kind = "legacy_rollout"
-default = false
-reason = "REST snapshot collection; production enables it through compose and the harness tests use disabled as baseline."
-exit_condition = "daemon test harness no longer uses the disabled baseline: flip the default to True and delete the compose line, or delete the toggle"
-review_by = "2026-12-31"
+kind = "component"
+default = true
+reason = "REST snapshot collection; ON in production."
+exit_condition = ""
+review_by = ""
 
 [[flag]]
 name = "UniverseTierSettings.core_enabled"
-kind = "legacy_rollout"
-default = false
-reason = "Two-tier universe core layer; production enables it through compose."
-exit_condition = "daemon test harness no longer uses the disabled baseline: flip the default to True and delete the compose line, or delete the toggle"
-review_by = "2026-12-31"
+kind = "component"
+default = true
+reason = "Two-tier universe core layer; ON in production."
+exit_condition = ""
+review_by = ""
 
 [[flag]]
 name = "UniverseTierSettings.downside_enabled"
-kind = "legacy_rollout"
-default = false
-reason = "Research universe downside expansion; production enables it through compose."
-exit_condition = "daemon test harness no longer uses the disabled baseline: flip the default to True and delete the compose line, or delete the toggle"
-review_by = "2026-12-31"
+kind = "component"
+default = true
+reason = "Research universe downside expansion; ON in production."
+exit_condition = ""
+review_by = ""
 
 [[flag]]
 name = "TickTapeBackfillSettings.enabled"
-kind = "legacy_rollout"
-default = false
-reason = "History tick-tape backfill night slot; production enables it through compose."
-exit_condition = "daemon test harness no longer uses the disabled baseline: flip the default to True and delete the compose line, or delete the toggle"
-review_by = "2026-12-31"
+kind = "component"
+default = true
+reason = "History tick-tape backfill night slot; ON in production."
+exit_condition = ""
+review_by = ""
 
 [[flag]]
 name = "TickTapeOverflowSettings.enabled"
-kind = "legacy_rollout"
-default = false
-reason = "Tier C overnight tape overflow; production enables it through compose."
-exit_condition = "daemon test harness no longer uses the disabled baseline: flip the default to True and delete the compose line, or delete the toggle"
-review_by = "2026-12-31"
+kind = "component"
+default = true
+reason = "Tier C overnight tape overflow; ON in production."
+exit_condition = ""
+review_by = ""
 
 [[flag]]
 name = "RepairSettings.hold_enabled"
-kind = "legacy_rollout"
-default = false
-reason = "L0 deletion hold before repair; production enables it through compose."
-exit_condition = "daemon test harness no longer uses the disabled baseline: flip the default to True and delete the compose line, or delete the toggle"
-review_by = "2026-12-31"
+kind = "component"
+default = true
+reason = "L0 deletion hold before repair; ON in production."
+exit_condition = ""
+review_by = ""
 
 [[flag]]
 name = "RepairSettings.job_enabled"
-kind = "legacy_rollout"
-default = false
-reason = "L0 repair and merge job; production enables it through compose."
-exit_condition = "daemon test harness no longer uses the disabled baseline: flip the default to True and delete the compose line, or delete the toggle"
-review_by = "2026-12-31"
+kind = "component"
+default = true
+reason = "L0 repair and merge job; ON in production."
+exit_condition = ""
+review_by = ""
 
 [[flag]]
 name = "CollectorSettings.lag_handover_enabled"
