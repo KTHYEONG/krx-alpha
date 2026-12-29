@@ -816,6 +816,38 @@ def test_dq_listing_upper_band_rejects_non_finite_values(upper) -> None:
         DataQualitySettings(listing_day_upper_ratio=upper)
 
 
+def test_data_quality_settings_ladder_duplicate_defaults(monkeypatch) -> None:
+    import os
+
+    from src.core.config import DataQualitySettings
+
+    for name in [n for n in os.environ if n.startswith("KRX_ALPHA_DQ_")]:
+        monkeypatch.delenv(name, raising=False)
+
+    settings = DataQualitySettings()
+
+    assert settings.ladder_duplicate_warn_min_count == 10
+    assert settings.ladder_duplicate_warn_ratio == 1e-5
+
+
+def test_data_quality_settings_ladder_duplicate_validation() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    from src.core.config import DataQualitySettings
+
+    with pytest.raises(ValidationError):
+        DataQualitySettings(ladder_duplicate_warn_min_count=-1)
+    with pytest.raises(ValidationError):
+        DataQualitySettings(ladder_duplicate_warn_ratio=-0.01)
+    with pytest.raises(ValidationError):
+        DataQualitySettings(ladder_duplicate_warn_ratio=1.01)
+
+    strict = DataQualitySettings(ladder_duplicate_warn_min_count=0, ladder_duplicate_warn_ratio=0.0)
+    assert strict.ladder_duplicate_warn_min_count == 0
+    assert strict.ladder_duplicate_warn_ratio == 0.0
+
+
 def _clear_exec_env(monkeypatch) -> None:
     for name in (
         "KRX_ALPHA_EXEC_MODE",

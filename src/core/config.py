@@ -998,6 +998,8 @@ class DataQualitySettings(BaseSettings):
     listing_day_upper_ratio: float = Field(default=4.00, gt=1.0, allow_inf_nan=False)
     reorder_window_ms: float = Field(default=1000.0, gt=0.0)
     max_loss_gaps: int = Field(default=2000, ge=0)
+    ladder_duplicate_warn_min_count: int = Field(default=10, ge=0)
+    ladder_duplicate_warn_ratio: float = Field(default=1e-5, ge=0.0, le=1.0)
 
 
 class AlertSettings(BaseSettings):

@@ -120,6 +120,7 @@ class QuoteQualitySummary:
     negative_remain: int
     total_remain_short: int
     blank: int = 0
+    ladder_duplicate: int = 0
 
 
 class DqStatus(StrEnum):
@@ -146,6 +147,7 @@ class DqVerdict:
                 "crossed_book": self.quote.crossed_book,
                 "decode_fail": self.quote.decode_fail,
                 "ladder_disorder": self.quote.ladder_disorder,
+                "ladder_duplicate": self.quote.ladder_duplicate,
                 "negative_remain": self.quote.negative_remain,
                 "rows": self.quote.rows,
                 "total_remain_short": self.quote.total_remain_short,
@@ -227,6 +229,16 @@ def evaluate_stream_quality(
     if quote is not None:
         _check(quote.decode_fail, quote.rows, settings.max_decode_fail_ratio, "quote.decode_fail")
         _check(quote.ladder_disorder, quote.rows, settings.max_invariant_violation_ratio, "quote.ladder_disorder")
+        _check(quote.ladder_duplicate, quote.rows, settings.max_invariant_violation_ratio, "quote.ladder_duplicate")
+        if quote.ladder_disorder > 0 and quote.ladder_duplicate > 0 and not any(
+            r.startswith(("quote.ladder_disorder=", "quote.ladder_duplicate=")) for r in reasons
+        ):
+            _check(
+                quote.ladder_disorder + quote.ladder_duplicate,
+                quote.rows,
+                settings.max_invariant_violation_ratio,
+                "quote.ladder_total",
+            )
         _check(quote.crossed_book, quote.rows, settings.max_invariant_violation_ratio, "quote.crossed_book")
         _check(quote.negative_remain, quote.rows, settings.max_invariant_violation_ratio, "quote.negative_remain")
         _check(quote.total_remain_short, quote.rows, settings.max_total_remain_short_ratio, "quote.total_remain_short")
@@ -578,6 +590,7 @@ def sum_quote_summaries(summaries: Sequence[QuoteQualitySummary]) -> QuoteQualit
         negative_remain=sum(s.negative_remain for s in items),
         total_remain_short=sum(s.total_remain_short for s in items),
         blank=sum(s.blank for s in items),
+        ladder_duplicate=sum(s.ladder_duplicate for s in items),
     )
 
 
@@ -617,11 +630,16 @@ def _flag_quote_invariants(frame: pl.DataFrame) -> pl.DataFrame:
     offer_cols = [f"offerho{k}" for k in range(1, _QUOTE_LEVELS + 1)]
     bid_cols = [f"bidho{k}" for k in range(1, _QUOTE_LEVELS + 1)]
     rem_cols = [*[f"offerrem{k}" for k in range(1, _QUOTE_LEVELS + 1)], *[f"bidrem{k}" for k in range(1, _QUOTE_LEVELS + 1)]]
-    ladder_bad = pl.lit(False)
+    ladder_inv = pl.lit(False)
     for a, b in itertools.pairwise(offer_cols):
-        ladder_bad = ladder_bad | ((pl.col(a) > 0) & (pl.col(b) > 0) & (pl.col(a) >= pl.col(b)))
+        ladder_inv = ladder_inv | ((pl.col(a) > 0) & (pl.col(b) > 0) & (pl.col(a) > pl.col(b)))
     for a, b in itertools.pairwise(bid_cols):
-        ladder_bad = ladder_bad | ((pl.col(a) > 0) & (pl.col(b) > 0) & (pl.col(a) <= pl.col(b)))
+        ladder_inv = ladder_inv | ((pl.col(a) > 0) & (pl.col(b) > 0) & (pl.col(a) < pl.col(b)))
+    ladder_dup = pl.lit(False)
+    for a, b in (*itertools.pairwise(offer_cols), *itertools.pairwise(bid_cols)):
+        ladder_dup = ladder_dup | ((pl.col(a) > 0) & (pl.col(b) > 0) & (pl.col(a) == pl.col(b)))
+    ladder_inv = ladder_inv.fill_null(False)
+    ladder_dup = ladder_dup.fill_null(False)
     neg_rem = pl.lit(False)
     for c in rem_cols:
         neg_rem = neg_rem | (pl.col(c) < 0)
@@ -648,7 +666,8 @@ def _flag_quote_invariants(frame: pl.DataFrame) -> pl.DataFrame:
             & (~pl.col("dq_blank"))
         ),
     ).with_columns(
-        dq_ladder_disorder=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & ladder_bad,
+        dq_ladder_disorder=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & ladder_inv,
+        dq_ladder_duplicate=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & (~ladder_inv) & ladder_dup,
         dq_negative_remain=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & neg_rem,
         dq_crossed_book=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & (~in_auction) & (pl.col("bidho1") > 0) & (pl.col("offerho1") > 0) & (pl.col("bidho1") >= pl.col("offerho1")),
         dq_total_remain_short=(~pl.col("dq_decode_fail")) & (~pl.col("dq_blank")) & totals_ok & ((pl.col("totofferrem") < top_offer_sum) | (pl.col("totbidrem") < top_bid_sum)),
@@ -661,6 +680,7 @@ def decode_and_flag_quotes(df: pl.DataFrame, *, chunk_rows: int = _QUOTE_CHUNK_R
         return None
     decode_fail = 0
     ladder_disorder = 0
+    ladder_duplicate = 0
     crossed_book = 0
     negative_remain = 0
     total_remain_short = 0
@@ -680,6 +700,7 @@ def decode_and_flag_quotes(df: pl.DataFrame, *, chunk_rows: int = _QUOTE_CHUNK_R
         flagged = _flag_quote_invariants(frame)
         decode_fail += int(flagged["dq_decode_fail"].sum())
         ladder_disorder += int(flagged["dq_ladder_disorder"].sum())
+        ladder_duplicate += int(flagged["dq_ladder_duplicate"].sum())
         crossed_book += int(flagged["dq_crossed_book"].sum())
         negative_remain += int(flagged["dq_negative_remain"].sum())
         total_remain_short += int(flagged["dq_total_remain_short"].sum())
@@ -692,4 +713,5 @@ def decode_and_flag_quotes(df: pl.DataFrame, *, chunk_rows: int = _QUOTE_CHUNK_R
         negative_remain=negative_remain,
         total_remain_short=total_remain_short,
         blank=blank,
+        ladder_duplicate=ladder_duplicate,
     )

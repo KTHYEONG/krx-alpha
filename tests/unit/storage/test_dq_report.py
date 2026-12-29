@@ -305,3 +305,97 @@ def test_report_reads_gaps_from_real_footer_layout(tmp_path: Path) -> None:
     # Then: both vendors skipped the same range -> exchange-side
     assert _part(report, "ls").loss["source"] == 1
     assert _part(report, "kis").loss["source"] == 1
+
+
+def _quote_footer(rows: int, *, ladder_disorder: int = 0, ladder_duplicate: int | None = 0) -> dict[str, Any]:
+    quote: dict[str, Any] = {
+        "rows": rows, "decode_fail": 0, "ladder_disorder": ladder_disorder,
+        "crossed_book": 0, "negative_remain": 0, "total_remain_short": 0, "blank": 0,
+    }
+    if ladder_duplicate is not None:
+        quote["ladder_duplicate"] = ladder_duplicate
+    footer = _status_footer(None, quote=quote)
+    if ladder_disorder > 0 or (ladder_duplicate or 0) > 0:
+        footer["status"] = "WARN"
+    return footer
+
+
+def test_quote_ladder_duplicate_within_ceiling_is_info(tmp_path: Path) -> None:
+    # Given: large partition at ratio ceiling (58 > min_count 10) and small partition at min_count 10
+    _write_part(tmp_path / "l1", "ls", "krx", "regular", "H0STASP0", _quote_footer(5_878_470, ladder_duplicate=58))
+    _write_part(tmp_path / "l1", "kis", "krx", "regular", "H0STASP0", _quote_footer(50_000, ladder_duplicate=10))
+
+    # When
+    report = _build(tmp_path)
+
+    # Then
+    for vendor in ("ls", "kis"):
+        p = _part(report, vendor)
+        assert p.grade is DqGrade.INFO
+        assert any(item.startswith("quote.ladder_duplicate=") for item in p.info)
+        assert p.warn == ()
+
+
+def test_quote_ladder_duplicate_exact_decimal_ratio_boundary_is_info(tmp_path: Path) -> None:
+    # Given: 3_000_000 * 0.00007 == 209.99999999999997 in binary float, but exact ratio is 210
+    from src.core.config import DataQualitySettings
+
+    _write_part(tmp_path / "l1", "ls", "krx", "regular", "H0STASP0", _quote_footer(3_000_000, ladder_duplicate=210))
+
+    # When
+    report = build_day_dq_report(
+        DAY,
+        archive_root=tmp_path / "l1",
+        l1_local_root=tmp_path / "l1_local",
+        settings=DataQualitySettings(ladder_duplicate_warn_min_count=10, ladder_duplicate_warn_ratio=0.00007),
+    )
+
+    # Then
+    p = _part(report, "ls")
+    assert p.grade is DqGrade.INFO
+    assert "quote.ladder_duplicate=210" in p.info
+
+
+def test_quote_ladder_duplicate_above_ceiling_is_warn(tmp_path: Path) -> None:
+    # Given: small partition above min count 10, and large partition above int(5_878_470 * 1e-5) == 58
+    _write_part(tmp_path / "l1", "kis", "krx", "regular", "H0STASP0", _quote_footer(50_000, ladder_duplicate=11))
+    _write_part(tmp_path / "l1", "ls", "krx", "regular", "H0STASP0", _quote_footer(5_878_470, ladder_duplicate=59))
+
+    # When
+    report = _build(tmp_path)
+
+    # Then
+    for vendor in ("kis", "ls"):
+        p = _part(report, vendor)
+        assert p.grade is DqGrade.WARN
+        assert any(item.startswith("quote.ladder_duplicate=") for item in p.warn)
+
+
+def test_quote_ladder_disorder_inversion_stays_warn_even_at_one(tmp_path: Path) -> None:
+    # Given: strict inversion count = 1 on a large partition
+    _write_part(
+        tmp_path / "l1", "ls", "krx", "regular", "H0STASP0",
+        _quote_footer(5_878_470, ladder_disorder=1, ladder_duplicate=0),
+    )
+
+    # When
+    p = _part(_build(tmp_path), "ls")
+
+    # Then
+    assert p.grade is DqGrade.WARN
+    assert "quote.ladder_disorder=1" in p.warn
+
+
+def test_quote_legacy_footer_without_ladder_duplicate_key(tmp_path: Path) -> None:
+    # Given: legacy quote footer lacking ladder_duplicate key and carrying ladder_disorder=1
+    _write_part(
+        tmp_path / "l1", "ls", "krx", "regular", "H0STASP0",
+        _quote_footer(5_878_470, ladder_disorder=1, ladder_duplicate=None),
+    )
+
+    # When
+    p = _part(_build(tmp_path), "ls")
+
+    # Then
+    assert p.grade is DqGrade.WARN
+    assert "quote.ladder_disorder=1" in p.warn

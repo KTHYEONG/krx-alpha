@@ -1970,3 +1970,102 @@ def test_cap_exceeded_both_paths_truncated() -> None:
     for name in ('rows', 'decode_fail', 'zero_volume', 'price_band_violation', 'cum_volume_regression',
                  'schema_disagree', 'tick_loss', 'lost_volume', 'cum_volume_regression_reorder'):
         assert getattr(bucketed, name) == getattr(unbucketed, name), name
+
+
+def _ls_ladder_raw(offerho: list[int], bidho: list[int], *, hotime: str = '101500') -> str:
+    import json
+
+    body: dict[str, str] = {'shcode': '005930', 'hotime': hotime, 'totofferrem': '1000', 'totbidrem': '1000'}
+    for k in range(10):
+        body[f'offerho{k + 1}'] = str(offerho[k])
+        body[f'bidho{k + 1}'] = str(bidho[k])
+        body[f'offerrem{k + 1}'] = '100'
+        body[f'bidrem{k + 1}'] = '100'
+    return json.dumps({'header': {'tr_cd': 'H1_', 'tr_key': '005930'}, 'body': body}, ensure_ascii=False)
+
+
+def test_decode_and_flag_quotes_separates_ladder_duplicate_from_inversion() -> None:
+    import polars as pl
+
+    from src.storage.quality import decode_and_flag_quotes
+
+    offer_a = [18070 + k * 10 for k in range(10)]
+    offer_a[5] = offer_a[4]  # offerho5 == offerho6 == 18110
+    bid_a = [18050 - k * 10 for k in range(10)]
+
+    offer_b = [110500 + k * 100 for k in range(10)]
+    bid_b = [110400 - k * 100 for k in range(10)]
+    bid_b[9] = bid_b[8]  # bidho9 == bidho10 == 109600
+
+    offer_c = [70100 + k * 100 for k in range(10)]
+    offer_c[2], offer_c[3] = offer_c[3], offer_c[2]  # strict ask inversion offerho3 > offerho4
+    bid_c = [69900 - k * 100 for k in range(10)]
+    bid_c[9] = bid_c[8]  # also adjacent equal bid
+
+    offer_d = [70100 + k * 100 for k in range(10)]
+    bid_d = [69900 - k * 100 for k in range(10)]
+    bid_d[2], bid_d[3] = bid_d[3], bid_d[2]  # strict bid inversion bidho3 < bidho4
+
+    df = pl.DataFrame({
+        'raw': [
+            _ls_ladder_raw(offer_a, bid_a, hotime='101500'),
+            _ls_ladder_raw(offer_b, bid_b, hotime='101501'),
+            _ls_ladder_raw(offer_c, bid_c, hotime='101502'),
+            _ls_ladder_raw(offer_d, bid_d, hotime='101503'),
+        ],
+        'tr_id': ['H0STASP0'] * 4,
+        'recv_wall_ns': [100, 200, 300, 400],
+    })
+
+    summary = decode_and_flag_quotes(df)
+
+    assert summary is not None
+    assert summary.decode_fail == 0
+    assert summary.ladder_duplicate == 2
+    assert summary.ladder_disorder == 2
+
+
+def test_decode_and_flag_quotes_ignores_zero_adjacent_levels() -> None:
+    import polars as pl
+
+    from src.storage.quality import decode_and_flag_quotes
+
+    offer = [70100 + k * 100 for k in range(7)] + [0, 0, 0]
+    bid = [69900 - k * 100 for k in range(8)] + [0, 0]
+    df = pl.DataFrame({
+        'raw': [_ls_ladder_raw(offer, bid)],
+        'tr_id': ['H0STASP0'],
+        'recv_wall_ns': [100],
+    })
+
+    summary = decode_and_flag_quotes(df)
+
+    assert summary is not None
+    assert summary.ladder_duplicate == 0
+    assert summary.ladder_disorder == 0
+
+
+def test_sum_quote_summaries_and_metadata_include_ladder_duplicate() -> None:
+    import json
+
+    from src.core.config import DataQualitySettings
+    from src.storage.quality import DQ_METADATA_KEY, DqStatus, QuoteQualitySummary, evaluate_stream_quality, sum_quote_summaries
+
+    a = QuoteQualitySummary(rows=100, decode_fail=0, ladder_disorder=0, crossed_book=0, negative_remain=0, total_remain_short=0, ladder_duplicate=2)
+    b = QuoteQualitySummary(rows=100, decode_fail=0, ladder_disorder=0, crossed_book=0, negative_remain=0, total_remain_short=0, ladder_duplicate=3)
+
+    total = sum_quote_summaries([a, b])
+
+    assert total is not None
+    assert total.ladder_duplicate == 5
+    verdict = evaluate_stream_quality(None, total, settings=DataQualitySettings(max_invariant_violation_ratio=0.01))
+    assert verdict.status is DqStatus.FAIL
+    assert any('quote.ladder_duplicate' in r for r in verdict.reasons)
+    payload = json.loads(verdict.to_metadata()[DQ_METADATA_KEY])
+    assert payload['quote']['ladder_duplicate'] == 5
+
+    # Combined inversion + duplicate exceeding ceiling still FAILs even if each alone is below ceiling
+    split = QuoteQualitySummary(rows=100_000, decode_fail=0, ladder_disorder=60, crossed_book=0, negative_remain=0, total_remain_short=0, ladder_duplicate=60)
+    combined_verdict = evaluate_stream_quality(None, split, settings=DataQualitySettings(max_invariant_violation_ratio=0.001))
+    assert combined_verdict.status is DqStatus.FAIL
+    assert any('quote.ladder_total' in r for r in combined_verdict.reasons)

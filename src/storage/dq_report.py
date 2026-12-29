@@ -9,12 +9,14 @@ import os
 import pathlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any
 
 import polars as pl
 import pyarrow.parquet as pq
 
+from src.core.config import DataQualitySettings
 from src.storage.quality import (
     _NO_CUMULATIVE_VENDORS,
     _TICK_STREAMS,
@@ -89,10 +91,17 @@ class DayDqReport:
         return json.dumps(payload, sort_keys=True)
 
 
-def build_day_dq_report(day: dt.date, *, archive_root: pathlib.Path, l1_local_root: pathlib.Path) -> DayDqReport:
+def build_day_dq_report(
+    day: dt.date,
+    *,
+    archive_root: pathlib.Path,
+    l1_local_root: pathlib.Path,
+    settings: DataQualitySettings | None = None,
+) -> DayDqReport:
+    resolved = settings if settings is not None else DataQualitySettings()
     roots = (("l1", archive_root), ("l1_local", l1_local_root))
     reports = [
-        _grade_partition(day, roots, root_name, base, path)
+        _grade_partition(day, roots, root_name, base, path, settings=resolved)
         for root_name, base in roots
         for path in _day_partitions(base, day)
     ]
@@ -184,6 +193,8 @@ def _grade_partition(
     root_name: str,
     base: pathlib.Path,
     path: pathlib.Path,
+    *,
+    settings: DataQualitySettings,
 ) -> PartitionDqReport:
     rel = path.relative_to(base)
     vendor, venue, session, stream = rel.parts[:4]
@@ -226,6 +237,14 @@ def _grade_partition(
     if quote is not None:
         info.extend(f"quote.{k}={quote[k]}" for k in _QUOTE_INFO_COUNTERS if quote.get(k))
         warn.extend(f"quote.{k}={quote[k]}" for k in _QUOTE_WARN_COUNTERS if quote.get(k))
+        dup = int(quote.get("ladder_duplicate", 0) or 0)
+        if dup > 0:
+            rows = int(quote.get("rows", 0) or 0)
+            within_ceiling = dup <= settings.ladder_duplicate_warn_min_count or (
+                rows > 0 and Decimal(dup) <= Decimal(rows) * Decimal(str(settings.ladder_duplicate_warn_ratio))
+            )
+            target = info if within_ceiling else warn
+            target.append(f"quote.ladder_duplicate={dup}")
 
     if loss["ours"] or loss["unattributed"] or regression["other"] or warn:
         grade = DqGrade.WARN
