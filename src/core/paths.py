@@ -119,6 +119,9 @@ class DataPaths:
     def db_connect_guard_path(self) -> pathlib.Path:
         return self.work_root / "db_connect_guard.json"
 
+    def db_session_reset_guard_path(self) -> pathlib.Path:
+        return self.work_root / "db_session_reset_guard.json"
+
     @property
     def kis_ws_lease_dir(self) -> pathlib.Path:
         return self.work_root / "kis_ws_leases"

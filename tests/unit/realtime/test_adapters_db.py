@@ -651,3 +651,114 @@ def test_db_crash_loop_bounded(tmp_path) -> None:
     asyncio.run(crash_loop())
     assert len(stamps) == 12
     assert max(sum(1 for other in stamps if start <= other < start + 60.0) for start in stamps) <= 4
+
+
+class _ResetResp:
+    def __init__(self, status, payload):
+        self.status = status
+        self._payload = payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def json(self, content_type=None):
+        return self._payload
+
+
+class _ResetHttp:
+    def __init__(self, status=200, exc=None):
+        self.calls: list[tuple[str, dict]] = []
+        self._status = status
+        self._exc = exc
+
+    def post(self, url, **kwargs):
+        self.calls.append((url, kwargs))
+        if self._exc is not None:
+            raise self._exc
+        return _ResetResp(self._status, {"rsp_cd": "00000", "Out": {"acntNo": "12345678901"}})
+
+
+def _reject_times(adapter, codes):
+    """Drive one subscribe per ack code on the same adapter, as the streamer does across reconnects."""
+    outcomes = []
+    for code in codes:
+        adapter._ws = _AckWS([_ack(code)])
+        try:
+            asyncio.run(adapter.subscribe([("005930", "H0STASP0")]))
+            outcomes.append("ok")
+        except VendorDisconnected as exc:
+            outcomes.append(str(exc))
+    return outcomes
+
+
+def _reset_adapter(tmp_path, http, gate):
+    adapter = _adapter(tmp_path, _AckWS([]), session_reset_gate=gate, session_reset_after=3)
+    adapter._http = http
+    return adapter
+
+
+def test_db_repeated_session_limit_resets_account_sessions_once_and_still_disconnects(tmp_path, caplog) -> None:
+    http = _ResetHttp()
+    adapter = _reset_adapter(tmp_path, http, lambda: True)
+    with caplog.at_level("WARNING"):
+        assert _reject_times(adapter, ["10011"] * 4) == ["session_limit"] * 4
+    assert [url for url, _ in http.calls] == ["https://openapi.dbsec.co.kr:8443/api/v1/websocket/disconnectSession"]
+    assert http.calls[0][1]["headers"]["authorization"] == "Bearer TOK"
+    assert "stage=db_session_reset status=SENT rejections=3 http=200 code=00000" in caplog.text
+    assert "TOK" not in caplog.text and "12345678901" not in caplog.text
+
+
+def test_db_accepted_subscribe_restarts_the_session_limit_count(tmp_path) -> None:
+    http = _ResetHttp()
+    adapter = _reset_adapter(tmp_path, http, lambda: True)
+    outcomes = _reject_times(adapter, ["10011", "10011", "00000", "10011", "10011"])
+    assert outcomes[2] == "ok"
+    assert http.calls == []
+
+
+def test_db_other_disconnects_never_reset_sessions(tmp_path) -> None:
+    http = _ResetHttp()
+    adapter = _reset_adapter(tmp_path, http, lambda: True)
+    adapter.capacity_pairs = 0
+    assert all(reason.startswith("capacity_exceeded") for reason in _reject_times(adapter, ["00000"] * 5))
+    assert http.calls == []
+
+
+def test_db_other_failure_between_rejections_restarts_the_count(tmp_path) -> None:
+    http = _ResetHttp()
+    adapter = _reset_adapter(tmp_path, http, lambda: True)
+    _reject_times(adapter, ["10011", "10011"])
+    adapter.capacity_pairs = 0
+    _reject_times(adapter, ["00000"])
+    adapter.capacity_pairs = 50
+    _reject_times(adapter, ["10011", "10011"])
+    assert http.calls == []
+
+
+@pytest.mark.parametrize("gate_result", [False, OSError("disk"), None])
+def test_db_session_reset_needs_an_admitting_gate(tmp_path, gate_result) -> None:
+    def gate():
+        if isinstance(gate_result, OSError):
+            raise gate_result
+        return gate_result
+
+    http = _ResetHttp()
+    adapter = _reset_adapter(tmp_path, http, None if gate_result is None else gate)
+    assert _reject_times(adapter, ["10011"] * 3) == ["session_limit"] * 3
+    assert http.calls == []
+
+
+@pytest.mark.parametrize(("status", "exc"), [(500, None), (200, aiohttp.ClientError("down"))])
+def test_db_session_reset_failure_keeps_the_original_disconnect(tmp_path, caplog, status, exc) -> None:
+    adapter = _reset_adapter(tmp_path, _ResetHttp(status, exc), lambda: True)
+    with caplog.at_level("ERROR"):
+        assert _reject_times(adapter, ["10011"] * 3) == ["session_limit"] * 3
+    assert "stage=db_session_reset status=FAIL rejections=3" in caplog.text
+
+
+def test_db_session_reset_after_must_be_positive(tmp_path) -> None:
+    with pytest.raises(ValueError, match="session_reset_after"):
+        _adapter(tmp_path, session_reset_after=0)

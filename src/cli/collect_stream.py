@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import datetime as dt
+import functools
 import hashlib
 import json
 import logging
@@ -542,11 +543,27 @@ async def run_regular_stream(
             if profile.vendor == "db"
             else None
         )
+        session_reset_gate = (
+            functools.partial(
+                ConnectRateGuard(
+                    settings.paths.db_session_reset_guard_path(),
+                    max_connects=settings.db_session_resets_per_window,
+                    window_s=settings.db_session_reset_window_s,
+                    vendor=profile.vendor,
+                ).try_take,
+                min_spacing_s=settings.db_session_reset_spacing_s,
+            )
+            if profile.vendor == "db"
+            else None
+        )
         rejected_hold = RejectedPairHold(LS_REJECTED_PAIR_HOLD_S) if profile.vendor == "ls" else None
         stream = run_streaming_child(
             session=session,
             adapter_factory=lambda http: entry.build(
-                creds, RegularAdapterContext(http, settings, token_cache_dir, market_of, connect_gate, rejected_hold)
+                creds,
+                RegularAdapterContext(
+                    http, settings, token_cache_dir, market_of, connect_gate, rejected_hold, session_reset_gate
+                ),
             ),
             replay_pairs=live_watch.pairs() if live_watch is not None else static_pairs,
             live_watch=live_watch,

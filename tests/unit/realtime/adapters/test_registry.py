@@ -110,7 +110,7 @@ def test_registry_patch_points_are_module_globals(monkeypatch, tmp_path, vendor)
         assert isinstance(hold, RejectedPairHold)
         assert hold.hold_s == LS_REJECTED_PAIR_HOLD_S
     else:
-        expected.update(capacity_pairs=12, ack_timeout_s=3, subscribe_spacing_s=0.2, connect_gate=None, streams=settings.db_streams)
+        expected.update(capacity_pairs=12, ack_timeout_s=3, subscribe_spacing_s=0.2, connect_gate=None, streams=settings.db_streams, session_reset_gate=None, session_reset_after=settings.db_session_reset_after)
     assert seen["adapter"] == expected
 
 

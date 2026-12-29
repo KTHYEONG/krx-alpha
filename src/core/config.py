@@ -142,6 +142,12 @@ class CollectorSettings(BaseSettings):
     # Vendor allows 6 DB websocket connects/min per account; the guard keeps headroom below that cap across both DB children.
     db_connects_per_window: int = Field(default=4, ge=1, le=6)
     db_connect_window_s: float = Field(default=60.0, gt=0)
+    # A stale vendor-side session keeps rejecting one child with 10011 all day (2026-12-29). Clearing sessions also drops the
+    # healthy sibling for a few seconds, so resets are spaced and budgeted across both DB children.
+    db_session_reset_after: int = Field(default=3, ge=1)
+    db_session_resets_per_window: int = Field(default=3, ge=1)
+    db_session_reset_window_s: float = Field(default=43_200.0, gt=0)
+    db_session_reset_spacing_s: float = Field(default=600.0, ge=0)
     # Toss unified streams: trade-only by default (the unified book is not an exchange book); 100 topics per connection, 2 connections per account.
     toss_streams: tuple[str, ...] = ("H0STCNT0",)
     toss_capacity_pairs: int = Field(default=100, ge=1)

@@ -169,3 +169,32 @@ def test_connect_guard_failed_write_leaves_no_temp_file(tmp_path, monkeypatch) -
     with pytest.raises(OSError, match="disk full"):
         asyncio.run(_guard(tmp_path / "g.json", _FakeTime()).wait_turn())
     assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+
+
+def test_try_take_spends_budget_with_spacing_and_never_waits(tmp_path) -> None:
+    fake = _FakeTime()
+    path = tmp_path / "reset.json"
+
+    def take() -> bool:
+        # A fresh guard per call stands in for the sibling process sharing the file.
+        guard = ConnectRateGuard(path, max_connects=3, window_s=43_200.0, clock=fake.clock, sleep=fake.sleep)
+        return guard.try_take(min_spacing_s=600.0)
+
+    assert [take(), take()] == [True, False]
+    fake.now += 600.0
+    assert [take(), take()] == [True, False]
+    fake.now += 600.0
+    assert take()
+    fake.now += 3_600.0
+    assert not take()
+    fake.now += 43_200.0
+    assert take()
+    assert fake.sleeps == []
+
+
+def test_try_take_rejects_spacing_the_window_would_forget(tmp_path) -> None:
+    import pytest
+
+    guard = ConnectRateGuard(tmp_path / "reset.json", max_connects=3, window_s=60.0)
+    with pytest.raises(ValueError, match="min_spacing_s"):
+        guard.try_take(min_spacing_s=600.0)

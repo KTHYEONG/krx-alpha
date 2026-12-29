@@ -70,6 +70,7 @@ class RegularAdapterContext:
     connect_gate: Callable[[], Awaitable[None]] | None = None
     # One per process so standby adapters inherit what the primary learned; None gives each adapter its own.
     rejected_hold: RejectedPairHold | None = None
+    session_reset_gate: Callable[[], bool] | None = None
 
 
 def _ls_rejected_hold(ctx: RegularAdapterContext) -> RejectedPairHold:
@@ -170,6 +171,8 @@ def _build_db(creds: AppCredentials, ctx: RegularAdapterContext) -> VendorAdapte
         ack_timeout_s=ctx.settings.db_ack_timeout_s,
         subscribe_spacing_s=ctx.settings.db_subscribe_spacing_s,
         connect_gate=ctx.connect_gate,
+        session_reset_gate=ctx.session_reset_gate,
+        session_reset_after=ctx.settings.db_session_reset_after,
     )
 
 

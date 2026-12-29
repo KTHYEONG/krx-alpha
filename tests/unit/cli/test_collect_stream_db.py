@@ -394,6 +394,23 @@ def test_warm_child_arms_silence_watchdog_only_after_a_pair_is_subscribed(tmp_pa
     assert collect_stream._armed_when_subscribed(lambda: 5.0, lambda: False)() is None
 
 
+def test_db_child_shares_one_session_reset_budget_across_processes(tmp_path, monkeypatch) -> None:
+    settings = CollectorSettings(data_root=tmp_path / "data", db_session_reset_spacing_s=0.0, db_session_resets_per_window=2)
+    # The vendor registry is the boundary: the fake entry hands back the context the child built.
+    monkeypatch.setattr(_Entry, "build", lambda self, creds, ctx: ctx, raising=False)
+    gates = []
+    for _ in range(2):
+        seen: dict = {}
+        bootstrap = _patch_warm_runtime(monkeypatch, tmp_path, _WarmSession([]), seen)
+        asyncio.run(
+            collect_stream.run_regular_stream(
+                _warm_args(tmp_path, hot=0), settings, _profile(0), bootstrap=bootstrap, streamer_factory=None  # type: ignore[arg-type]
+            )
+        )
+        gates.append(seen["adapter_factory"](object()).session_reset_gate)
+    assert [gates[0](), gates[1](), gates[0]()] == [True, True, False]
+
+
 def test_warm_child_exits_with_shard_denied_code_when_lease_is_lost(tmp_path, monkeypatch) -> None:
     seen: dict = {}
     bootstrap = _patch_warm_runtime(monkeypatch, tmp_path, _WarmSession([]), seen, child_sleep_s=60.0)

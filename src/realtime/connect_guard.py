@@ -56,6 +56,18 @@ class ConnectRateGuard:
                 )
             await self._sleep(wait_s)
 
+    def try_take(self, *, min_spacing_s: float = 0.0) -> bool:
+        """Record one use now when the window has room and the newest use is at least `min_spacing_s` old; never waits."""
+        if min_spacing_s > self._window_s:
+            raise ValueError(f"min_spacing_s {min_spacing_s} must not exceed window_s {self._window_s}")
+        with self._locked():
+            now = self._clock()
+            recent = [stamp for stamp in self._load(now) if now - stamp < self._window_s]
+            if len(recent) >= self._max or (recent and now - max(recent) < min_spacing_s):
+                return False
+            self._store([*recent, now])
+            return True
+
     def _try_enter(self) -> float:
         """Return 0.0 after recording a connect, else the seconds until the oldest entry ages out."""
         with self._locked():

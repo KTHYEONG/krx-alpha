@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Final
 
+import aiohttp
+
+from src.core.observability import EVENT
 from src.marketdata.host_token_store import AsyncRotatingTokenStore
 from src.marketdata.toss_token_store import TossTokenStore
 from src.realtime.adapters.json_ws import JsonWsOAuthAdapter
 from src.realtime.contracts import (
+    CONNECT_STEP_TIMEOUT_S,
     L0Frame,
     MarketSession,
     MarketVenue,
@@ -19,8 +25,15 @@ from src.realtime.contracts import (
     VendorDisconnected,
 )
 
+logger = logging.getLogger(__name__)
+
 DB_WS_URL: Final = "wss://openapi.dbsec.co.kr:7070/websocket"
 DB_TOKEN_URL: Final = "https://openapi.dbsec.co.kr:8443/oauth2/token"  # noqa: S105 - public endpoint, not a secret
+
+# Closes every websocket session of the account, including healthy ones, so callers must cap how often it runs.
+DB_SESSION_RESET_URL: Final = "https://openapi.dbsec.co.kr:8443/api/v1/websocket/disconnectSession"
+_SESSION_LIMIT_CODE: Final = "10011"
+_SESSION_LIMIT_REASON: Final = "session_limit"
 
 DB_TR_CD: Mapping[str, str] = {"H0STCNT0": "S00", "H0STASP0": "S01"}
 
@@ -60,8 +73,16 @@ class DbRealtimeAdapter(JsonWsOAuthAdapter):
         ack_timeout_s: float = 10.0,
         subscribe_spacing_s: float = 0.12,
         connect_gate: Callable[[], Awaitable[None]] | None = None,
+        session_reset_gate: Callable[[], bool] | None = None,
+        session_reset_after: int = 3,
     ) -> None:
-        """Bind one DB websocket session to a host-shared token store; `connect_gate` runs before every connect."""
+        """Bind one DB websocket session to a host-shared token store; `connect_gate` runs before every connect.
+
+        After `session_reset_after` consecutive session-limit rejections the adapter asks `session_reset_gate`
+        (host-shared budget) whether it may clear the account's stale sessions; None never clears them.
+        """
+        if session_reset_after < 1:
+            raise ValueError(f"session_reset_after must be >= 1, got {session_reset_after}")
         if set(streams) - set(DB_TR_CD):
             raise ValueError(f"unsupported streams: {streams}")
         super().__init__(
@@ -78,12 +99,79 @@ class DbRealtimeAdapter(JsonWsOAuthAdapter):
             subscribe_spacing_s=subscribe_spacing_s,
         )
         self._connect_gate = connect_gate
+        self._session_reset_gate = session_reset_gate
+        self._session_reset_after = session_reset_after
+        self._session_limit_streak = 0
 
     async def connect(self) -> None:
         """Pass the connect-rate gate, then open the session."""
         if self._connect_gate is not None:
             await self._connect_gate()
         await super().connect()
+
+    async def subscribe(self, pairs: list[tuple[str, str]]) -> list[VendorAck]:
+        """Subscribe; repeated session-limit rejections clear the account's stale vendor sessions before re-raising."""
+        try:
+            acks = await super().subscribe(pairs)
+        except VendorDisconnected as exc:
+            if str(exc) == _SESSION_LIMIT_REASON:
+                await self._note_session_limit()
+            else:
+                self._session_limit_streak = 0
+            raise
+        self._session_limit_streak = 0
+        return acks
+
+    async def _note_session_limit(self) -> None:
+        self._session_limit_streak += 1
+        if self._session_reset_gate is None or self._session_limit_streak < self._session_reset_after:
+            return
+        rejections, self._session_limit_streak = self._session_limit_streak, 0
+        try:
+            admitted = self._session_reset_gate()
+        except (OSError, ValueError) as exc:
+            logger.error("[SYS] stage=db_session_reset status=GATE_FAIL error_type=%s", type(exc).__name__, extra=EVENT)
+            return
+        if not admitted:
+            logger.warning("[SYS] stage=db_session_reset status=DEFERRED rejections=%d", rejections, extra=EVENT)
+            return
+        await self._reset_sessions(rejections)
+
+    async def _reset_sessions(self, rejections: int) -> None:
+        """Ask DB to drop every websocket session of this account; failures are logged and left to the next reconnect."""
+        try:
+            async with asyncio.timeout(CONNECT_STEP_TIMEOUT_S):
+                async with self._http.post(
+                    DB_SESSION_RESET_URL,
+                    json={},
+                    headers={
+                        "content-type": "application/json; charset=utf-8",
+                        "authorization": f"Bearer {self._token}",
+                        "cont_yn": "N",
+                        "cont_key": "",
+                    },
+                ) as resp:
+                    status = resp.status
+                    data = await resp.json(content_type=None)
+        except (TimeoutError, aiohttp.ClientError, ValueError, OSError) as exc:
+            logger.error(
+                "[SYS] stage=db_session_reset status=FAIL rejections=%d error_type=%s",
+                rejections,
+                type(exc).__name__,
+                extra=EVENT,
+            )
+            return
+        # The body also carries the account number, so only the result code is logged.
+        code = str(data.get("rsp_cd", "-")) if isinstance(data, dict) else "-"
+        logger.log(
+            logging.WARNING if status == 200 else logging.ERROR,
+            "[SYS] stage=db_session_reset status=%s rejections=%d http=%d code=%s",
+            "SENT" if status == 200 else "FAIL",
+            rejections,
+            status,
+            code,
+            extra=EVENT,
+        )
 
     def _subscribe_body(self, symbol: str, stream: str) -> dict[str, str]:
         return {"tr_cd": DB_TR_CD[stream], "tr_key": f"J {symbol}"}
@@ -107,8 +195,8 @@ class DbRealtimeAdapter(JsonWsOAuthAdapter):
         return tuple(pair for pair, code in self._rejected.items() if code not in _AUTH_REJECT_CODES)
 
     def _check_ack_code(self, rsp_cd: str) -> None:
-        if rsp_cd == "10011":
-            raise VendorDisconnected("session_limit")
+        if rsp_cd == _SESSION_LIMIT_CODE:
+            raise VendorDisconnected(_SESSION_LIMIT_REASON)
 
     def _all_rejected_is_auth(self, acks: list[VendorAck]) -> bool:
         return all(a.code in _AUTH_REJECT_CODES for a in acks)
