@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import pathlib
 from collections.abc import Callable
 from typing import Any
@@ -74,8 +75,11 @@ def _pending_primary() -> asyncio.Task[Any]:
     return asyncio.ensure_future(asyncio.Event().wait())
 
 
-async def _adopt(handover: Handover, request: SwapRequest, primary: asyncio.Task[Any]) -> _Adapter:
-    request.request()
+async def _adopt(
+    handover: Handover, request: SwapRequest, primary: asyncio.Task[Any], *, ask: bool = True
+) -> _Adapter:
+    if ask:
+        request.request()
     handover.maybe_start(eligible=True)
     opening = handover._opening  # bring-up completion is the observable under test
     assert opening is not None
@@ -162,11 +166,13 @@ async def test_cut_over_on_a_full_ledger_leaves_one_primary_for_the_owner(tmp_pa
         standby = await _adopt(handover, request, primary)
         assert len(_rows(tmp_path)) == 2
         handover.admit(_frame("s1", "090000", "new"), from_standby=True)
-        handover.admit(_frame("o1", "090000", "old"), from_standby=False)
+        handover.admit(_frame("o1", "090002", "old"), from_standby=False)
         cut = await handover.step(set(), primary)
         assert cut is not None
         assert cut.adapter is standby
         assert primary.cancelled()
+        assert len(_rows(tmp_path)) == 2  # the replaced socket is still open and keeps its slot
+        handover.release_retired_lease()
         rows = _rows(tmp_path)
         assert [(row["owner"], row["role"]) for row in rows] == [("owner", "primary")]
         assert rows[0]["token"] == handover._primary_lease.token
@@ -258,7 +264,7 @@ async def test_handover_without_ledger_cuts_over_with_no_lease_state() -> None:
     try:
         assert await _adopt(handover, request, primary) is new
         handover.admit(_frame("s1", "090000", "new"), from_standby=True)
-        handover.admit(_frame("o1", "090000", "old"), from_standby=False)
+        handover.admit(_frame("o1", "090002", "old"), from_standby=False)
         cut = await handover.step(set(), primary)
         assert cut is not None
         assert cut.adapter is new
@@ -321,7 +327,7 @@ async def test_standby_lease_lapsed_at_cut_over_drops_only_the_standby(
     try:
         standby = await _adopt(handover, request, primary)
         handover.admit(_frame("s1", "090000", "new"), from_standby=True)
-        handover.admit(_frame("o1", "090000", "old"), from_standby=False)
+        handover.admit(_frame("o1", "090002", "old"), from_standby=False)
         clock.wall_ns += int((_TTL_S + 1) * 1_000_000_000)
         assert await handover.step(set(), primary) is None
         await _until(lambda: standby.closed)
@@ -405,16 +411,65 @@ async def test_standby_preempted_mid_cut_over_is_released_and_primary_reacquired
     try:
         standby = await _adopt(handover, request, primary)
         handover.admit(_frame("s1", "090000", "new"), from_standby=True)
-        handover.admit(_frame("o1", "090000", "old"), from_standby=False)
+        handover.admit(_frame("o1", "090002", "old"), from_standby=False)
         cut = await handover.step(set(), primary)
         assert cut is not None
         assert cut.adapter is standby
         assert not standby.closed
         assert not handover.active
         assert "[SYS] stage=ws_lease status=PROMOTE_FAILED reason=standby_not_promotable" in caplog.text
+        handover.release_retired_lease()
         rows = _rows(tmp_path)
         assert [(row["owner"], row["role"]) for row in rows] == [("owner", "primary")]
         assert rows[0]["token"] == handover._primary_lease.token
         assert rows[0]["token"] != primary_lease.token
+    finally:
+        await _close(handover, primary)
+
+
+@_sync
+async def test_denied_seat_is_retried_until_freed(tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture) -> None:
+    clock = _Clock()
+    ledger = _ledger(tmp_path, clock, cap=2)
+    primary_lease = ledger.acquire("owner", LeaseRole.PRIMARY)
+    other = ledger.acquire("other", LeaseRole.PRIMARY)
+    made: list[_Adapter] = []
+    request = SwapRequest()
+    handover = _handover(ledger, clock, request, _factory(made), primary_lease)
+    primary = _pending_primary()
+    try:
+        request.request()
+        handover.maybe_start(eligible=True)
+        assert handover._opening is None
+        ledger.release(other)
+        clock.advance(2.0)
+        standby = await _adopt(handover, request, primary, ask=False)
+        assert standby is made[0]
+        denials = [r for r in caplog.records if r.levelno == logging.WARNING and "reason=lease_denied" in r.getMessage()]
+        assert len(denials) == 1
+    finally:
+        await _close(handover, primary)
+
+
+@_sync
+async def test_preempted_spare_seat_is_used(tmp_path: pathlib.Path) -> None:
+    clock = _Clock()
+    ledger = _ledger(tmp_path, clock, cap=2)
+    primary_lease = ledger.acquire("owner", LeaseRole.PRIMARY)
+    spare = ledger.acquire("spare", LeaseRole.SPARE)
+    made: list[_Adapter] = []
+    request = SwapRequest()
+    handover = _handover(ledger, clock, request, _factory(made), primary_lease)
+    primary = _pending_primary()
+    try:
+        request.request()
+        handover.maybe_start(eligible=True)
+        assert handover._opening is None
+        assert not ledger.renew(spare)
+        ledger.release(spare)
+        clock.advance(2.0)
+        standby = await _adopt(handover, request, primary, ask=False)
+        assert standby is made[0]
+        assert sorted(row["role"] for row in _rows(tmp_path)) == ["primary", "standby"]
     finally:
         await _close(handover, primary)

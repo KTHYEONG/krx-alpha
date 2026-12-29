@@ -7,6 +7,7 @@ import contextlib
 import datetime as dt
 import itertools
 import logging
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,6 +31,11 @@ def _now_kst() -> dt.datetime:
 
 # Duplicate-suppression memory: only payloads still in flight on the lagging connection matter, so the oldest quarter is dropped beyond this.
 _SEEN_CAP = 400_000
+# Extra event seconds the old connection must deliver past the standby's first event: stamps have one-second
+# resolution and the standby's earliest frames may predate its last subscribed pair.
+CUT_OVER_OVERLAP_S = 2
+# A bring-up request lapses when the lag monitor stays quiet for two of its 5 s windows.
+_REQUEST_TTL_S = 10.0
 
 
 def _fmt_s(value: float | None) -> str:
@@ -64,6 +70,7 @@ class _Standby:
     adapter: VendorAdapter
     recv_task: asyncio.Task[L0Frame]
     started: float
+    overlap_s: int = CUT_OVER_OVERLAP_S
     first_event_s: int | None = None
     newest_event_s: int | None = None
     lease: Lease | None = None
@@ -74,7 +81,7 @@ class Handover:
 
     The old connection stays open while a standby subscribes the same pairs, because frames the vendor
     is still delivering late exist only on the old connection. The cut-over happens once the old
-    connection's event time has reached the standby's first event, the old connection fails, or
+    connection's event time has passed the standby's first event by at least `CUT_OVER_OVERLAP_S`, the old connection fails, or
     `max_s` elapsed. A `window` additionally starts a standby ahead of time and keeps both connections live
     until it closes, so a vendor that stalls subscriptions at the open still has a ready connection. While both are open, a frame whose raw payload was already recorded from the
     other connection is dropped, so L0 and downstream partitions never hold the same event twice.
@@ -102,6 +109,8 @@ class Handover:
         primary_lease: Lease | None = None,
         lease_ttl_s: float = 0.0,
         close_deadline_s: float = CLOSE_DEADLINE_S,
+        retry_initial_s: float = 2.0,
+        retry_max_s: float = 30.0,
     ) -> None:
         if max_s <= 0 or cooldown_s < 0:
             raise ValueError("max_s must be positive and cooldown_s non-negative")
@@ -113,6 +122,8 @@ class Handover:
             raise ValueError("lease_ttl_s must be positive when a lease ledger is used")
         if close_deadline_s <= 0:
             raise ValueError("close_deadline_s must be positive")
+        if not 0 < retry_initial_s <= retry_max_s:
+            raise ValueError("retry_initial_s must be positive and at most retry_max_s")
         self._factory = adapter_factory
         self._pairs = pairs
         self._request = request
@@ -146,6 +157,14 @@ class Handover:
         self._close_deadline_s = close_deadline_s
         self._closing: set[asyncio.Task[None]] = set()
         self._reopen_after: asyncio.Task[None] | None = None
+        self._retry_initial_s = retry_initial_s
+        self._retry_max_s = retry_max_s
+        self._retry_at: float | None = None
+        self._asked_at: float | None = None
+        self._opening_at = 0.0
+        self._retired_lease: Lease | None = None
+        self._retry_delay = 0.0
+        self._denied_streak = 0
 
     def _current_pairs(self) -> list[tuple[str, str]]:
         return list(self._pairs() if callable(self._pairs) else self._pairs)
@@ -181,7 +200,7 @@ class Handover:
         if self._opening is not None:
             return
         if self._stall_lag_s is not None and self._standby is not None and self._request.peek():
-            # The lag monitor requests once per episode, so a request the standby cannot act on yet stays pending.
+            # Keep a request the standby cannot act on yet pending; the cut-over consumes it.
             lag = self.standby_lag_s()
             now = self._monotonic()
             if (
@@ -190,6 +209,7 @@ class Handover:
                 and (self._last_refresh is None or now - self._last_refresh >= self._refresh_cooldown_s)
             ):
                 self._request.take()
+                self._asked_at = now
                 logger.warning(
                     "[DATA] stage=stream_handover status=STANDBY_REFRESH reason=standby_stalled standby_lag_s=%.1f",
                     lag,
@@ -197,21 +217,33 @@ class Handover:
                 self._last_refresh = now
                 self._refresh_pending = True
             return
-        requested = self._request.take()
-        if not (requested or (self._window is not None and self._window())) or not eligible or self.active:
-            return
         now = self._monotonic()
-        if self._last_start is not None and now - self._last_start < self._cooldown_s:
+        if self._request.take():
+            self._asked_at = now
+        asked = self._asked_at is not None and now - self._asked_at <= _REQUEST_TTL_S
+        if not asked and not (self._window is not None and self._window()):
+            return
+        if self.active:
+            return
+        if not eligible:
+            self._asked_at = None
+            return
+        if self._retry_at is not None:
+            if now < self._retry_at:
+                return
+        elif self._last_start is not None and now - self._last_start < self._cooldown_s:
+            self._asked_at = None
             return
         if self._max_sessions is not None and live_connections >= self._max_sessions:
             self._last_start = now
+            self._asked_at = None
+            self._retry_at = None
             logger.warning(
                 "[DATA] stage=stream_handover status=OPEN_SKIPPED reason=session_cap live=%d cap=%d",
                 live_connections,
                 self._max_sessions,
             )
             return
-        self._last_start = now
         self._start_opening()
 
     async def _open(self) -> VendorAdapter | None:
@@ -294,15 +326,27 @@ class Handover:
                 await self._close(adapter)
                 adapter = None
             if adapter is not None:
-                self._standby = _Standby(adapter, asyncio.ensure_future(adapter.recv()), self._monotonic(), lease=lease)
+                now = self._monotonic()
+                # A slow bring-up may have received its first event long before its last pair was subscribed.
+                overlap_s = max(CUT_OVER_OVERLAP_S, math.ceil(now - self._opening_at) + 1)
+                recv_task = asyncio.ensure_future(adapter.recv())
+                self._standby = _Standby(adapter, recv_task, now, overlap_s=overlap_s, lease=lease)
                 self._standby_owner += 1
                 if not self._refresh_overlap:
                     self._seen.clear()
                 self._primary_event_s = -1
                 self._dropped = 0
+                self._last_start = now
+                self._retry_at = None
+                self._retry_delay = 0.0
+                self._asked_at = None
             else:
                 self._release_lease(lease)
                 self._seen.clear()
+                self._retry_delay = (
+                    self._retry_initial_s if self._retry_delay == 0 else min(self._retry_delay * 2, self._retry_max_s)
+                )
+                self._retry_at = self._monotonic() + self._retry_delay
             self._refresh_overlap = False
         if self._ledger is not None:
             await self._tend_leases()
@@ -315,7 +359,9 @@ class Handover:
             return None
         if self._window is not None and self._window():
             return None
-        caught_up = standby.first_event_s is not None and self._primary_event_s >= standby.first_event_s
+        caught_up = (
+            standby.first_event_s is not None and self._primary_event_s >= standby.first_event_s + standby.overlap_s
+        )
         expired = self._monotonic() - standby.started >= self._max_s
         if not (caught_up or expired):
             return None
@@ -377,6 +423,7 @@ class Handover:
         self._seen.clear()
         # The swap a pending request asked for has just happened; keeping it would open a spurious standby.
         self._request.take()
+        self._asked_at = None
         self._take_over_primary_lease(standby.lease)
         return CutOver(standby.adapter, standby.recv_task)
 
@@ -418,6 +465,7 @@ class Handover:
 
     def release_primary_lease(self) -> None:
         """Return this process's PRIMARY slot to the ledger; call once the receive loop has stopped."""
+        self.release_retired_lease()
         lease, self._primary_lease = self._primary_lease, None
         self._release_lease(lease)
 
@@ -427,10 +475,15 @@ class Handover:
             try:
                 self._opening_lease = self._ledger.acquire(self._owner, LeaseRole.STANDBY)
             except LeaseUnavailable:
-                logger.warning("[DATA] stage=stream_handover status=OPEN_SKIPPED reason=lease_denied")
+                self._denied_streak += 1
+                log = logger.warning if self._denied_streak == 1 else logger.debug
+                log("[DATA] stage=stream_handover status=OPEN_SKIPPED reason=lease_denied")
+                self._retry_at = self._monotonic() + self._retry_initial_s
                 return False
+        self._opening_at = self._monotonic()
         self._opening = asyncio.ensure_future(self._open())
-        logger.warning("[DATA] stage=stream_handover status=STARTED")
+        logger.warning("[DATA] stage=stream_handover status=STARTED denied=%d", self._denied_streak)
+        self._denied_streak = 0
         return True
 
     async def _lose_standby(self, reason: str, cause: BaseException | None = None) -> None:
@@ -523,7 +576,13 @@ class Handover:
                 self._release_lease(standby_lease)
         if self._primary_lease is None:
             self._primary_lease = self._acquire_primary()
-        self._release_lease(retired)
+        self.release_retired_lease()
+        self._retired_lease = retired
+
+    def release_retired_lease(self) -> None:
+        """Return the replaced connection's slot; call once its socket is closed, so live sockets never exceed the cap."""
+        lease, self._retired_lease = self._retired_lease, None
+        self._release_lease(lease)
 
     def _release_lease(self, lease: Lease | None) -> None:
         if self._ledger is None or lease is None:

@@ -165,7 +165,10 @@ def _attribute(
 
 
 class LagMonitor:
-    """Alerts once per episode when the windowed median delivery lag exceeds `threshold_s`, then calls `on_exceeded`.
+    """Alerts once per episode when the windowed median delivery lag exceeds `threshold_s`.
+
+    `on_exceeded` is called at every judged window whose median exceeds the active handover threshold:
+    `open_burst_threshold_s` inside the open burst when it is set, otherwise `threshold_s`.
 
     Event times carry one-second resolution, so lag is accurate to about one second. Only every
     `sample_every`-th frame is parsed to keep the receive loop cheap. `observe` never raises.
@@ -187,9 +190,12 @@ class LagMonitor:
         session_close_ns: int | None = None,
         session_open_ns: int | None = None,
         recover_windows: int = LAG_RECOVER_WINDOWS,
+        open_burst_threshold_s: float | None = None,
     ) -> None:
         if threshold_s <= 0 or window_s <= 0:
             raise ValueError("threshold_s and window_s must be positive")
+        if open_burst_threshold_s is not None and open_burst_threshold_s <= 0:
+            raise ValueError("open_burst_threshold_s must be positive when set")
         if sample_every < 1 or min_samples < 1:
             raise ValueError("sample_every and min_samples must be >= 1")
         if recover_windows < 1:
@@ -203,6 +209,7 @@ class LagMonitor:
         self._session_close_s = None if session_close_ns is None else session_close_ns / _NS
         self._session_open_s = None if session_open_ns is None else session_open_ns / _NS
         self._recover_windows = recover_windows
+        self._open_burst_threshold_s = open_burst_threshold_s
         self._seen = 0
         self._window_id: int | None = None
         self._lags: list[float] = []
@@ -250,6 +257,14 @@ class LagMonitor:
         if self._session_close_s is None:
             return False
         return event_s >= self._session_close_s and recv_s >= self._session_close_s + LAG_POST_CLOSE_GRACE_S
+
+    def _handover_threshold_s(self, window_start_s: float) -> float:
+        if self._open_burst_threshold_s is None or self._session_open_s is None:
+            return self._threshold_s
+        since_open = window_start_s - self._session_open_s
+        if 0 <= since_open < LAG_OPEN_BURST_S:
+            return self._open_burst_threshold_s
+        return self._threshold_s
 
     def _close_window(self) -> None:
         all_lags, self._lags = self._lags, []
@@ -305,8 +320,6 @@ class LagMonitor:
                 attribution.since_open_s,
                 process_identity_tags(),
             )
-            if self._on_exceeded is not None:
-                self._on_exceeded()
         elif self._alerted and p50 <= self._threshold_s / 2:
             self._healthy_streak += 1
             if self._healthy_streak >= self._recover_windows:
@@ -337,3 +350,5 @@ class LagMonitor:
                 )
         elif self._alerted:
             self._healthy_streak = 0
+        if self._on_exceeded is not None and p50 > self._handover_threshold_s(min(recvs)):
+            self._on_exceeded()

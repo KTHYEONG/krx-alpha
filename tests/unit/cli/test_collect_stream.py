@@ -466,6 +466,38 @@ def _run_shard(tmp_path, monkeypatch, *, index, symbols, env):
     return rc, captured, journal_tags, ledger_file
 
 
+def test_both_shards_wire_early_handover_without_window(tmp_path, monkeypatch) -> None:
+    from src.cli import collect_stream
+    from src.realtime.lag_monitor import LagMonitor
+    from src.realtime.streaming_child import HandoverSettings
+
+    monitors: list[dict] = []
+    settings_seen: list[tuple[tuple, dict]] = []
+
+    class _Monitor(LagMonitor):
+        def __init__(self, **kw) -> None:
+            monitors.append(kw)
+            super().__init__(**kw)
+
+    def _settings(*args, **kw):
+        settings_seen.append((args, kw))
+        return HandoverSettings(*args, **kw)
+
+    monkeypatch.setattr(collect_stream, "LagMonitor", _Monitor)
+    monkeypatch.setattr(collect_stream, "HandoverSettings", _settings)
+    for index in (0, 1):
+        rc, _, _, _ = _run_shard(tmp_path, monkeypatch, index=index, symbols="005930", env={})
+        assert rc == 0
+    assert len(monitors) == 2 and len(settings_seen) == 2
+    for kw in monitors:
+        assert kw["on_exceeded"] is not None
+        assert kw["open_burst_threshold_s"] == 3.0
+    for args, kw in settings_seen:
+        assert args[3] is None
+        assert kw["retry_initial_s"] == 2.0
+        assert kw["retry_max_s"] == 30.0
+
+
 def test_collect_stream_shard_arguments_default_to_the_legacy_shard() -> None:
     from src.cli.main import build_parser
 
@@ -648,8 +680,8 @@ def test_shard_primary_release_failure_is_logged_and_the_run_completes(tmp_path,
     assert "status=RELEASE_FAILED reason=ledger_unavailable" in caplog.text
 
 
-@pytest.mark.parametrize(("index", "requests_standby"), [(0, True), (1, False)])
-def test_only_shard_zero_requests_lag_standbys(tmp_path, monkeypatch, index, requests_standby) -> None:
+@pytest.mark.parametrize("index", [0, 1])
+def test_every_ls_shard_requests_lag_standbys(tmp_path, monkeypatch, index) -> None:
     from src.cli import collect_stream
 
     seen: list[object] = []
@@ -666,7 +698,7 @@ def test_only_shard_zero_requests_lag_standbys(tmp_path, monkeypatch, index, req
 
     assert rc == 0
     assert len(seen) == 1
-    assert (seen[0] is not None) is requests_standby
+    assert seen[0] is not None
 
 
 def _pin_watch_clock(monkeypatch, at) -> None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import itertools
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -88,20 +89,30 @@ async def _until(cond: Callable[[], bool]) -> None:
 
 class _Rig:
     def __init__(
-        self, *, new: _Adapter, max_s: float = 60.0, cooldown_s: float = 0.0, window: Callable[[], bool] | None = None
+        self,
+        *,
+        new: _Adapter,
+        max_s: float = 60.0,
+        cooldown_s: float = 0.0,
+        window: Callable[[], bool] | None = None,
+        later: _Adapter | None = None,
+        retry_initial_s: float = 2.0,
     ) -> None:
         self.old = _Adapter()
         self.new = new
+        self.later = later
         self.calls = 0
         self.request = SwapRequest()
 
         def _factory() -> _Adapter:
             self.calls += 1
+            if self.calls > 1 and later is not None:
+                return later
             return self.new
 
         self.handover = Handover(
             adapter_factory=_factory, pairs=_PAIRS, request=self.request, max_s=max_s, cooldown_s=cooldown_s,
-            window=window,
+            window=window, retry_initial_s=retry_initial_s, retry_max_s=max(retry_initial_s, 30.0),
         )
         self.sink = _Sink()
         self.stop = asyncio.Event()
@@ -142,11 +153,15 @@ async def test_cut_over_after_old_connection_catches_up_without_duplicates() -> 
     await _until(lambda: "o1" in rig.sink.raws)
     assert not rig.old.closed
     rig.old.q.put_nowait(_frame("x1", "090020", "old"))
+    rig.old.q.put_nowait(_frame("o2", "090021", "old"))
+    await _until(lambda: "o2" in rig.sink.raws)
+    assert not rig.old.closed  # stamps are whole seconds: the standby may have missed the start of its first one
+    rig.old.q.put_nowait(_frame("o3", "090022", "old"))
     await _until(lambda: rig.old.closed)
     rig.new.q.put_nowait(_frame("n2", "090021", "new"))
     await _until(lambda: "n2" in rig.sink.raws)
     assert await rig.finish() == "stopped"
-    assert sorted(rig.sink.raws) == ["n2", "o0", "o1", "x1"]
+    assert sorted(rig.sink.raws) == ["n2", "o0", "o1", "o2", "o3", "x1"]
     assert rig.new.closed
 
 
@@ -210,6 +225,124 @@ async def test_forced_cut_over_when_old_never_catches_up() -> None:
 
 
 @_sync
+async def test_failed_open_is_retried_without_new_request() -> None:
+    later = _Adapter()
+    rig = _Rig(new=_Adapter(accept=False), later=later, cooldown_s=3600.0, retry_initial_s=0.05)
+    rig.start()
+    await rig.first_frame()
+    rig.request.request()
+    await _until(lambda: later.subscribed)
+    later.q.put_nowait(_frame("r1", "090005", "new"))
+    rig.old.q.put_nowait(_frame("late", "090007", "old"))
+    await _until(lambda: rig.old.closed)
+    assert rig.calls == 2
+    assert await rig.finish() == "stopped"
+
+
+@_sync
+async def test_retry_wait_doubles_and_caps() -> None:
+    clock = [0.0]
+    starts: list[float] = []
+
+    def factory() -> _Adapter:
+        starts.append(clock[0])
+        return _Adapter(accept=False)
+
+    request = SwapRequest()
+    handover = Handover(
+        adapter_factory=factory, pairs=_PAIRS, request=request, max_s=60.0, cooldown_s=0.0,
+        monotonic=lambda: clock[0], retry_initial_s=2.0, retry_max_s=10.0,
+    )
+    primary = asyncio.ensure_future(asyncio.Event().wait())
+    try:
+        while len(starts) < 6:
+            request.request()  # the lag monitor keeps asking while the lag lasts
+            handover.maybe_start(eligible=True)
+            await asyncio.sleep(0.01)
+            done = {task for task in handover.tasks() if task.done()}
+            await handover.step(done, primary)
+            clock[0] += 0.5
+    finally:
+        primary.cancel()
+        await handover.aclose()
+    assert [later - earlier for earlier, later in itertools.pairwise(starts)] == [2.0, 4.0, 8.0, 10.0, 10.0]
+
+
+@_sync
+async def test_retry_lapses_when_the_monitor_stops_asking() -> None:
+    clock = [0.0]
+    starts: list[float] = []
+
+    def factory() -> _Adapter:
+        starts.append(clock[0])
+        return _Adapter(accept=False)
+
+    request = SwapRequest()
+    handover = Handover(
+        adapter_factory=factory, pairs=_PAIRS, request=request, max_s=60.0, cooldown_s=0.0,
+        monotonic=lambda: clock[0], retry_initial_s=2.0, retry_max_s=30.0,
+    )
+    primary = asyncio.ensure_future(asyncio.Event().wait())
+    request.request()
+    try:
+        while clock[0] < 60.0:
+            handover.maybe_start(eligible=True)
+            await asyncio.sleep(0.002)
+            await handover.step({task for task in handover.tasks() if task.done()}, primary)
+            clock[0] += 1.0
+    finally:
+        primary.cancel()
+        await handover.aclose()
+    assert starts == [0.0, 2.0, 6.0]
+
+
+@_sync
+async def test_failed_refresh_is_retried_inside_the_success_cooldown() -> None:
+    clock = [0.0]
+    accept = [True, False, True]
+    made: list[_Adapter] = []
+
+    def factory() -> _Adapter:
+        made.append(_Adapter(accept=accept[len(made)]))
+        return made[-1]
+
+    request = SwapRequest()
+    handover = Handover(
+        adapter_factory=factory, pairs=_PAIRS, request=request, max_s=600.0, cooldown_s=3600.0,
+        monotonic=lambda: clock[0], stall_lag_s=5.0, refresh_cooldown_s=0.0, retry_initial_s=2.0,
+    )
+    primary = asyncio.ensure_future(asyncio.Event().wait())
+    try:
+        async with asyncio.timeout(2.0):
+            while len(made) < 3 or handover._standby is None:
+                request.request()
+                handover.maybe_start(eligible=True)
+                await asyncio.sleep(0.002)
+                await handover.step({task for task in handover.tasks() if task.done()}, primary)
+                clock[0] += 0.5
+        assert handover._standby.adapter is made[2]
+    finally:
+        primary.cancel()
+        await handover.aclose()
+
+
+@_sync
+async def test_cooldown_applies_after_success_only() -> None:
+    rig = _Rig(new=_Adapter(), cooldown_s=3600.0)
+    rig.start()
+    await rig.first_frame()
+    rig.request.request()
+    await _until(lambda: rig.new.subscribed)
+    rig.new.q.put_nowait(_frame("c1", "090005", "new"))
+    rig.old.q.put_nowait(_frame("late", "090007", "old"))
+    await _until(lambda: rig.old.closed)
+    rig.request.request()
+    await asyncio.sleep(0.05)
+    assert rig.calls == 1
+    assert await rig.finish() == "stopped"
+
+
+@_sync
 async def test_requests_before_first_frame_or_within_cooldown_are_ignored() -> None:
     rig = _Rig(new=_Adapter(), cooldown_s=3600.0)
     rig.start()
@@ -220,7 +353,7 @@ async def test_requests_before_first_frame_or_within_cooldown_are_ignored() -> N
     rig.request.request()
     await _until(lambda: rig.new.subscribed)
     rig.new.q.put_nowait(_frame("x1", "090005", "new"))
-    rig.old.q.put_nowait(_frame("x1", "090005", "old"))
+    rig.old.q.put_nowait(_frame("late", "090007", "old"))
     await _until(lambda: rig.old.closed)
     rig.request.request()
     await asyncio.sleep(0.05)
@@ -1051,3 +1184,50 @@ def test_close_deadline_validated() -> None:
         Handover(adapter_factory=_Adapter, pairs=_PAIRS, request=SwapRequest(), max_s=10, cooldown_s=0, close_deadline_s=0)
     with pytest.raises(ValueError, match="close_deadline_s"):
         RealtimeStreamer(adapter=_Adapter(), sink=_Sink(), replay_pairs=_PAIRS, close_deadline_s=0)
+
+
+@pytest.mark.parametrize(("initial", "cap"), [(0.0, 30.0), (5.0, 2.0)])
+def test_retry_wait_bounds_are_validated(initial: float, cap: float) -> None:
+    with pytest.raises(ValueError, match="retry_initial_s"):
+        Handover(
+            adapter_factory=_Adapter, pairs=_PAIRS, request=SwapRequest(), max_s=1.0, cooldown_s=0.0,
+            retry_initial_s=initial, retry_max_s=cap,
+        )
+
+
+def test_session_cap_drops_the_request(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    request = SwapRequest()
+    handover = Handover(
+        adapter_factory=_Adapter, pairs=_PAIRS, request=request, max_s=1.0, cooldown_s=0.0, max_sessions=1
+    )
+    request.request()
+    handover.maybe_start(eligible=True, live_connections=1)
+    handover.maybe_start(eligible=True, live_connections=1)
+    assert not handover.active
+    assert caplog.text.count("reason=session_cap") == 1
+
+
+@_sync
+async def test_slow_bring_up_extends_the_cut_over_overlap() -> None:
+    clock = [0.0]
+    request = SwapRequest()
+    handover = Handover(
+        adapter_factory=_Adapter, pairs=_PAIRS, request=request, max_s=60.0, cooldown_s=0.0, monotonic=lambda: clock[0]
+    )
+    primary = asyncio.ensure_future(asyncio.Event().wait())
+    try:
+        request.request()
+        handover.maybe_start(eligible=True)
+        opening = handover.tasks()
+        await asyncio.wait(opening)
+        clock[0] = 4.0
+        await handover.step(opening, primary)
+        handover.admit(_frame("s1", "090020", "new"), from_standby=True)
+        handover.admit(_frame("o1", "090024", "old"), from_standby=False)
+        assert await handover.step(set(), primary) is None
+        handover.admit(_frame("o2", "090025", "old"), from_standby=False)
+        assert await handover.step(set(), primary) is not None
+    finally:
+        primary.cancel()
+        await handover.aclose()

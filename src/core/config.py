@@ -128,7 +128,11 @@ class CollectorSettings(BaseSettings):
     handover_state_interval_s: float = Field(default=60.0, gt=0)
     lag_handover_enabled: bool = True
     lag_handover_max_s: float = Field(default=120.0, gt=0)
-    lag_handover_cooldown_s: float = Field(default=300.0, ge=0)
+    lag_handover_cooldown_s: float = Field(default=60.0, ge=0)
+    # A fresh LS socket can stall again inside the open burst, so that burst uses a lower handover threshold.
+    lag_handover_open_threshold_s: float = Field(default=3.0, gt=0)
+    lag_handover_retry_initial_s: float = Field(default=2.0, gt=0)
+    lag_handover_retry_max_s: float = Field(default=30.0, gt=0)
     lag_handover_standby_refresh_enabled: bool = True
     lag_handover_refresh_cooldown_s: float = Field(default=30.0, ge=0)
     # Per-session pair cap of one DB connection (probe-verified 50 pairs); raise only with a new probe report.
@@ -235,7 +239,7 @@ class CollectorSettings(BaseSettings):
 
     @model_validator(mode="after")
     def check_ls_sharding_capacity(self) -> CollectorSettings:
-        """Keep one LS session for the shard-0 standby when sharding, and the static budget non-negative."""
+        """Keep one spare LS session when sharding (it serves either shard's handover), and the static budget non-negative."""
         if self.ls_active_sessions >= 2 and self.ls_active_sessions > self.ls_max_sessions - 1:
             raise ValueError(
                 f"ls_active_sessions {self.ls_active_sessions} must be <= ls_max_sessions - 1 ({self.ls_max_sessions - 1})"

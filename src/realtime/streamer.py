@@ -332,6 +332,9 @@ class RealtimeStreamer:
             await close_within(self._adapter, self._close_deadline_s, role="retired")
         except Exception:  # the retired connection is already replaced
             logger.debug("[DATA] stage=stream_close status=SUPPRESSED reason=retired")
+        finally:
+            if self._handover is not None:
+                self._handover.release_retired_lease()
 
     def _note_retry_acks(self, acks: Sequence[VendorAck]) -> None:
         recovered = sum(1 for ack in acks if ack.accepted)

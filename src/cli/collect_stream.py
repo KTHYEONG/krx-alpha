@@ -517,7 +517,7 @@ async def run_regular_stream(
                 swap_request,
                 settings.lag_handover_max_s,
                 settings.lag_handover_cooldown_s,
-                open_watch.standby_window if profile.proactive_handover and shard_index == 0 else None,
+                None,
                 max_sessions=settings.ls_max_sessions,
                 stall_lag_s=AuditSettings().latency_alert_threshold_s
                 if settings.lag_handover_standby_refresh_enabled
@@ -528,6 +528,8 @@ async def run_regular_stream(
                 primary_lease=primary,
                 lease_ttl_s=settings.ws_lease_ttl_s,
                 state_interval_s=settings.handover_state_interval_s,
+                retry_initial_s=settings.lag_handover_retry_initial_s,
+                retry_max_s=settings.lag_handover_retry_max_s,
             )
             if profile.proactive_handover
             or (ledger is not None and not profile.warm_standby and profile.pair_plan is None)
@@ -572,8 +574,9 @@ async def run_regular_stream(
             streamer_factory=streamer_factory,
             lag_monitor=LagMonitor(
                 threshold_s=AuditSettings().latency_alert_threshold_s,
-                # Only shard 0 may open standbys: the spare LS session is then never contended across shards.
-                on_exceeded=swap_request.request if profile.proactive_handover and shard_index == 0 else None,
+                # Both shards may ask: the third LS seat is shared through the lease ledger, and the loser retries.
+                on_exceeded=swap_request.request if profile.proactive_handover else None,
+                open_burst_threshold_s=settings.lag_handover_open_threshold_s if profile.proactive_handover else None,
                 session_close_ns=getattr(session.manifest, "expected_close_ns", 0) or None,
                 session_open_ns=_regular_open_ns(anchors) if venue == "krx" else None,
             ),

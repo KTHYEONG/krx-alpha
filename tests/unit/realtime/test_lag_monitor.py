@@ -98,16 +98,18 @@ def test_late_minority_connection_does_not_alert(caplog: pytest.LogCaptureFixtur
     assert "status=CRITICAL" not in caplog.text
 
 
-def test_dominant_connection_lag_still_alerts() -> None:
+def test_dominant_connection_lag_still_alerts(caplog: pytest.LogCaptureFixture) -> None:
     calls: list[int] = []
     monitor = LagMonitor(threshold_s=10.0, sample_every=1, on_exceeded=lambda: calls.append(1))
-    for sec in range(32400, 32420):
-        for _ in range(8):
-            monitor.observe(_frame(sec + 0.5, sec - 30, conn="primary"))
-        for _ in range(2):
-            monitor.observe(_frame(sec + 0.5, sec, conn="standby"))
+    with caplog.at_level(logging.INFO):
+        for sec in range(32400, 32420):
+            for _ in range(8):
+                monitor.observe(_frame(sec + 0.5, sec - 30, conn="primary"))
+            for _ in range(2):
+                monitor.observe(_frame(sec + 0.5, sec, conn="standby"))
     assert monitor.alerted
-    assert calls == [1]
+    assert calls
+    assert _critical_count(caplog) == 1
 
 
 def test_lagging_disjoint_symbol_shards_still_alert() -> None:
@@ -154,13 +156,49 @@ def test_observe_swallows_unexpected_errors() -> None:
     assert monitor._lags == []
 
 
-def test_on_exceeded_fires_once_per_episode() -> None:
+def _critical_count(caplog: pytest.LogCaptureFixture) -> int:
+    return sum(1 for r in caplog.records if r.levelno == logging.CRITICAL and "stage=ingest_lag" in r.getMessage())
+
+
+def test_on_exceeded_repeats_while_lagging(caplog: pytest.LogCaptureFixture) -> None:
     calls: list[int] = []
     monitor = LagMonitor(threshold_s=10.0, sample_every=1, on_exceeded=lambda: calls.append(1))
-    _feed(monitor, 32400, 20, lag_s=1)
-    _feed(monitor, 32420, 20, lag_s=30)
-    _feed(monitor, 32440, 20, lag_s=40)
-    assert calls == [1]
+    with caplog.at_level(logging.INFO):
+        _feed(monitor, 32400, 20, lag_s=1)
+        _feed(monitor, 32420, 20, lag_s=30)
+    assert len(calls) == 3
+    assert _critical_count(caplog) == 1
+
+
+def test_open_burst_threshold_requests_early(caplog: pytest.LogCaptureFixture) -> None:
+    calls: list[int] = []
+    monitor = LagMonitor(
+        threshold_s=10.0, sample_every=1, on_exceeded=lambda: calls.append(1),
+        session_open_ns=_ns(32400), open_burst_threshold_s=3.0,
+    )
+    with caplog.at_level(logging.INFO):
+        _feed(monitor, 32410, 15, lag_s=5)
+    assert calls
+    assert _critical_count(caplog) == 0
+
+
+def test_outside_burst_uses_main_threshold(caplog: pytest.LogCaptureFixture) -> None:
+    calls: list[int] = []
+    monitor = LagMonitor(
+        threshold_s=10.0, sample_every=1, on_exceeded=lambda: calls.append(1),
+        session_open_ns=_ns(32400), open_burst_threshold_s=3.0,
+    )
+    with caplog.at_level(logging.INFO):
+        _feed(monitor, 32600, 15, lag_s=5)
+    assert not calls
+    with caplog.at_level(logging.INFO):
+        _feed(monitor, 32615, 15, lag_s=11)
+    assert calls
+
+
+def test_open_burst_threshold_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="open_burst_threshold_s"):
+        LagMonitor(threshold_s=10.0, open_burst_threshold_s=0.0)
 
 
 def test_db_preopen_placeholder_event_time_is_not_a_lag(caplog: pytest.LogCaptureFixture) -> None:
@@ -261,7 +299,13 @@ def test_out_of_order_recv_does_not_close_window(caplog: pytest.LogCaptureFixtur
 
 def test_handover_overlap_does_not_flap(caplog: pytest.LogCaptureFixture) -> None:
     calls: list[int] = []
-    monitor = LagMonitor(threshold_s=10.0, sample_every=1, on_exceeded=lambda: calls.append(1))
+    recovered_at_call: list[int] = []
+
+    def on_exceeded() -> None:
+        calls.append(1)
+        recovered_at_call.append(sum("status=RECOVERED" in r.getMessage() for r in caplog.records))
+
+    monitor = LagMonitor(threshold_s=10.0, sample_every=1, on_exceeded=on_exceeded)
     with caplog.at_level(logging.INFO):
         for sec in range(32400, 32420):
             for _ in range(6):
@@ -274,7 +318,8 @@ def test_handover_overlap_does_not_flap(caplog: pytest.LogCaptureFixture) -> Non
     critical = [r for r in caplog.records if r.levelno == logging.CRITICAL]
     recovered = [r for r in caplog.records if "status=RECOVERED" in r.getMessage()]
     assert len(critical) == 1
-    assert calls == [1]
+    assert calls
+    assert not any(recovered_at_call)
     assert len(recovered) <= 1
 
 

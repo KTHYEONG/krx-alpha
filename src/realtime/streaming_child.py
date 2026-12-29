@@ -39,6 +39,8 @@ class HandoverSettings:
     primary_lease: Lease | None = None
     lease_ttl_s: float = 0.0
     state_interval_s: float = 60.0
+    retry_initial_s: float = 2.0
+    retry_max_s: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,8 @@ async def run_streaming_child(
                 owner=handover.owner,
                 primary_lease=handover.primary_lease,
                 lease_ttl_s=handover.lease_ttl_s,
+                retry_initial_s=handover.retry_initial_s,
+                retry_max_s=handover.retry_max_s,
             )
             extra["handover"] = handover_state
             extra["handover_state_interval_s"] = handover.state_interval_s
