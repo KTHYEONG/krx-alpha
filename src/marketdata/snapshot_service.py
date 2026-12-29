@@ -9,7 +9,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Final, Protocol, TypeVar, assert_never, cast
 from zoneinfo import ZoneInfo
@@ -120,8 +120,20 @@ class _JobBudget:
     truncated: bool = False
     first_error: str | None = None
     failed_keys: list[str] = field(default_factory=list)
+    succeeded_keys: set[str] = field(default_factory=set)
+    discard_late: bool = False
 
-    def call(self, fetch: Callable[[], _T]) -> tuple[_T, int] | None:
+    def _late(self) -> bool:
+        return self.discard_late and self.now_fn() >= self.not_after
+
+    def _fail(self, exc: KisApiError, key: str | None) -> None:
+        self.failed += 1
+        if self.first_error is None:
+            self.first_error = str(exc)
+        if key is not None and key not in self.failed_keys:
+            self.failed_keys.append(key)
+
+    def call(self, fetch: Callable[[], _T], key: str | None = None) -> tuple[_T, int] | None:
         """Return ``(result, observed_at_ns)``, or None when the deadline passed or the vendor failed."""
         if self.now_fn() >= self.not_after:
             self.truncated = True
@@ -130,23 +142,22 @@ class _JobBudget:
         try:
             result = fetch()
         except KisApiError as exc:
-            self.failed += 1
-            if self.first_error is None:
-                self.first_error = str(exc)
+            self._fail(exc, key)
+            return None
+        if self._late():
+            self.truncated = True
             return None
         self.succeeded += 1
+        if key is not None:
+            self.succeeded_keys.add(key)
         return result, self.wall_ns()
 
     def each(self, keys: Iterable[str], fetch: Callable[[str], _T]) -> Iterator[tuple[_T, int]]:
         """Fetch keys in order, skipping vendor failures and stopping at the deadline."""
         for key in keys:
-            failed_before = self.failed
-            taken = self.call(partial(fetch, key))
+            taken = self.call(partial(fetch, key), key)
             if taken is not None:
                 yield taken
-            elif self.failed > failed_before:
-                if key not in self.failed_keys:
-                    self.failed_keys.append(key)
             elif self.truncated:
                 return
 
@@ -184,11 +195,7 @@ class _JobBudget:
                     result = fetch(key)
                 except KisApiError as exc:
                     with lock:
-                        self.failed += 1
-                        if self.first_error is None:
-                            self.first_error = str(exc)
-                        if key not in self.failed_keys:
-                            self.failed_keys.append(key)
+                        self._fail(exc, key)
                     continue
                 except BaseException as exc:
                     with lock:
@@ -196,7 +203,11 @@ class _JobBudget:
                     stop.set()
                     return
                 with lock:
+                    if self._late():
+                        self.truncated = True
+                        return
                     self.succeeded += 1
+                    self.succeeded_keys.add(key)
                     results[index] = (result, self.wall_ns())
 
         with ThreadPoolExecutor(max_workers=thread_count) as executor:
@@ -218,10 +229,20 @@ def run_snapshot_job(
     news_seen: set[str],
     now_fn: Callable[[], dt.datetime],
     wall_ns: Callable[[], int] = time.time_ns,
+    retry_keys: tuple[str, ...] | None = None,
 ) -> SnapshotJobResult:
-    """Collect one bounded scheduled job and persist only validated rows."""
+    """Collect one bounded scheduled job and persist only validated rows.
+
+    ``retry_keys`` restricts the job to previously failed keys; results that arrive at or after ``not_after``
+    are then discarded and those keys stay in ``failed_keys``.
+    """
     session_date = store.session_date
-    budget = _JobBudget(not_after=job.not_after, now_fn=now_fn, wall_ns=wall_ns)
+    budget = _JobBudget(
+        not_after=job.not_after, now_fn=now_fn, wall_ns=wall_ns, discard_late=retry_keys is not None
+    )
+
+    def targets(keys: tuple[str, ...]) -> tuple[str, ...]:
+        return keys if retry_keys is None else retry_keys
     cutoff_ns = int(dt.datetime.combine(session_date, settings.news_start, tzinfo=_KST).timestamp()) * 1_000_000_000
 
     def stamp(row: Mapping[str, object], observed: int) -> dict[str, object]:
@@ -234,16 +255,16 @@ def run_snapshot_job(
         rows: list[dict[str, object]] = [
             {**result, "phase": phase, "session_date": session_date, "observed_at_ns": observed}
             for result, observed in budget.each_concurrent(
-                symbols, source.get_auction_book, workers=settings.concurrency
+                targets(symbols), source.get_auction_book, workers=settings.concurrency
             )
         ]
         return append(SnapshotDataset.AUCTION_BOOK, rows)
 
     def investor_estimate() -> int:
-        targets = symbols if investor_estimate_symbols is None else investor_estimate_symbols
+        universe = symbols if investor_estimate_symbols is None else investor_estimate_symbols
         rows = [
             stamp(row, observed)
-            for result, observed in budget.each(targets, source.get_investor_estimate)
+            for result, observed in budget.each(targets(universe), source.get_investor_estimate)
             for row in result
         ]
         return append(SnapshotDataset.INVESTOR_ESTIMATE, rows)
@@ -251,7 +272,7 @@ def run_snapshot_job(
     def program_trade() -> int:
         rows = [
             stamp(result, observed)
-            for result, observed in budget.each(symbols, source.get_program_trade_latest)
+            for result, observed in budget.each(targets(symbols), source.get_program_trade_latest)
             if result is not None
         ]
         return append(SnapshotDataset.PROGRAM_TRADE, rows)
@@ -265,7 +286,9 @@ def run_snapshot_job(
         for fetch, source_tr, list_kind, has_trade_value in lists:
             if budget.truncated:
                 break
-            taken = budget.call(fetch)
+            if retry_keys is not None and list_kind not in retry_keys:
+                continue
+            taken = budget.call(fetch, list_kind)
             if taken is None:
                 continue
             result, observed = taken
@@ -286,7 +309,10 @@ def run_snapshot_job(
         return append(SnapshotDataset.RANKING, rows)
 
     def index_snapshot() -> int:
-        rows = [stamp(result, observed) for result, observed in budget.each(settings.index_codes, source.get_index_snapshot)]
+        rows = [
+            stamp(result, observed)
+            for result, observed in budget.each(targets(settings.index_codes), source.get_index_snapshot)
+        ]
         return append(SnapshotDataset.INDEX_SNAPSHOT, rows)
 
     def index_minute_bars() -> int:
@@ -296,7 +322,7 @@ def run_snapshot_job(
         ).strftime("%H%M00")
         rows = [
             stamp(row, observed)
-            for result, observed in budget.each(settings.index_codes, fetch)
+            for result, observed in budget.each(targets(settings.index_codes), fetch)
             for row in result
             if str(row["bar_time"]) < settled_before
         ]
@@ -359,8 +385,32 @@ def run_snapshot_job(
         rows_added=rows_added,
         truncated=budget.truncated,
         first_error=budget.first_error,
-        failed_keys=tuple(budget.failed_keys),
+        failed_keys=tuple(
+            budget.failed_keys
+            if retry_keys is None
+            else (key for key in retry_keys if key not in budget.succeeded_keys)
+        ),
     )
+
+
+def _merge_retry(prior: SnapshotJobResult, retried: SnapshotJobResult) -> SnapshotJobResult:
+    """Cumulative result of a job after a retry round; ``failed`` becomes the number of keys still missing."""
+    return replace(
+        prior,
+        attempted=prior.attempted + retried.attempted,
+        succeeded=prior.succeeded + retried.succeeded,
+        failed=len(retried.failed_keys),
+        rows_added=prior.rows_added + retried.rows_added,
+        failed_keys=retried.failed_keys,
+    )
+
+
+@dataclass(frozen=True)
+class _Retry:
+    job: SnapshotJob
+    prior: SnapshotJobResult
+    round_index: int
+    due_at: dt.datetime
 
 
 def _format_failed_keys(keys: tuple[str, ...]) -> str:
@@ -393,16 +443,16 @@ def _account_job(tally: _SessionTally, job: SnapshotJob, outcome: SnapshotJobRes
             result.first_error,
             f" failed_keys={_format_failed_keys(result.failed_keys)}" if result.failed else "",
         )
-    elif job.kind in (SnapshotJobKind.RANKING, SnapshotJobKind.INDEX_SNAPSHOT, SnapshotJobKind.NEWS_TITLE):
+    elif not result.failed and job.kind in (
+        SnapshotJobKind.RANKING, SnapshotJobKind.INDEX_SNAPSHOT, SnapshotJobKind.NEWS_TITLE
+    ):
         logger.debug(
-            "[DATA] stage=snapshot_job job=%s attempted=%d failed=%d rows=%d truncated=%s%s",
+            "[DATA] stage=snapshot_job job=%s attempted=%d failed=%d rows=%d truncated=%s",
             result.job_id,
             result.attempted,
             result.failed,
             result.rows_added,
             result.truncated,
-            f" failed_keys={_format_failed_keys(result.failed_keys)} reason={result.first_error}"
-            if result.failed else "",
         )
     else:
         logger.log(
@@ -458,7 +508,7 @@ def run_snapshot_session(
     last_heartbeat: dt.datetime | None = None
     iterations = 0
 
-    def execute(job: SnapshotJob) -> SnapshotJobResult | SnapshotStoreError:
+    def execute(job: SnapshotJob, retry_keys: tuple[str, ...] | None = None) -> SnapshotJobResult | SnapshotStoreError:
         try:
             return run_snapshot_job(
                 job,
@@ -470,20 +520,53 @@ def run_snapshot_session(
                 news_seen=news_seen,
                 now_fn=now_fn,
                 wall_ns=wall_ns,
+                retry_keys=retry_keys,
             )
         except SnapshotStoreError as exc:
             return exc
 
+    retries: list[_Retry] = []
+
+    def settle(job: SnapshotJob, outcome: SnapshotJobResult | SnapshotStoreError, retry: _Retry | None) -> None:
+        """Queue another round for keys still missing, or account the job once."""
+        if isinstance(outcome, SnapshotStoreError):
+            _account_job(tally, job, outcome)
+            return
+        result = outcome if retry is None else _merge_retry(retry.prior, outcome)
+        round_index = 0 if retry is None else retry.round_index + 1
+        delays = settings.failed_key_retry_delays_s
+        if result.failed_keys and round_index < len(delays):
+            due_at = now_fn() + dt.timedelta(seconds=delays[round_index])
+            if due_at < job.not_after:
+                logger.info(
+                    "[DATA] stage=snapshot_retry job=%s round=%d keys=%d reason=%s",
+                    job.job_id,
+                    round_index + 1,
+                    len(result.failed_keys),
+                    result.first_error,
+                )
+                retries.append(_Retry(job, result, round_index, due_at))
+                return
+        _account_job(tally, job, result)
+
     bulk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="snapshot-bulk")
-    pending: deque[tuple[SnapshotJob, Future[SnapshotJobResult | SnapshotStoreError]]] = deque()
+    pending: deque[tuple[SnapshotJob, _Retry | None, Future[SnapshotJobResult | SnapshotStoreError]]] = deque()
+
+    def dispatch(job: SnapshotJob, retry: _Retry | None = None) -> None:
+        keys = None if retry is None else retry.prior.failed_keys
+        if job.kind in BULK_JOB_KINDS:
+            pending.append((job, retry, bulk.submit(execute, job, keys)))
+        else:
+            settle(job, execute(job, keys), retry)
+
     try:
         while True:
             if max_iterations is not None and iterations >= max_iterations:
                 break
             iterations += 1
-            while pending and pending[0][1].done():
-                harvested_job, future = pending.popleft()
-                _account_job(tally, harvested_job, future.result())
+            while pending and pending[0][2].done():
+                harvested_job, harvested_retry, future = pending.popleft()
+                settle(harvested_job, future.result(), harvested_retry)
             now = now_fn()
             if now >= run_end:
                 break
@@ -514,14 +597,22 @@ def run_snapshot_session(
                     stop = True
                     break
                 completed.add(job.job_id)
-                if job.kind in BULK_JOB_KINDS:
-                    pending.append((job, bulk.submit(execute, job)))
-                else:
-                    _account_job(tally, job, execute(job))
+                dispatch(job)
             if stop:
                 break
-            if not due:
+            # Scheduled jobs go first; retries only fill the gaps between them.
+            retry_now = now_fn()
+            # One retry per pass, so a slow one cannot hold back jobs that fall due while it runs.
+            ready = [r for r in retries if r.due_at <= retry_now][:1]
+            for retry in ready:
+                retries.remove(retry)
+                if now_fn() >= retry.job.not_after:
+                    _account_job(tally, retry.job, retry.prior)
+                else:
+                    dispatch(retry.job, retry)
+            if not due and not ready:
                 future_dues = [j.due_at for j in jobs if j.job_id not in completed and j.due_at > now]
+                future_dues.extend(r.due_at for r in retries)
                 wait_options = [settings.idle_sleep_cap_s, (run_end - now).total_seconds()]
                 if future_dues:
                     wait_options.append((min(future_dues) - now).total_seconds())
@@ -543,8 +634,13 @@ def run_snapshot_session(
         raise
     bulk.shutdown(wait=True)
     while pending:
-        drained_job, future = pending.popleft()
-        _account_job(tally, drained_job, future.result())
+        drained_job, drained_retry, future = pending.popleft()
+        outcome = future.result()
+        if drained_retry is not None and not isinstance(outcome, SnapshotStoreError):
+            outcome = _merge_retry(drained_retry.prior, outcome)
+        _account_job(tally, drained_job, outcome)
+    for leftover in retries:
+        _account_job(tally, leftover.job, leftover.prior)
     logger.info(
         "[DATA] stage=snapshot_summary executed=%d expired=%d missed=%d failed_jobs=%d rows=%s coalesced=%d",
         tally.executed,

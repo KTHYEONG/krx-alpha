@@ -528,6 +528,14 @@ class DynamicPairWatcher:
         self._record(acks)
         return len(new)
 
+    def record_retry(self, acks: Sequence[VendorAck]) -> Sequence[VendorAck]:
+        """Record retry acks of admitted pairs so reconnects and membership see them; returns static-pair acks."""
+        static = set(self._static)
+        owned = [ack for ack in acks if (ack.symbol, ack.stream) not in static]
+        if owned:
+            self._record(owned)
+        return [ack for ack in acks if (ack.symbol, ack.stream) in static]
+
     def _record(self, acks: Sequence[VendorAck]) -> None:
         decided = self._wall_ns()
         rows: list[MembershipRow] = []
@@ -558,6 +566,7 @@ class DynamicPairWatcher:
             )
             if ack.accepted:
                 self._accepted.append((ack.symbol, ack.stream))
+                self._rejected.discard((ack.symbol, ack.stream))
             elif ack.code != "timeout":
                 self._rejected.add((ack.symbol, ack.stream))
         try:

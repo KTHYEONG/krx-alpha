@@ -260,3 +260,16 @@ def _day():
     import datetime as dt
 
     return dt.date(2026, 11, 3)
+
+
+def test_retried_admission_rejoins_reconnect_pairs(tmp_path) -> None:
+    watcher = DynamicPairWatcher(
+        feed=_feed(tmp_path), session=_Session(), static_pairs=(("005930", "H0STCNT0"),), poll_s=1.0
+    )
+
+    unowned = watcher.record_retry(
+        [VendorAck("005930", "H0STCNT0", True, "0"), VendorAck("000660", "H0STCNT0", True, "0")]
+    )
+
+    assert [ack.symbol for ack in unowned] == ["005930"]
+    assert ("000660", "H0STCNT0") in watcher.pairs()

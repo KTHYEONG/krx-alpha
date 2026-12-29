@@ -3,6 +3,8 @@ import logging
 import threading
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from src.core.config import SnapshotSettings
 from src.execution.contracts import KisApiError
 from src.execution.kis_client import TR_FLUCTUATION, TR_TRADE_AMOUNT, KisRankingRow
@@ -929,9 +931,10 @@ def test_partial_index_failure_log_includes_key_and_reason(tmp_path, caplog) -> 
             symbols=(), now_fn=lambda: _t(9, 0, 10), sleep_fn=lambda _: None,
             wall_ns=_counter(), max_iterations=1,
         )
-    messages = [r.message for r in caplog.records if "job=index_snapshot@" in r.message]
+    messages = [r.message for r in caplog.records if "stage=snapshot_job job=index_snapshot@" in r.message]
     assert len(messages) == 1
-    assert "failed_keys=1001 reason=TRANSPORT: Timeout" in messages[0]
+    assert "failed_keys=1001" in messages[0]
+    assert "reason=TRANSPORT: Timeout" in messages[0]
 
 
 def test_investor_job_uses_override_while_auction_keeps_full_symbols(tmp_path) -> None:
@@ -1386,3 +1389,196 @@ def test_index_minute_bar_rerun_is_idempotent(tmp_path) -> None:
 
     assert first.rows_added > 0
     assert second.rows_added == 0
+
+
+class _Clock:
+    """Manual KST clock advanced by the session's own sleeps."""
+
+    def __init__(self, start: dt.datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> dt.datetime:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += dt.timedelta(seconds=seconds)
+
+
+def _flaky(failures: int, value):
+    remaining = [failures]
+
+    def behave():
+        if remaining[0] > 0:
+            remaining[0] -= 1
+            raise KisApiError("TRANSPORT", "Timeout")
+        return value
+
+    return behave
+
+
+def test_session_requeries_only_failed_keys_before_deadline(tmp_path, caplog) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    source = _session_source()
+    source.index = {"0001": _index_row("0001"), "1001": _flaky(2, _index_row("1001")), "2001": _index_row("2001")}
+    clock = _Clock(_t(9, 0, 0))
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    observed = _counter()
+    with caplog.at_level(logging.INFO, logger="src.marketdata.snapshot_service"):
+        result = run_snapshot_session(
+            settings=SnapshotSettings(), session_date=SESSION_DATE, source=source, store=store,
+            symbols=(), now_fn=clock, sleep_fn=clock.sleep, wall_ns=observed, max_iterations=12,
+        )
+
+    index_calls = [key for name, key in (c[:2] for c in source.calls) if name == "index"]
+    assert index_calls == ["0001", "1001", "2001", "1001", "1001"]
+    stored = store.frame(SnapshotDataset.INDEX_SNAPSHOT)
+    assert sorted(stored["index_code"].to_list()) == ["0001", "1001", "2001"]
+    by_code = dict(zip(stored["index_code"].to_list(), stored["observed_at_ns"].to_list(), strict=True))
+    assert by_code["1001"] > by_code["2001"]
+    assert result.failed_jobs == 0
+    final = [r for r in caplog.records if "stage=snapshot_job job=index_snapshot@090000" in r.getMessage()]
+    assert final == []
+
+
+def test_surviving_partial_ranking_failure_warns_once(tmp_path, caplog) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    source = _session_source()
+
+    def broken() -> tuple:
+        source.calls.append(("fluctuation", None))
+        raise KisApiError("TRANSPORT", "Timeout")
+
+    source.get_fluctuation_ranking = broken
+    clock = _Clock(_t(9, 0, 0))
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    with caplog.at_level(logging.DEBUG, logger="src.marketdata.snapshot_service"):
+        run_snapshot_session(
+            settings=SnapshotSettings(ranking_interval_s=3600), session_date=SESSION_DATE, source=source,
+            store=store, symbols=(), now_fn=clock, sleep_fn=clock.sleep, wall_ns=_counter(), max_iterations=200,
+        )
+
+    final = [r for r in caplog.records if "stage=snapshot_job job=ranking@090000" in r.getMessage()]
+    assert [r.levelno for r in final] == [logging.WARNING]
+    assert "failed=1" in final[0].getMessage()
+    assert "failed_keys=fluctuation" in final[0].getMessage()
+    first_window = [c for c in source.calls if c[0] == "fluctuation"]
+    assert len(first_window) == 1 + len(SnapshotSettings().failed_key_retry_delays_s)
+
+
+def test_retry_result_arriving_after_deadline_is_not_stored(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    clock = _Clock(_t(8, 59, 58))
+    source = _FakeSource()
+
+    def slow() -> dict:
+        clock.sleep(5)
+        return _index_row("1001")
+
+    source.index = {"1001": slow}
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    result = run_snapshot_job(
+        _job(SnapshotJobKind.INDEX_SNAPSHOT, _t(8, 55), _t(9, 0)), source=source, store=store,
+        settings=SnapshotSettings(), symbols=(), news_seen=set(), now_fn=clock, wall_ns=_counter(),
+        retry_keys=("1001",),
+    )
+
+    assert result.rows_added == 0
+    assert result.failed_keys == ("1001",)
+    assert store.frame(SnapshotDataset.INDEX_SNAPSHOT).height == 0
+
+
+def test_concurrent_retry_discards_results_after_deadline(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    clock = _Clock(_t(8, 59, 58))
+    source = _FakeSource()
+
+    def slow() -> dict:
+        clock.sleep(5)
+        return _auction_row("A")
+
+    source.auction = {"*": slow}
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    result = run_snapshot_job(
+        _job(SnapshotJobKind.AUCTION_OPEN, _t(8, 55), _t(9, 0)), source=source, store=store,
+        settings=SnapshotSettings(concurrency=2), symbols=("A", "B"), news_seen=set(), now_fn=clock,
+        wall_ns=_counter(), retry_keys=("A", "B"),
+    )
+
+    assert result.rows_added == 0
+    assert result.failed_keys == ("A", "B")
+
+
+@pytest.mark.parametrize(("jump_s", "max_iterations"), [(400, 3), (0, 2)])
+def test_unfinished_retry_is_still_accounted_once(tmp_path, caplog, jump_s, max_iterations) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    source = _session_source()
+    source.index = {"*": KisApiError("TRANSPORT", "Timeout")}
+    clock = _Clock(_t(9, 0, 0))
+
+    def sleep(seconds: float) -> None:
+        clock.sleep(jump_s or seconds)
+
+    with caplog.at_level(logging.WARNING, logger="src.marketdata.snapshot_service"):
+        result = run_snapshot_session(
+            settings=SnapshotSettings(), session_date=SESSION_DATE, source=source,
+            store=SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE), symbols=(),
+            now_fn=clock, sleep_fn=sleep, wall_ns=_counter(), max_iterations=max_iterations,
+        )
+
+    first = [r for r in caplog.records if "stage=snapshot_job job=index_snapshot@090000" in r.getMessage()]
+    assert len(first) == 1
+    assert "status=NO_SUCCESS" in first[0].getMessage()
+    assert result.failed_jobs >= 1
+
+
+def test_retry_delays_must_be_positive() -> None:
+    with pytest.raises(ValueError, match="failed_key_retry_delays_s"):
+        SnapshotSettings(failed_key_retry_delays_s=(0.0,))
+
+
+def test_bulk_retry_in_flight_past_session_end_is_accounted_once_as_missing(tmp_path) -> None:
+    from src.core.config import DataPaths
+    from src.storage.snapshot_store import SnapshotStore
+
+    started = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def program() -> dict:
+        calls.append("program")
+        if len(calls) == 1:
+            raise KisApiError("TRANSPORT", "Timeout")
+        started.set()
+        release.wait(timeout=0.5)
+        return _program_row("005930")
+
+    source = _session_source()
+    source.program = {"*": program}
+    clock = _Clock(_t(9, 30, 0))
+
+    def sleep(seconds: float) -> None:
+        started.wait(timeout=0.02)
+        if started.is_set():
+            clock.now = _t(15, 39)
+        else:
+            clock.sleep(seconds)
+
+    store = SnapshotStore(paths=DataPaths(tmp_path), session_date=SESSION_DATE)
+    result = run_snapshot_session(
+        settings=SnapshotSettings(), session_date=SESSION_DATE, source=source, store=store,
+        symbols=("005930",), now_fn=clock, sleep_fn=sleep, wall_ns=_counter(), max_iterations=200,
+    )
+
+    assert calls == ["program", "program"]
+    assert result.failed_jobs >= 1
+    assert store.frame(SnapshotDataset.PROGRAM_TRADE).height == 0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 import pathlib
 import re
@@ -710,7 +711,7 @@ class SnapshotSettings(BaseSettings):
     intraday_end: dt.time = dt.time(15, 30)
     ranking_interval_s: int = 60
     index_interval_s: int = 300
-    index_minute_interval_s: int = 4800
+    index_minute_interval_s: int = 1800
     # A bar is stored only once its end lies at least this many seconds before the poll's due time;
     # vendor bars are stamped by minute start and the in-progress minute is returned.
     index_minute_settle_s: int = Field(default=60, ge=0, le=600)
@@ -718,6 +719,9 @@ class SnapshotSettings(BaseSettings):
     news_start: dt.time = dt.time(8, 0)
     news_interval_s: int = 30
     news_max_pages: int = 30
+    # Waits before each re-query of keys a job failed to fetch; a round that would start at or after the job's
+    # deadline is not scheduled.
+    failed_key_retry_delays_s: tuple[float, ...] = (10.0, 30.0, 60.0, 120.0, 240.0)
     investor_estimate_times: tuple[dt.time, ...] = (
         dt.time(9, 35),
         dt.time(10, 5),
@@ -767,6 +771,8 @@ class SnapshotSettings(BaseSettings):
             raise ValueError("index_minute_interval_s must be in (0, 5400] seconds")
         if self.news_max_pages < 1:
             raise ValueError("news_max_pages must be >= 1")
+        if any(not math.isfinite(d) or d <= 0 for d in self.failed_key_retry_delays_s):
+            raise ValueError("failed_key_retry_delays_s must be positive and finite")
         if self.rest_rate_per_s <= 0:
             raise ValueError("rest_rate_per_s must be positive")
         if self.idle_sleep_cap_s <= 0:

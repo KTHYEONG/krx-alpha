@@ -355,7 +355,7 @@ for k in (sorted(glob.glob("/app/data/l1/snapshot/*")) if session_day else []):
         from src.universe.status_policy import EXCLUSION_FLAG_SOURCES
         extra = status_excluded(pl.read_parquet(f, columns=[x for x in ("symbol", *EXCLUSION_FLAG_SOURCES.values()) if x in pq.read_schema(f).names]), plan, EXCLUSION_FLAG_SOURCES); exp += len(extra)
     if kind == "investor_estimate" and "observed_at_ns" in df.columns:  # rows are cumulative per poll (5 buckets x symbols at the last poll); total rows depend on the poll schedule, so judge the last poll only
-        last = int(df["observed_at_ns"].max()); n = int((df["observed_at_ns"] >= last - 180 * 10**9).sum()); exp, lo = 5 * len(plan), 0.95
+        last = int(df["observed_at_ns"].max()); n = int((df["observed_at_ns"] >= last - 600 * 10**9).sum()); exp, lo = 5 * len(plan), 0.95
     if kind == "ranking" and "observed_at_ns" in df.columns:  # a gainers list on a broad down day returns < 30 names per poll (11-23: 21-29 rows, min change 0.0%); judge polls (2 lists x 390), not rows
         n = int(df["observed_at_ns"].n_unique()); exp, lo = FIX[kind][0] / 30, 0.96
     sd = int((df["session_date"].cast(pl.String) != D).sum()) if "session_date" in df.columns else 0

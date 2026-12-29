@@ -111,6 +111,7 @@ class KisRealtimeAdapter:
         self._live_key: tuple[str, str] | None = None
         self._late_acks = 0
         self._subscribed: list[tuple[str, str]] = []
+        self._rejected: dict[tuple[str, str], None] = {}
 
     async def connect(self) -> None:
         if self._lease is not None:
@@ -146,6 +147,7 @@ class KisRealtimeAdapter:
         self._live_key = None
         self._late_acks = 0
         self._subscribed = []
+        self._rejected = {}
 
     async def subscribe(self, pairs: list[tuple[str, str]]) -> list[VendorAck]:
         """Subscribe pairs sequentially; returns acks in send order."""
@@ -166,13 +168,26 @@ class KisRealtimeAdapter:
                 raise VendorDisconnected(f"subscribe_failed:{type(exc).__name__}") from exc
             ack = await self._await_subscribe_ack(symbol, stream)
             acks.append(ack)
-            if ack.accepted:
-                self._subscribed.append((symbol, stream))
+            self._note_ack_result(ack)
         return acks
 
     def subscribed_pairs(self) -> tuple[tuple[str, str], ...]:
         """Pairs accepted on the current connection (reset on connect)."""
         return tuple(self._subscribed)
+
+    def rejected_pairs(self) -> tuple[tuple[str, str], ...]:
+        """Pairs the vendor refused on this connection and may be asked for again (timeouts are ambiguous)."""
+        return tuple(self._rejected)
+
+    def _note_ack_result(self, ack: VendorAck) -> None:
+        pair = (ack.symbol, ack.stream)
+        if ack.accepted:
+            self._subscribed.append(pair)
+            self._rejected.pop(pair, None)
+        elif ack.code == "timeout":
+            self._rejected.pop(pair, None)
+        else:
+            self._rejected[pair] = None
 
     async def subscribe_live(self, pairs: list[tuple[str, str]]) -> list[VendorAck]:
         """Subscribe while recv() is running; acks are routed through recv(); never reads the socket itself.
@@ -189,6 +204,8 @@ class KisRealtimeAdapter:
             for symbol, stream in pairs:
                 if stream not in self._allowed:
                     raise VendorDisconnected(f"route_mismatch:{stream}")
+                if (symbol, stream) in self._subscribed:
+                    continue
                 try:
                     await self._ws.send_str(
                         json.dumps({
@@ -200,8 +217,7 @@ class KisRealtimeAdapter:
                     raise VendorDisconnected(f"subscribe_failed:{type(exc).__name__}") from exc
                 ack = await self._await_live_ack(symbol, stream)
                 acks.append(ack)
-                if ack.accepted:
-                    self._subscribed.append((symbol, stream))
+                self._note_ack_result(ack)
             return acks
 
     async def _await_live_ack(self, symbol: str, stream: str) -> VendorAck:

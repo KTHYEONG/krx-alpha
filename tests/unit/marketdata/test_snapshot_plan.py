@@ -152,7 +152,8 @@ def _index_minute_dues(settings) -> list[str]:
 def test_index_minute_bar_includes_post_close_fetch() -> None:
     from src.core.config import SnapshotSettings
 
-    assert _index_minute_dues(SnapshotSettings()) == ["10:20", "11:40", "13:00", "14:20", "15:30", "15:35"]
+    dues = _index_minute_dues(SnapshotSettings())
+    assert dues == [f"{h:02d}:{m:02d}" for h in range(9, 16) for m in (0, 30) if (9, 30) <= (h, m) <= (15, 30)] + ["15:35"]
 
 
 def test_index_minute_bar_post_close_shifts_with_close() -> None:
@@ -164,3 +165,12 @@ def test_index_minute_bar_post_close_shifts_with_close() -> None:
     shifted = shift_snapshot_settings(SnapshotSettings(), _csat_anchors(dt.date(2026, 11, 19)))
 
     assert _index_minute_dues(shifted)[-1] == "16:35"
+
+
+def test_one_failed_index_minute_poll_stays_within_vendor_lookback() -> None:
+    from src.core.config import SnapshotSettings
+
+    # The vendor page holds about 100 one-minute bars and has no time cursor.
+    dues = [int(t[:2]) * 60 + int(t[3:]) for t in ["09:00", *_index_minute_dues(SnapshotSettings())]]
+
+    assert max(later - earlier for earlier, later in zip(dues, dues[2:], strict=False)) <= 100

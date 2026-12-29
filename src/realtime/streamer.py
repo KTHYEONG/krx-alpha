@@ -10,7 +10,7 @@ import math
 import random
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -38,6 +38,7 @@ from src.realtime.contracts import (
     VendorDisconnected,
 )
 from src.realtime.ls_limits import stream_disconnect_reason
+from src.realtime.rejected_retry import REJECTED_RETRY_DELAYS_S, RejectionRetryable, retry_rejected_pairs
 from src.realtime.session import CollectorSession
 from src.storage.journal import JournalWriteError
 
@@ -207,6 +208,10 @@ class LiveSubscriptionWatch(Protocol):
 
     async def run(self, adapter_of: Callable[[], Any], stop: asyncio.Event) -> None: ...
 
+    def record_retry(self, acks: Sequence[VendorAck]) -> Sequence[VendorAck]:
+        """Record retry acks of pairs the watcher owns; returns the acks it does not own."""
+        ...
+
 
 class RealtimeStreamer:
     """Reconnect/flush loop driving one vendor adapter into one frame sink.
@@ -240,6 +245,7 @@ class RealtimeStreamer:
         live_watch: LiveSubscriptionWatch | None = None,
         observer: StreamObserver | None = None,
         close_deadline_s: float = CLOSE_DEADLINE_S,
+        rejected_retry_delays_s: tuple[float, ...] = REJECTED_RETRY_DELAYS_S,
     ) -> None:
         if close_deadline_s <= 0:
             raise ValueError(f"close_deadline_s must be positive, got {close_deadline_s}")
@@ -261,6 +267,7 @@ class RealtimeStreamer:
         self._silence_poll_interval_s = silence_poll_interval_s
         self._handover_state_interval_s = handover_state_interval_s
         self._close_deadline_s = close_deadline_s
+        self._rejected_retry_delays_s = rejected_retry_delays_s
         self._backoff_max_s = backoff_max_s
         self._rng = rng
         self._wall_ns = wall_ns
@@ -326,6 +333,14 @@ class RealtimeStreamer:
         except Exception:  # the retired connection is already replaced
             logger.debug("[DATA] stage=stream_close status=SUPPRESSED reason=retired")
 
+    def _note_retry_acks(self, acks: Sequence[VendorAck]) -> None:
+        recovered = sum(1 for ack in acks if ack.accepted)
+        if self._observer is not None and recovered:
+            self._observer.on_acks(planned=0, accepted=recovered, rejected=-recovered)
+        unowned = self._live_watch.record_retry(acks) if self._live_watch is not None else acks
+        for ack in unowned:
+            self._sink.note_ack(self._adapter.name, ack)
+
     def _connect_pairs(self) -> list[tuple[str, str]]:
         if self._pairs_provider is None:
             return self._replay_pairs
@@ -356,6 +371,7 @@ class RealtimeStreamer:
         """
         frames = 0
         watch_task: asyncio.Future[Any] | None = None
+        retry_task: asyncio.Future[Any] | None = None
         try:
             await self._adapter.connect()
             connect_pairs = self._connect_pairs()
@@ -398,6 +414,15 @@ class RealtimeStreamer:
             stop_task = asyncio.ensure_future(stop.wait())
             if self._live_watch is not None:
                 watch_task = asyncio.ensure_future(self._live_watch.run(lambda: self._adapter, stop))
+            if isinstance(self._adapter, RejectionRetryable):
+                retry_task = asyncio.ensure_future(
+                    retry_rejected_pairs(
+                        lambda: self._adapter,
+                        self._note_retry_acks,
+                        delays_s=self._rejected_retry_delays_s,
+                        monotonic=self._monotonic,
+                    )
+                )
             try:
                 while not stop.is_set():
                     limit = self._silence_limit() if self._silence_limit is not None else None
@@ -474,6 +499,8 @@ class RealtimeStreamer:
                 pendings: list[asyncio.Future[Any]] = [recv_task, stop_task]
                 if watch_task is not None:
                     pendings.append(watch_task)
+                if retry_task is not None:
+                    pendings.append(retry_task)
                 for pending in pendings:
                     pending.cancel()
                 primary_error = sys.exception()

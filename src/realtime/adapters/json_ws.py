@@ -114,6 +114,7 @@ class JsonWsOAuthAdapter(ABC):
         self._live_waiter: asyncio.Future[str] | None = None
         self._late_acks = 0
         self._subscribed: list[tuple[str, str]] = []
+        self._rejected: dict[tuple[str, str], str] = {}
         self._rejected_hold = rejected_hold
 
     @property
@@ -176,6 +177,13 @@ class JsonWsOAuthAdapter(ABC):
             ack.code,
             self._rejected_hold.hold_s,
         )
+
+    def _track_rejection(self, ack: VendorAck) -> None:
+        pair = (ack.symbol, ack.stream)
+        if ack.accepted or ack.code == "timeout" or ack.code.startswith(LOCAL_REJECT_PREFIX):
+            self._rejected.pop(pair, None)
+        else:
+            self._rejected[pair] = ack.code
 
     def _auth_suspects(self, acks: list[VendorAck]) -> list[VendorAck]:
         """Answered vendor rejections that may mean a bad token (local and pair-specific rejections excluded)."""
@@ -259,6 +267,7 @@ class JsonWsOAuthAdapter(ABC):
         self._live_waiter = None
         self._late_acks = 0
         self._subscribed = []
+        self._rejected = {}
 
     async def _replace_rejected_token(self, token: str) -> None:
         try:
@@ -342,6 +351,7 @@ class JsonWsOAuthAdapter(ABC):
             self._check_ack_code(rsp_cd)
             ack = VendorAck(symbol, stream, rsp_cd == "00000", rsp_cd)
             acks.append(ack)
+            self._track_rejection(ack)
             self._note_vendor_rejection(ack, session_proven=any(a.accepted for a in acks))
         self._subscribed.extend((a.symbol, a.stream) for a in acks if a.accepted)
         suspects = self._auth_suspects(acks)
@@ -370,6 +380,8 @@ class JsonWsOAuthAdapter(ABC):
             acks: list[VendorAck] = []
             sent = 0
             for symbol, stream in pairs:
+                if (symbol, stream) in self._subscribed:
+                    continue
                 local = self._local_reject(symbol, stream)
                 if local is not None:
                     acks.append(local)
@@ -392,6 +404,7 @@ class JsonWsOAuthAdapter(ABC):
                 acks.append(ack)
                 if ack.accepted:
                     self._subscribed.append((symbol, stream))
+                self._track_rejection(ack)
                 # A live connection already carries accepted pairs, so a rejection here is pair-specific.
                 self._note_vendor_rejection(ack, session_proven=bool(self._subscribed))
             suspects = self._auth_suspects(acks)

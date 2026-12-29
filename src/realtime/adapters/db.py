@@ -102,6 +102,10 @@ class DbRealtimeAdapter(JsonWsOAuthAdapter):
         if len(pairs) > self.capacity_pairs:
             raise VendorDisconnected(f"capacity_exceeded:{len(pairs)}>{self.capacity_pairs}")
 
+    def rejected_pairs(self) -> tuple[tuple[str, str], ...]:
+        """Pairs DB refused on this connection for a non-auth reason and may be asked for again."""
+        return tuple(pair for pair, code in self._rejected.items() if code not in _AUTH_REJECT_CODES)
+
     def _check_ack_code(self, rsp_cd: str) -> None:
         if rsp_cd == "10011":
             raise VendorDisconnected("session_limit")

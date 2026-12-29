@@ -53,6 +53,7 @@ LAYER_RANK["src/marketdata/toss_token_store.py"] = 1
 LAYER_RANK["src/marketdata/host_token_store.py"] = 1
 LAYER_RANK["src/realtime/kis_sharding.py"] = 1
 LAYER_RANK["src/realtime/kis_lease.py"] = 1
+LAYER_RANK["src/realtime/rejected_retry.py"] = 2
 LAYER_RANK["src/storage/normalize_worker.py"] = 3
 LAYER_RANK["src/storage/l1_reencode.py"] = 3
 LAYER_RANK["src/core/observability.py"] = 0

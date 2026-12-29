@@ -620,7 +620,7 @@ def test_snapshot_settings_default_index_intervals() -> None:
     settings = SnapshotSettings()
 
     assert settings.index_interval_s == 300
-    assert settings.index_minute_interval_s == 4800
+    assert settings.index_minute_interval_s == 1800
 
 
 def test_snapshot_settings_rejects_index_minute_interval_over_cap() -> None:
