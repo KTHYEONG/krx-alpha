@@ -1066,3 +1066,10 @@ def test_p_eod_index_bars_after_close_are_not_counted() -> None:
     assert '("bar_time",) if kind == "index_minute_bar"' in body
     assert '("regular_open", "09:00:00"), ("regular_close", "15:30:00")' in body  # shifted days must not be cut at 15:30
     assert 'df.filter(pl.col("bar_time").is_between(pl.lit(lo_t), pl.lit(hi_t)))' in body
+
+
+def test_p_eod_c3b_reads_book_coverage_digest() -> None:
+    body = (_PROBES_DIR / "p_eod.sh").read_text(encoding="utf-8")
+    assert 'print(f"C3B {bv} book_uncovered_symbol_s={bu} book_uncovered_ratio={br}")' in body
+    assert "float(br) > 0.0001" in body
+    assert '"C3B", "C4"' in body

@@ -163,6 +163,7 @@ from src.realtime.ls_limits import prioritize_ls_pairs
 from src.realtime.ls_sharding import LsShard, ls_priority_order, plan_ls_shards
 from src.realtime.manifest import SessionManifest
 from src.realtime.streamer import aftermarket_open_time
+from src.storage.book_coverage import load_book_coverage
 from src.storage.dq_report import build_day_dq_report, write_day_dq_report
 from src.storage.feed_quality import digest_lines as feed_digest_lines
 from src.storage.feed_quality import feed_health_archive_dir
@@ -1811,6 +1812,32 @@ def _feed_digest_lines(paths: DataPaths, day: dt.date, *, watch_groups: tuple[st
     if not watch_groups:
         return []
     return list(feed_digest_lines(paths, day))
+
+
+def _book_coverage_digest(paths: DataPaths, day: dt.date, anchors: SessionAnchors) -> tuple[str, str]:
+    """Digest values for LS book time no peer feed covered, `na` on failure; never raises."""
+    try:
+        coverage = load_book_coverage(paths, day, anchors)
+    except Exception as exc:  # EOD must complete even when the coverage check cannot read its inputs
+        logger.warning("[DATA] stage=book_coverage status=FAIL reason=%s", type(exc).__name__, exc_info=True)
+        return "na", "na"
+    if coverage is None:
+        return "na", "na"
+    status = "WARN" if coverage.uncovered_symbol_s > 0 else "OK"
+    logger.log(
+        logging.WARNING if status == "WARN" else logging.INFO,
+        "[DATA] stage=book_coverage status=%s symbols=%d gap_symbol_s=%.1f uncovered_symbol_s=%.1f"
+        " uncovered_symbols=%d ratio=%.6g day=%s",
+        status,
+        coverage.symbols,
+        coverage.gap_symbol_s,
+        coverage.uncovered_symbol_s,
+        len(coverage.uncovered_symbols),
+        coverage.ratio,
+        day.isoformat(),
+        extra=EVENT,
+    )
+    return str(math.ceil(coverage.uncovered_symbol_s)), f"{coverage.ratio:.6g}"
 
 
 def _nightly_job_env(job: NightlyJob, overflow: TickTapeOverflowSettings) -> dict[str, str]:
@@ -5210,6 +5237,7 @@ class DaemonRunner:
             open_latency = (
                 _tick_open_max_latency_s(audit, anchors) if audit.status is not AuditStatus.UNAVAILABLE else "-"
             )
+        book_uncovered_s, book_uncovered_ratio = _book_coverage_digest(paths, ref_day, anchors)
         digest_body = "\n".join(
             [
                 f"run_id={self._run_id}",
@@ -5234,6 +5262,8 @@ class DaemonRunner:
                 f"repair_held={getattr(housekeeping, 'held', 0)}",
                 f"repair_days={repair_days}",
                 f"degraded_reasons={','.join(degraded_reasons) or 'none'}",
+                f"book_uncovered_symbol_s={book_uncovered_s}",
+                f"book_uncovered_ratio={book_uncovered_ratio}",
                 *_feed_digest_lines(paths, ref_day, watch_groups=_feed_watch_groups(self)),
             ]
         )

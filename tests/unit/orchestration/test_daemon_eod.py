@@ -3055,3 +3055,38 @@ def test_eod_dq_report_failure_is_logged_and_eod_continues(tmp_path, monkeypatch
 
     assert "[DATA] stage=dq_report status=FAIL day=2026-09-14 error=footer unreadable" in caplog.text
     assert offloaded == [True]
+
+
+def test_digest_carries_book_coverage(tmp_path, monkeypatch) -> None:
+    import src.orchestration.daemon as daemon_mod
+    from src.storage.book_coverage import BookCoverage
+
+    settings, digests, eod_time = _stub_full_eod(monkeypatch, tmp_path)
+    coverage = BookCoverage(
+        symbols=4, gap_symbol_s=30.0, uncovered_symbol_s=12.7, uncovered_symbols=("005930",), ratio=0.0012345
+    )
+    monkeypatch.setattr(daemon_mod, "load_book_coverage", lambda paths, day, anchors: coverage)
+
+    daemon_mod.run_collector_daemon(settings=settings, sleep_fn=lambda s: None, max_cycles=1, now_fn=lambda: eod_time)
+
+    lines = digests[0][1].splitlines()
+    assert "book_uncovered_symbol_s=13" in lines
+    assert "book_uncovered_ratio=0.0012345" in lines
+
+
+def test_book_coverage_error_never_fails_eod(tmp_path, monkeypatch) -> None:
+    import src.orchestration.daemon as daemon_mod
+
+    settings, digests, eod_time = _stub_full_eod(monkeypatch, tmp_path)
+
+    def _broken(paths, day, anchors):
+        raise OSError("manifest vanished")
+
+    monkeypatch.setattr(daemon_mod, "load_book_coverage", _broken)
+
+    daemon_mod.run_collector_daemon(settings=settings, sleep_fn=lambda s: None, max_cycles=1, now_fn=lambda: eod_time)
+
+    assert len(digests) == 1
+    lines = digests[0][1].splitlines()
+    assert "book_uncovered_symbol_s=na" in lines
+    assert "book_uncovered_ratio=na" in lines

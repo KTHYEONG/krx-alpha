@@ -10,6 +10,7 @@ import math
 import random
 import sys
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -26,7 +27,7 @@ from src.core.session_anchors import (
     SessionAnchors,
 )
 from src.realtime.adapter_close import CLOSE_DEADLINE_S, close_within
-from src.realtime.connection_handover import Handover
+from src.realtime.connection_handover import CutOver, Handover
 from src.realtime.contracts import (
     HeartbeatProbe,
     L0Frame,
@@ -37,9 +38,11 @@ from src.realtime.contracts import (
     VendorAuthRejected,
     VendorDisconnected,
 )
+from src.realtime.lag_monitor import undelivered_from_ns
 from src.realtime.ls_limits import stream_disconnect_reason
 from src.realtime.rejected_retry import REJECTED_RETRY_DELAYS_S, RejectionRetryable, retry_rejected_pairs
 from src.realtime.session import CollectorSession
+from src.realtime.socket_stats import socket_stats
 from src.storage.journal import JournalWriteError
 
 logger = logging.getLogger(__name__)
@@ -48,6 +51,10 @@ SILENCE_LIMIT_S: float = 30.0
 # Bounds watchdog re-arm latency after a watch window opens; 1 Hz wakeups are negligible vs tick rate.
 SILENCE_POLL_INTERVAL_S: float = 1.0
 HANDOVER_STATE_INTERVAL_S: float = 60.0
+SOCKET_STATS_INTERVAL_S: float = 5.0
+_NS_PER_S: int = 1_000_000_000
+# Frames kept for locating where a lagging connection's backlog began; a stall never needs more history.
+_RECENT_FRAMES: int = 16
 OUTAGE_CRITICAL_S: float = 300.0
 AUTH_BACKOFF_MAX_S: float = 300.0
 _KST = ZoneInfo("Asia/Seoul")
@@ -246,6 +253,7 @@ class RealtimeStreamer:
         observer: StreamObserver | None = None,
         close_deadline_s: float = CLOSE_DEADLINE_S,
         rejected_retry_delays_s: tuple[float, ...] = REJECTED_RETRY_DELAYS_S,
+        socket_dense: Callable[[], bool] | None = None,
     ) -> None:
         if close_deadline_s <= 0:
             raise ValueError(f"close_deadline_s must be positive, got {close_deadline_s}")
@@ -268,6 +276,7 @@ class RealtimeStreamer:
         self._handover_state_interval_s = handover_state_interval_s
         self._close_deadline_s = close_deadline_s
         self._rejected_retry_delays_s = rejected_retry_delays_s
+        self._socket_dense = socket_dense
         self._backoff_max_s = backoff_max_s
         self._rng = rng
         self._wall_ns = wall_ns
@@ -281,6 +290,9 @@ class RealtimeStreamer:
         self._last_disconnect_detail: str | None = None
         self._last_frame_wall_ns: int | None = None
         self._last_pingpong: tuple[int, int | None] | None = None
+        self._recent: deque[L0Frame] = deque(maxlen=_RECENT_FRAMES)
+        self._standby_recent: deque[L0Frame] = deque(maxlen=_RECENT_FRAMES)
+        self._outage_undelivered_ns: int | None = None
 
     def _snapshot_pingpong(self) -> tuple[int, int | None] | None:
         adapter = self._adapter
@@ -303,15 +315,18 @@ class RealtimeStreamer:
         if self._outage is None:
             return
         start_ns, reason = self._outage
-        end_ns = max(start_ns, end_ns)
+        undelivered_ns, self._outage_undelivered_ns = self._outage_undelivered_ns, None
+        gap_start_ns = start_ns if undelivered_ns is None else min(start_ns, undelivered_ns)
+        end_ns = max(gap_start_ns, end_ns)
         symbols = sorted({s for s, _ in self._replay_pairs})
         for sym in symbols:
-            self._sink.note_gap(sym, start_ns, end_ns, reason)
+            self._sink.note_gap(sym, gap_start_ns, end_ns, reason)
         logger.warning(
-            "[DATA] stage=stream_gap reason=%s gap_ms=%d symbols=%d%s",
+            "[DATA] stage=stream_gap reason=%s gap_ms=%d symbols=%d undelivered_ms=%d%s",
             reason,
-            (end_ns - start_ns) // 1_000_000,
+            (end_ns - gap_start_ns) // 1_000_000,
             len(symbols),
+            (start_ns - gap_start_ns) // 1_000_000,
             process_identity_tags(),
         )
         if self._outage_alerted:
@@ -326,6 +341,38 @@ class RealtimeStreamer:
             self._outage_alerted = False
             self._outage_page = None
         self._outage = None
+
+    def _record_handover_loss(self, cut: CutOver) -> None:
+        if cut.lost_from_s is None or cut.lost_to_s is None:
+            return
+        now = dt.datetime.fromtimestamp(self._wall_ns() / _NS_PER_S, tz=_KST)
+        midnight_ns = int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()) * _NS_PER_S
+        start_ns = midnight_ns + cut.lost_from_s * _NS_PER_S
+        end_ns = midnight_ns + cut.lost_to_s * _NS_PER_S
+        symbols = sorted({s for s, _ in self._connect_pairs()})
+        for sym in symbols:
+            self._sink.note_gap(sym, start_ns, end_ns, "handover_loss")
+        logger.warning(
+            "[DATA] stage=stream_gap reason=handover_loss gap_ms=%d symbols=%d%s",
+            (end_ns - start_ns) // 1_000_000,
+            len(symbols),
+            process_identity_tags(),
+        )
+
+    def _log_socket(self) -> None:
+        stats = socket_stats(self._adapter)
+        if stats is not None:
+            logger.info("[DATA] stage=ws_socket %s", stats, extra=EVENT)
+
+    async def _complete_cut_over(self, cut: CutOver) -> None:
+        """Replace the retired connection first, so a failing gap record still leaves the new one owned by `pump`."""
+        if self._socket_dense is not None:
+            self._log_socket()
+        await self._retire_adapter()
+        self._adapter = cut.adapter
+        self._recent, self._standby_recent = self._standby_recent, self._recent
+        self._standby_recent.clear()
+        self._record_handover_loss(cut)
 
     async def _retire_adapter(self) -> None:
         try:
@@ -373,6 +420,9 @@ class RealtimeStreamer:
             "stopped" | "watchdog" | "disconnect" | "auth_rejected".
         """
         frames = 0
+        self._recent.clear()
+        self._standby_recent.clear()
+        socket_logged_at: float | None = None
         watch_task: asyncio.Future[Any] | None = None
         retry_task: asyncio.Future[Any] | None = None
         try:
@@ -455,12 +505,18 @@ class RealtimeStreamer:
                             state = handover.state_line()
                             if state:
                                 logger.info(state)
+                    if self._socket_dense is not None and self._socket_dense():
+                        tick = self._monotonic()
+                        if socket_logged_at is None or tick - socket_logged_at >= SOCKET_STATS_INTERVAL_S:
+                            socket_logged_at = tick
+                            self._log_socket()
                     waiting = {recv_task, stop_task} | (handover.tasks() if handover is not None else set())
                     done, _ = await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
                     if handover is not None:
                         standby_frame = handover.standby_frame(done)
                         if standby_frame is not None:
                             handover.restart_standby_recv()
+                            self._standby_recent.append(standby_frame)
                             if handover.admit(standby_frame, from_standby=True):
                                 self._sink.record(standby_frame)
                                 self._last_frame_wall_ns = standby_frame.recv_wall_ns
@@ -468,8 +524,8 @@ class RealtimeStreamer:
                                 silent_since = self._monotonic()
                         cut = await handover.step(done, recv_task)
                         if cut is not None:
-                            await self._retire_adapter()
-                            self._adapter, recv_task = cut.adapter, cut.recv_task
+                            recv_task = cut.recv_task
+                            await self._complete_cut_over(cut)
                             continue
                     if recv_task in done:
                         try:
@@ -478,9 +534,10 @@ class RealtimeStreamer:
                             cut = await handover.on_primary_failure(exc) if handover is not None else None
                             if cut is None:
                                 raise
-                            await self._retire_adapter()
-                            self._adapter, recv_task = cut.adapter, cut.recv_task
+                            recv_task = cut.recv_task
+                            await self._complete_cut_over(cut)
                             continue
+                        self._recent.append(frame)
                         recv_task = asyncio.ensure_future(self._adapter.recv())
                         if frames == 0:
                             # Pairs are subscribed one by one; a frame read mid-subscribe proves only
@@ -495,6 +552,8 @@ class RealtimeStreamer:
                             self._sink.flush()
                             last_flush = self._monotonic()
             finally:
+                if self._socket_dense is not None and not stop.is_set():
+                    self._log_socket()
                 if self._handover is not None:
                     await self._handover.aclose()
                 # Cancelling a pending recv may discard a frame already read from the
@@ -580,6 +639,7 @@ class RealtimeStreamer:
                     self._last_frame_wall_ns if self._last_frame_wall_ns is not None else run_start_ns,
                     reason,
                 )
+                self._outage_undelivered_ns = undelivered_from_ns(self._recent)
             if self._observer is not None:
                 self._observer.on_disconnected(self._wall_ns() / 1e9, reason)
             cap = AUTH_BACKOFF_MAX_S if reason == "auth_rejected" else self._backoff_max_s

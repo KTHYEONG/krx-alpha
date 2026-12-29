@@ -337,6 +337,8 @@ def test_digest_body_unchanged_without_crosscheck(tmp_path, monkeypatch) -> None
         "repair_held=0",
         "repair_days=2026-09-14:ls:unaudited",
         "degraded_reasons=none",
+        "book_uncovered_symbol_s=na",
+        "book_uncovered_ratio=na",
         f"digest_path={tmp_path / 'data' / 'logs' / 'eod_digests' / '2026-09-14.txt'}",
     ]
     assert digests[0][1].splitlines() == expected

@@ -1231,3 +1231,60 @@ async def test_slow_bring_up_extends_the_cut_over_overlap() -> None:
     finally:
         primary.cancel()
         await handover.aclose()
+
+
+@_sync
+async def test_failed_loss_record_still_closes_the_promoted_connection() -> None:
+    rig = _Rig(new=_Adapter())
+
+    def _full_disk(*_args: Any) -> None:
+        raise OSError("disk full")
+
+    rig.sink.note_gap = _full_disk  # type: ignore[attr-defined,method-assign]
+    rig.start()
+    await rig.first_frame()
+    rig.request.request()
+    await _until(lambda: rig.new.subscribed)
+    rig.new.q.put_nowait(_frame("n1", "090030", "new"))
+    await _until(lambda: "n1" in rig.sink.raws)
+    rig.old.q.put_nowait(VendorDisconnected("closed"))
+    assert rig.task is not None
+    assert await asyncio.wait_for(rig.task, 2.0) == "disconnect"
+    assert rig.old.closed
+    assert rig.new.closed
+
+
+@_sync
+async def test_standby_backlog_counts_when_it_dies_right_after_promotion() -> None:
+    rig = _Rig(new=_Adapter())
+    rig.start()
+    await rig.first_frame()
+    rig.request.request()
+    await _until(lambda: rig.new.subscribed)
+    rig.new.q.put_nowait(_frame("n1", "090030", "new"))
+    await _until(lambda: "n1" in rig.sink.raws)
+    rig.old.q.put_nowait(VendorDisconnected("closed"))
+    await _until(lambda: rig.old.closed)
+    assert [frame.raw for frame in rig.streamer._recent] == ["n1"]
+    assert await rig.finish() == "stopped"
+
+
+@_sync
+async def test_cut_over_logs_the_retired_socket_before_closing_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    rig = _Rig(new=_Adapter())
+    logged: list[tuple[bool, bool]] = []
+
+    def _stats(adapter: Any) -> None:
+        logged.append((adapter is rig.old, rig.old.closed))
+
+    monkeypatch.setattr("src.realtime.streamer.socket_stats", _stats)
+    rig.streamer._socket_dense = lambda: False
+    rig.start()
+    await rig.first_frame()
+    rig.request.request()
+    await _until(lambda: rig.new.subscribed)
+    await _until(lambda: rig.handover._standby is not None)
+    rig.old.q.put_nowait(VendorDisconnected("closed"))
+    await _until(lambda: rig.old.closed)
+    assert logged == [(True, False)]
+    assert await rig.finish() == "stopped"

@@ -3023,3 +3023,274 @@ def test_retire_and_final_close_are_bounded(caplog) -> None:
         assert await asyncio.wait_for(task, 2.0) == "stopped"
 
     asyncio.run(run())
+
+
+def _lag_frame(event: str, recv_s: int, conn: str, *, symbol: str = "005930") -> object:
+    from src.realtime.contracts import L0Frame
+
+    return L0Frame("ls", "H0STCNT0", symbol, f"{event}@{recv_s}", 1, recv_s * 1_000_000_000, 1, conn, exchange_event_time=event)
+
+
+class _ScriptedDisconnectAdapter:
+    """Each cycle delivers its frames, then raises VendorDisconnected; stop is set after the last cycle."""
+
+    name = "ls"
+    capacity_pairs = 200
+
+    def __init__(self, cycles, stop, clock) -> None:
+        self._cycles = cycles
+        self._stop = stop
+        self._clock = clock
+        self._cycle = -1
+        self._left: list = []
+
+    async def connect(self) -> None:
+        self._cycle += 1
+        self._left = list(self._cycles[self._cycle]) if self._cycle < len(self._cycles) else []
+
+    async def subscribe(self, pairs):
+        from src.realtime.contracts import VendorAck
+
+        return [VendorAck(s, t, True, "00000") for s, t in pairs]
+
+    async def recv(self):
+        from src.realtime.contracts import VendorDisconnected
+
+        if not self._left:
+            if self._cycle + 1 >= len(self._cycles):
+                self._stop.set()
+                import asyncio
+
+                await asyncio.sleep(999)
+            raise VendorDisconnected("closed")
+        frame = self._left.pop(0)
+        self._clock["ns"] = frame.recv_wall_ns
+        return frame
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _run_scripted(cycles, *, sink, wall_start_ns: int) -> None:
+    import asyncio
+
+    from src.realtime.streamer import RealtimeStreamer
+
+    stop = asyncio.Event()
+    clock = {"ns": wall_start_ns}
+    streamer = RealtimeStreamer(
+        adapter=_ScriptedDisconnectAdapter(cycles, stop, clock),
+        sink=sink,
+        replay_pairs=[("005930", "H0STCNT0")],
+        wall_ns=lambda: clock["ns"],
+        rng=lambda: 1.0,
+    )
+
+    async def _sleep(seconds):
+        clock["ns"] += int(seconds * 1e9)
+
+    asyncio.run(streamer.run_forever(stop, backoff_s=1.0, sleep=_sleep))
+
+
+def test_disconnect_while_lagging_records_backlog_gap() -> None:
+    # Frames stamped 20 s behind arrive, then the socket dies: the destroyed backlog starts at the last delivered event.
+    sink = _ClockGapSink()
+    cycles = [
+        [_lag_frame("090020", _kst_epoch(9, 0, 40), "ls-1")],
+        [_lag_frame("090050", _kst_epoch(9, 0, 50), "ls-2")],
+    ]
+    _run_scripted(cycles, sink=sink, wall_start_ns=_kst_epoch(9, 0, 40) * 1_000_000_000)
+
+    assert sink.gaps == [
+        ("005930", _kst_epoch(9, 0, 20) * 1_000_000_000, _kst_epoch(9, 0, 50) * 1_000_000_000, "disconnect")
+    ]
+
+
+def test_disconnect_without_lag_keeps_receive_time_gap() -> None:
+    sink = _ClockGapSink()
+    cycles = [
+        [_lag_frame("090040", _kst_epoch(9, 0, 40), "ls-1")],
+        [_lag_frame("090050", _kst_epoch(9, 0, 50), "ls-2")],
+    ]
+    _run_scripted(cycles, sink=sink, wall_start_ns=_kst_epoch(9, 0, 40) * 1_000_000_000)
+
+    assert sink.gaps == [
+        ("005930", _kst_epoch(9, 0, 40) * 1_000_000_000, _kst_epoch(9, 0, 50) * 1_000_000_000, "disconnect")
+    ]
+
+
+def test_primary_failure_cut_over_records_handover_loss() -> None:
+    # The old connection stops at event 09:00:20; the standby's first event is 09:00:30: that span is lost.
+    import asyncio
+
+    from src.realtime.connection_handover import Handover, SwapRequest
+    from src.realtime.contracts import VendorAck, VendorDisconnected
+    from src.realtime.streamer import RealtimeStreamer
+
+    class _Live:
+        name = "ls"
+        capacity_pairs = 200
+
+        def __init__(self) -> None:
+            self.q: asyncio.Queue = asyncio.Queue()
+            self.closed = False
+
+        async def connect(self) -> None:
+            return None
+
+        async def subscribe(self, pairs):
+            return [VendorAck(s, t, True, "0") for s, t in pairs]
+
+        async def recv(self):
+            item = await self.q.get()
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    async def _scenario() -> None:
+        old, new = _Live(), _Live()
+        request = SwapRequest()
+        handover = Handover(
+            adapter_factory=lambda: new, pairs=[("005930", "H0STCNT0")], request=request, max_s=60.0, cooldown_s=0.0,
+            retry_initial_s=0.01,
+        )
+        sink = _ClockGapSink()
+        stop = asyncio.Event()
+        streamer = RealtimeStreamer(
+            adapter=old,
+            sink=sink,
+            replay_pairs=[("005930", "H0STCNT0")],
+            handover=handover,
+            silence_poll_interval_s=0.01,
+            wall_ns=lambda: _kst_epoch(9, 0, 35) * 1_000_000_000,
+        )
+        task = asyncio.ensure_future(streamer.pump(stop))
+        old.q.put_nowait(_lag_frame("090020", _kst_epoch(9, 0, 20), "ls-1"))
+        await asyncio.sleep(0.02)
+        request.request()
+        await asyncio.sleep(0.05)
+        new.q.put_nowait(_lag_frame("090030", _kst_epoch(9, 0, 30), "ls-2"))
+        await asyncio.sleep(0.05)
+        old.q.put_nowait(VendorDisconnected("closed"))
+        await asyncio.sleep(0.1)
+        stop.set()
+        await asyncio.wait_for(task, 2.0)
+        assert sink.gaps == [
+            ("005930", _kst_epoch(9, 0, 20) * 1_000_000_000, _kst_epoch(9, 0, 30) * 1_000_000_000, "handover_loss")
+        ]
+
+    asyncio.run(asyncio.wait_for(_scenario(), 5.0))
+
+
+def test_caught_up_cut_over_records_no_handover_loss() -> None:
+    import asyncio
+
+    from src.realtime.connection_handover import Handover, SwapRequest
+    from src.realtime.contracts import VendorAck
+    from src.realtime.streamer import RealtimeStreamer
+
+    class _Live:
+        name = "ls"
+        capacity_pairs = 200
+
+        def __init__(self) -> None:
+            self.q: asyncio.Queue = asyncio.Queue()
+
+        async def connect(self) -> None:
+            return None
+
+        async def subscribe(self, pairs):
+            return [VendorAck(s, t, True, "0") for s, t in pairs]
+
+        async def recv(self):
+            return await self.q.get()
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _scenario() -> None:
+        old, new = _Live(), _Live()
+        request = SwapRequest()
+        handover = Handover(
+            adapter_factory=lambda: new, pairs=[("005930", "H0STCNT0")], request=request, max_s=60.0, cooldown_s=0.0,
+            retry_initial_s=0.01,
+        )
+        sink = _ClockGapSink()
+        stop = asyncio.Event()
+        streamer = RealtimeStreamer(
+            adapter=old,
+            sink=sink,
+            replay_pairs=[("005930", "H0STCNT0")],
+            handover=handover,
+            silence_poll_interval_s=0.01,
+            wall_ns=lambda: _kst_epoch(9, 0, 35) * 1_000_000_000,
+        )
+        task = asyncio.ensure_future(streamer.pump(stop))
+        old.q.put_nowait(_lag_frame("090020", _kst_epoch(9, 0, 20), "ls-1"))
+        await asyncio.sleep(0.02)
+        request.request()
+        await asyncio.sleep(0.05)
+        new.q.put_nowait(_lag_frame("090010", _kst_epoch(9, 0, 10), "ls-2"))
+        await asyncio.sleep(0.05)
+        old.q.put_nowait(_lag_frame("090022", _kst_epoch(9, 0, 22), "ls-1"))
+        await asyncio.sleep(0.1)
+        stop.set()
+        await asyncio.wait_for(task, 2.0)
+        assert [gap for gap in sink.gaps if gap[3] == "handover_loss"] == []
+
+    asyncio.run(asyncio.wait_for(_scenario(), 5.0))
+
+
+def test_socket_line_logged_only_in_dense_window(caplog, monkeypatch) -> None:
+    import asyncio
+    import logging
+
+    from src.realtime.contracts import L0Frame
+    from src.realtime import streamer as streamer_module
+    from src.realtime.streamer import RealtimeStreamer
+
+    monkeypatch.setattr(streamer_module, "socket_stats", lambda adapter: "recv_q=0 bytes_received=1 ooo=0 rcv_rtt_us=1 last_data_recv_ms=0")
+
+    def _run(dense: bool) -> int:
+        clock = {"s": 0.0}
+        stop = asyncio.Event()
+
+        class _Adapter:
+            name = "ls"
+            capacity_pairs = 200
+
+            async def connect(self):
+                return None
+
+            async def subscribe(self, pairs):
+                from src.realtime.contracts import VendorAck
+
+                return [VendorAck(s, t, True, "0") for s, t in pairs]
+
+            async def recv(self):
+                clock["s"] += 1.0
+                if clock["s"] >= 12.0:
+                    stop.set()
+                await asyncio.sleep(0)
+                return L0Frame("ls", "H0STCNT0", "005930", "x", 1, 2, 1, "ls-1")
+
+            async def aclose(self):
+                return None
+
+        streamer = RealtimeStreamer(
+            adapter=_Adapter(),
+            sink=_ClockGapSink(),
+            replay_pairs=[("005930", "H0STCNT0")],
+            monotonic=lambda: clock["s"],
+            socket_dense=lambda: dense,
+        )
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            asyncio.run(asyncio.wait_for(streamer.pump(stop), 5.0))
+        return sum("stage=ws_socket" in r.getMessage() for r in caplog.records)
+
+    assert _run(dense=True) >= 2
+    assert _run(dense=False) == 0

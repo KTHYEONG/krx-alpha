@@ -45,6 +45,34 @@ def _event_stamp(frame: L0Frame) -> str | None:
     return None if stamp == PLACEHOLDER_EVENT_TIME else stamp
 
 
+LAG_GAP_MIN_S: Final = 2.0
+LAG_GAP_MAX_S: Final = 300.0
+
+
+def undelivered_from_ns(frames: Iterable[L0Frame]) -> int | None:
+    """Newest exchange event instant (ns, KST receive date) among `frames` if it trails its receive time by 2-300 s.
+
+    A smaller lag is stamp resolution; a larger one is a frozen stamp rather than a backlog. Never raises.
+    """
+    newest: tuple[int, float] | None = None
+    for frame in frames:
+        try:
+            event_s = event_second_of(frame)
+            if event_s is None:
+                continue
+            received = dt.datetime.fromtimestamp(frame.recv_wall_ns / _NS, tz=_KST)
+            midnight = received.replace(hour=0, minute=0, second=0, microsecond=0)
+            event_ns = (int(midnight.timestamp()) + event_s) * _NS
+        except Exception:  # one malformed frame must neither break the receive loop nor hide the others
+            logger.debug("[DATA] stage=ingest_lag status=STAMP_UNREADABLE", exc_info=True)
+            continue
+        if newest is None or event_ns > newest[0]:
+            newest = (event_ns, (frame.recv_wall_ns - event_ns) / _NS)
+    if newest is None or not LAG_GAP_MIN_S <= newest[1] <= LAG_GAP_MAX_S:
+        return None
+    return newest[0]
+
+
 def delivery_lag_s(frame: L0Frame) -> float | None:
     """Return receive wall time minus exchange event time in seconds, or None when the event time is unusable.
 

@@ -418,6 +418,10 @@ class JsonWsOAuthAdapter(ABC):
         """Pairs accepted on the current connection (reset on connect)."""
         return tuple(self._subscribed)
 
+    def socket(self) -> Any:
+        """Transport socket of the live websocket, or None when disconnected."""
+        return None if self._ws is None else self._ws.get_extra_info("socket")
+
     async def subscribe_live(self, pairs: list[tuple[str, str]]) -> list[VendorAck]:
         """Subscribe while recv() is running; acks are routed through recv(); never reads the socket itself.
 

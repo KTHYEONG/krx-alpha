@@ -9,6 +9,7 @@ import itertools
 import logging
 import math
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -36,6 +37,7 @@ _SEEN_CAP = 400_000
 CUT_OVER_OVERLAP_S = 2
 # A bring-up request lapses when the lag monitor stays quiet for two of its 5 s windows.
 _REQUEST_TTL_S = 10.0
+_RECENT_FRAMES = 16
 
 
 def _fmt_s(value: float | None) -> str:
@@ -63,6 +65,9 @@ class SwapRequest:
 class CutOver:
     adapter: VendorAdapter
     recv_task: asyncio.Task[L0Frame]
+    # Second-of-day span the old connection never delivered; set only for primary_failed and forced cut-overs.
+    lost_from_s: int | None = None
+    lost_to_s: int | None = None
 
 
 @dataclass
@@ -146,6 +151,7 @@ class Handover:
         self._seen: dict[int, int] = {}
         self._standby_owner = 0
         self._primary_event_s = -1
+        self._primary_recent: deque[L0Frame] = deque(maxlen=_RECENT_FRAMES)
         self._primary_frame_at: float | None = None
         self._dropped = 0
         self._ledger = lease_ledger
@@ -280,6 +286,7 @@ class Handover:
         """Account `frame` and return False when the other connection already recorded the same payload."""
         if not from_standby:
             self._primary_frame_at = self._monotonic()
+            self._primary_recent.append(frame)
         if self._standby is None and not self._refresh_overlap:
             return True
         event_s = event_second_of(frame)
@@ -419,13 +426,34 @@ class Handover:
                 self._dropped,
                 silence,
             )
+        lost_from_s, lost_to_s = self._lost_span(standby, reason)
         self._standby = None
         self._seen.clear()
+        self._primary_recent.clear()
         # The swap a pending request asked for has just happened; keeping it would open a spurious standby.
         self._request.take()
         self._asked_at = None
         self._take_over_primary_lease(standby.lease)
-        return CutOver(standby.adapter, standby.recv_task)
+        return CutOver(standby.adapter, standby.recv_task, lost_from_s, lost_to_s)
+
+    def _lost_span(self, standby: _Standby, reason: str) -> tuple[int | None, int | None]:
+        """Event seconds the old connection left undelivered: its newest event up to the standby's first event."""
+        if reason not in ("primary_failed", "forced"):
+            return None, None
+        # Parsed only here: stamping every frame would slow the receive loop during the burst it must survive.
+        stamps = [event_s for frame in self._primary_recent if (event_s := event_second_of(frame)) is not None]
+        if not stamps:
+            return None, None
+        newest = max(stamps)
+        if standby.first_event_s is not None:
+            # The last pair may have been subscribed this much later than the first event arrived.
+            resume = standby.first_event_s + standby.overlap_s - CUT_OVER_OVERLAP_S
+        else:
+            now = self._wall_clock()
+            resume = now.hour * 3600 + now.minute * 60 + now.second
+        if newest >= resume:
+            return None, None
+        return newest, resume
 
     def _detach_standby(self) -> asyncio.Task[None] | None:
         """Forget the standby now; its teardown runs in the background and releases its lease when done."""

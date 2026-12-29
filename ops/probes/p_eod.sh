@@ -122,7 +122,7 @@ def planned(g: str, day: str, tr: str | None = None) -> bool:
     ms = manifests_by_group(day)
     return g not in ms or any(os.path.exists(p) for p in ms[g])
 if not biz:
-    for sid in ("C3", "C4", "C2", "C5"): print(f"{sid} SKIP(holiday)")
+    for sid in ("C3", "C3B", "C4", "C2", "C5"): print(f"{sid} SKIP(holiday)")
 else:
     syms = {}
     for g, fs in groups.items():
@@ -147,6 +147,13 @@ else:
         if g == "ls/krx/regular" and ms[0][1].get("candidates_rev") == cand.get("rev") and syms[g] != cs: bad.append(f"acked_syms!=candidates({len(syms[g])}/{len(cs)})")
         v = "FAIL" if bad or un or off >= CLOCK_FAIL_MS else ("WARN" if off >= CLOCK_WARN_MS or boots > 1 or gapmax > 30 or vgap > VENDOR_GAP_MAX_S or late > (130 if g in ("kis/krx/regular", "kis/nxt/regular") else 10) else "PASS")
         print(f"C3 {v} group={g} files={len(ms)} acked_syms={len(syms[g])} unacked={un} boots={boots} max_gap_s={gapmax:.1f} vendor_gap_s={vgap:.1f} own_stall_gaps={own} clock_ms={off:.3f} close_late_s={late:.1f} issues={bad or '-'}")
+    try: bc = dict(x.split("=", 1) for x in open(f"logs/eod_digests/{D}.txt").read().split("\n") if "=" in x)
+    except OSError: bc = {}
+    bu, br = bc.get("book_uncovered_symbol_s", "na"), bc.get("book_uncovered_ratio", "na")
+    if bu == "na" or br == "na": bv = "UNKNOWN"
+    elif float(bu) == 0: bv = "PASS"
+    else: bv = "FAIL" if float(br) > 0.0001 else "WARN"
+    print(f"C3B {bv} book_uncovered_symbol_s={bu} book_uncovered_ratio={br}")
     for venue, suf in (("krx", ""), ("nxt", ".nxt")):
         u = jl(f"universe/aftermarket/{D}{suf}.json"); g = f"kis/{venue}/{'krx_after' if venue == 'krx' else 'nxt_after'}"
         if not u: print(f"C4 FAIL universe=aftermarket{suf or '.krx'} MISSING"); continue

@@ -103,6 +103,7 @@ async def run_streaming_child(
     live_watch: LiveSubscriptionWatch | None = None,
     feed_health: FeedHealthConfig | None = None,
     market_state_path: pathlib.Path | None = None,
+    socket_dense: Callable[[], bool] | None = None,
 ) -> None:
     """Drive one bootstrapped session until SIGTERM/deadline/max_cycles, then persist."""
     stop = asyncio.Event()
@@ -146,6 +147,8 @@ async def run_streaming_child(
             )
         if market_state_path is not None:
             sink = MarketStateSink(sink, market_state_path)
+        if socket_dense is not None:
+            extra["socket_dense"] = socket_dense
         if live_watch is not None:
             extra["pairs_provider"] = live_watch.pairs
             extra["live_watch"] = live_watch

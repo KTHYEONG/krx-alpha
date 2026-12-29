@@ -587,6 +587,7 @@ async def run_regular_stream(
                 interval_s=settings.feed_health_interval_s,
             ),
             handover=handover_cfg,
+            socket_dense=open_watch.standby_window if profile.vendor == "ls" else None,
             market_state_path=settings.paths.market_state_path(session_date)
             if _carries_market_state(profile, venue, shard_index)
             else None,

@@ -432,3 +432,28 @@ def test_connect_ns_parse() -> None:
     assert connect_ns_of("ls-1797519548683000000") == 1797519548683000000
     assert connect_ns_of("c") is None
     assert connect_ns_of("ls-abc") is None
+
+
+def test_undelivered_from_uses_newest_event() -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+
+    from src.realtime.contracts import L0Frame
+    from src.realtime.lag_monitor import undelivered_from_ns
+
+    kst = ZoneInfo("Asia/Seoul")
+
+    def _at(h: int, m: int, s: int) -> int:
+        return int(dt.datetime(2026, 12, 2, h, m, s, tzinfo=kst).timestamp())
+
+    def _frame(event: str, recv_s: int, *, raw: str = "{}") -> L0Frame:
+        return L0Frame("ls", "H0STCNT0", "005930", raw, 1, recv_s * 1_000_000_000, 1, "ls-1", exchange_event_time=event)
+
+    behind = [_frame("090010", _at(9, 0, 15)), _frame("090020", _at(9, 0, 40))]
+    assert undelivered_from_ns(behind) == _at(9, 0, 20) * 1_000_000_000
+    broken = L0Frame("ls", "H0STCNT0", "005930", "{}", 1, 10**30, 1, "ls-1", exchange_event_time="090030")
+    assert undelivered_from_ns([*behind, _frame("096099", _at(9, 0, 41)), broken]) == _at(9, 0, 20) * 1_000_000_000
+    assert undelivered_from_ns([_frame("090039", _at(9, 0, 40))]) is None
+    assert undelivered_from_ns([_frame("090000", _at(9, 10, 0))]) is None
+    assert undelivered_from_ns([_frame("", _at(9, 0, 40), raw='{"x":1}')]) is None
+    assert undelivered_from_ns([]) is None
