@@ -941,20 +941,19 @@ def test_q1_skips_when_l0c_disabled(tmp_path: Path) -> None:
     assert "Q1 SKIP(L0C=0)" in result.stdout.splitlines()
 
 
-def test_c5_news_title_uses_same_weekday_baseline(tmp_path: Path) -> None:
-    # 2026-12-11 is a Friday; Mon-Thu priors (5500) would read 4694 as 0.85 and FAIL, Friday priors give 0.99.
+@pytest.mark.parametrize(("rows", "verdict"), [(100, "PASS"), (0, "FAIL")])
+def test_c5_news_title_judges_presence_not_volume(tmp_path: Path, rows: int, verdict: str) -> None:
+    # A quiet news day (e.g. around holidays) is not a collection defect; only an empty partition is.
     news = tmp_path / "app" / "data" / "l1" / "snapshot" / "news_title"
-    for day, rows in (("2026-11-27", 4879), ("2026-12-04", 4640), ("2026-12-11", 4694)):
-        _write_parquet(news / f"dt={day}.parquet", rows, footer_rows=rows)
-    for day, rows in (("2026-12-03", 5300), ("2026-12-07", 5900), ("2026-12-08", 5600), ("2026-12-09", 5500), ("2026-12-10", 5300)):
-        _write_parquet(news / f"dt={day}.parquet", rows, footer_rows=rows)
+    for day in ("2026-11-27", "2026-12-04"):
+        _write_parquet(news / f"dt={day}.parquet", 5000, footer_rows=5000)
+    _write_parquet(news / "dt=2026-12-11.parquet", rows, footer_rows=rows)
     (tmp_path / "app" / "data" / "calendar").mkdir(parents=True)
     (tmp_path / "app" / "data" / "calendar" / "dt=2026-12-11.json").write_text("{}", encoding="utf-8")
     out = _run_q4_c5(tmp_path, "2026-12-11")
     c5 = [line for line in out.splitlines() if line.startswith("C5 ") and "kind=news_title" in line]
     assert len(c5) == 1
-    assert c5[0].startswith("C5 PASS ")
-    assert "baseline=weekday" in c5[0]
+    assert c5[0].startswith(f"C5 {verdict} ")
 
 
 def test_q1_without_first_built_partition_is_unknown_not_silent(tmp_path: Path) -> None:
