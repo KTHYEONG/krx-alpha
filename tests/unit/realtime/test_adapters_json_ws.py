@@ -11,6 +11,7 @@ import pytest
 
 from src.marketdata.toss_token_store import TossTokenStore, db_token_path, ls_token_path
 from src.realtime.adapters.db import DbRealtimeAdapter
+from src.realtime.adapters.json_ws import RejectedPairHold
 from src.realtime.adapters.ls import LsRealtimeAdapter
 from src.realtime.contracts import VendorDisconnected
 
@@ -336,3 +337,172 @@ def test_ls_handshake_hang_times_out_as_disconnect(tmp_path, monkeypatch) -> Non
     )
     with pytest.raises(VendorDisconnected, match="connect_failed:TimeoutError"):
         asyncio.run(asyncio.wait_for(ls.connect(), 5.0))
+
+
+class _FifoWS:
+    """Answers subscribes in send order; records unanswered sends at every read."""
+
+    def __init__(self, code_for=lambda i: "00000", data_before=None, fail_send_at=None):
+        self.sent: list[dict] = []
+        self.reads: list[int] = []
+        self._answered = 0
+        self._code_for = code_for
+        self._data_before = dict(data_before or {})
+        self._fail_send_at = fail_send_at
+
+    async def send_str(self, s):
+        if self._fail_send_at is not None and len(self.sent) == self._fail_send_at:
+            raise ConnectionResetError("reset")
+        self.sent.append(json.loads(s))
+
+    async def receive_str(self):
+        self.reads.append(len(self.sent) - self._answered)
+        frames = self._data_before.get(self._answered)
+        if frames:
+            return frames.pop(0)
+        i = self._answered
+        if i >= len(self.sent):
+            raise TypeError("closed")
+        self._answered += 1
+        return _ack(self.sent[i]["body"]["tr_cd"], self._code_for(i))
+
+
+def _ls_many(tmp_path, ws, **kw):
+    symbols = [f"{i:06d}" for i in range(1, 41)]
+    adapter = LsRealtimeAdapter(
+        app_key="k",
+        app_secret="s",
+        http=object(),
+        market_of=dict.fromkeys(symbols, "KOSPI"),
+        token_store=TossTokenStore(ls_token_path(tmp_path, "k")),
+        **kw,
+    )
+    adapter._ws = ws
+    adapter._token = "TOK"
+    adapter._conn_id = "ls-test"
+    return adapter, symbols
+
+
+def test_ls_subscribe_pipelines_after_first_ack(tmp_path) -> None:
+    ws = _FifoWS()
+    adapter, symbols = _ls_many(tmp_path, ws)
+
+    acks = asyncio.run(adapter.subscribe([(s, "H0STCNT0") for s in symbols]))
+
+    assert ws.reads[0] == 1
+    assert max(ws.reads) == 32
+    assert [m["body"]["tr_key"] for m in ws.sent] == symbols
+    assert [a.symbol for a in acks] == symbols
+    assert all(a.accepted for a in acks)
+
+
+def test_ls_pipelined_rejection_hits_the_matching_pair(tmp_path) -> None:
+    ws = _FifoWS(code_for=lambda i: "99999" if i == 2 else "00000")
+    hold = RejectedPairHold(hold_s=60.0)
+    adapter = _ls(tmp_path, ws, rejected_hold=hold)
+    pairs = [("005930", "H0STCNT0"), ("000660", "H0STCNT0"), ("035420", "H0STCNT0"), ("005380", "H0STCNT0")]
+    adapter._market_of = {s: "KOSPI" for s, _ in pairs}
+
+    acks = asyncio.run(adapter.subscribe(pairs))
+
+    assert [a.accepted for a in acks] == [True, True, False, True]
+    assert hold.held_code(("035420", "H0STCNT0")) == "99999"
+    assert hold.held_code(("005930", "H0STCNT0")) is None
+    assert hold.held_code(("005380", "H0STCNT0")) is None
+
+
+def test_ls_pipelined_local_rejects_keep_input_order(tmp_path) -> None:
+    ws = _FifoWS()
+    adapter, symbols = _ls_many(tmp_path, ws)
+    pairs = [(symbols[0], "H0STCNT0"), ("BAD-KEY", "H0STCNT0"), (symbols[1], "H0STCNT0")]
+
+    acks = asyncio.run(adapter.subscribe(pairs))
+
+    assert [(a.symbol, a.accepted) for a in acks] == [(symbols[0], True), ("BAD-KEY", False), (symbols[1], True)]
+    assert acks[1].code.startswith("local:")
+    assert all(m["body"]["tr_key"] != "BAD-KEY" for m in ws.sent)
+
+
+def test_ls_pipelined_data_frames_are_stashed(tmp_path) -> None:
+    ws = _FifoWS(data_before={1: [_ls_data("000001")], 3: [_ls_data("000003")]})
+    adapter, symbols = _ls_many(tmp_path, ws)
+
+    acks = asyncio.run(adapter.subscribe([(s, "H0STCNT0") for s in symbols[:5]]))
+
+    assert all(a.accepted for a in acks)
+    first = asyncio.run(adapter.recv())
+    second = asyncio.run(adapter.recv())
+    assert [first.symbol, second.symbol] == ["000001", "000003"]
+
+
+def test_db_subscribe_stays_serial(tmp_path, monkeypatch) -> None:
+    async def _no_sleep(s):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    ws = _FifoWS(code_for=lambda i: "00000")
+    adapter = _db(tmp_path, ws, subscribe_spacing_s=0.0)
+    pairs = [("005930", "H0STCNT0"), ("000660", "H0STCNT0"), ("035420", "H0STCNT0")]
+
+    asyncio.run(adapter.subscribe(pairs))
+
+    assert max(ws.reads) == 1
+
+
+def test_ls_send_failure_mid_window_is_plain_disconnect(tmp_path) -> None:
+    ws = _FifoWS(fail_send_at=4)
+    adapter, symbols = _ls_many(tmp_path, ws)
+
+    with pytest.raises(VendorDisconnected) as info:
+        asyncio.run(adapter.subscribe([(s, "H0STCNT0") for s in symbols[:10]]))
+
+    assert type(info.value) is VendorDisconnected
+    assert str(info.value).startswith("subscribe_failed:")
+
+
+def test_ls_rejection_unread_at_send_failure_is_still_held(tmp_path) -> None:
+    # LS closes the socket over one rejected pair, so a later send fails while the rejection is still buffered.
+    ws = _FifoWS(code_for=lambda i: "10009" if i == 2 else "00000", fail_send_at=5)
+    hold = RejectedPairHold(hold_s=60.0)
+    adapter, symbols = _ls_many(tmp_path, ws, rejected_hold=hold)
+
+    with pytest.raises(VendorDisconnected, match="subscribe_failed:"):
+        asyncio.run(adapter.subscribe([(s, "H0STCNT0") for s in symbols[:10]]))
+
+    assert [s for s in symbols if hold.held_code((s, "H0STCNT0"))] == [symbols[2]]
+
+
+def test_ls_send_failure_with_unreadable_acks_keeps_the_send_failure(tmp_path) -> None:
+    ws = _FifoWS(fail_send_at=5)
+    adapter, symbols = _ls_many(tmp_path, ws)
+    answer = ws.receive_str
+
+    async def _closed_after_two():
+        if ws._answered >= 2:
+            raise TypeError("closed")
+        return await answer()
+
+    ws.receive_str = _closed_after_two
+    with pytest.raises(VendorDisconnected, match="subscribe_failed:ConnectionResetError"):
+        asyncio.run(adapter.subscribe([(s, "H0STCNT0") for s in symbols[:10]]))
+
+
+def test_ls_ack_is_matched_by_tr_code_when_streams_answer_out_of_order(tmp_path) -> None:
+    replies = [_ack("S3_", "00000"), _ack("S3_", "99999"), _ack("H1_", "00000")]
+    adapter = _ls(tmp_path, _AckWS(replies))
+
+    acks = asyncio.run(adapter.subscribe([("005930", "H0STCNT0"), ("000660", "H0STASP0"), ("035420", "H0STCNT0")]))
+
+    assert [a.accepted for a in acks] == [True, True, False]
+
+
+def test_ls_ack_timeout_is_not_extended_by_data_frames(tmp_path) -> None:
+    class _DataOnlyWS(_AckWS):
+        async def receive_str(self):
+            await asyncio.sleep(0.005)
+            return _ls_data()
+
+    adapter = _ls(tmp_path, _DataOnlyWS([]), ack_timeout_s=0.05)
+
+    with pytest.raises(VendorDisconnected, match="ack_timeout:005930"):
+        asyncio.run(asyncio.wait_for(adapter.subscribe([("005930", "H0STCNT0")]), 2.0))

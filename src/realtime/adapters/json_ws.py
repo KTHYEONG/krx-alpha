@@ -7,6 +7,7 @@ import json
 import logging
 import time
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable
 from typing import Any, ClassVar
 
@@ -25,6 +26,15 @@ from src.marketdata.toss_token_store import TokenStoreLockTimeout, TossTokenStor
 from src.realtime.contracts import CONNECT_STEP_TIMEOUT_S, L0Frame, VendorAck, VendorAuthRejected, VendorDisconnected
 
 LOCAL_REJECT_PREFIX = "local:"
+
+
+def _resolved_prefix(results: list[VendorAck | None]) -> list[VendorAck]:
+    prefix: list[VendorAck] = []
+    for ack in results:
+        if ack is None:
+            break
+        prefix.append(ack)
+    return prefix
 
 
 class RejectedPairHold:
@@ -71,6 +81,7 @@ class JsonWsOAuthAdapter(ABC):
     CLOSE_LOG: ClassVar[str]
     SUBSCRIBE_TR_TYPE: ClassVar[str]
     MALFORMED_ACK_FATAL: ClassVar[bool]
+    SUBSCRIBE_WINDOW: ClassVar[int] = 1
     ECHO_PINGPONG: ClassVar[bool]
     REPLACE_TOKEN_ON_WS_AUTH_REJECT: ClassVar[bool]
 
@@ -289,70 +300,66 @@ class JsonWsOAuthAdapter(ABC):
             self._logger.warning(self.UNPARSABLE_LOG, self._conn_id, frame_len)
 
     async def subscribe(self, pairs: list[tuple[str, str]]) -> list[VendorAck]:
-        """Subscribe pairs sequentially and return acks in send order; raises VendorDisconnected / VendorAuthRejected."""
+        """Subscribe pairs with up to SUBSCRIBE_WINDOW in flight; acks return in input order; raises VendorDisconnected / VendorAuthRejected."""
         self._check_capacity(pairs)
-        acks: list[VendorAck] = []
+        results: list[VendorAck | None] = [None] * len(pairs)
+        in_flight: deque[int] = deque()
+        next_i = 0
         sent = 0
-        for symbol, stream in pairs:
-            local = self._local_reject(symbol, stream)
-            if local is not None:
-                acks.append(local)
-                continue
-            if self._subscribe_spacing_s is not None and sent > 0:
-                await asyncio.sleep(self._subscribe_spacing_s)
-            sent += 1
-            try:
-                await self._ws.send_str(
-                    json.dumps(
-                        {
-                            "header": {"token": self._token, "tr_type": self.SUBSCRIBE_TR_TYPE},
-                            "body": self._subscribe_body(symbol, stream),
-                        }
+        answered = False
+        proven = False
+        send_error: Exception | None = None
+        while next_i < len(pairs) or in_flight:
+            window = self.SUBSCRIBE_WINDOW if answered else 1
+            if send_error is not None:
+                window = 0
+            while next_i < len(pairs) and len(in_flight) < window:
+                symbol, stream = pairs[next_i]
+                local = self._local_reject(symbol, stream)
+                if local is not None:
+                    results[next_i] = local
+                    next_i += 1
+                    continue
+                if self._subscribe_spacing_s is not None and sent > 0:
+                    await asyncio.sleep(self._subscribe_spacing_s)
+                sent += 1
+                try:
+                    await self._ws.send_str(
+                        json.dumps(
+                            {
+                                "header": {"token": self._token, "tr_type": self.SUBSCRIBE_TR_TYPE},
+                                "body": self._subscribe_body(symbol, stream),
+                            }
+                        )
                     )
-                )
-            except (aiohttp.ClientError, OSError) as exc:
-                raise await self._on_subscribe_send_failure(acks, exc) from exc
-            resp: dict[str, Any] | None = None
-            while resp is None:
-                try:
-                    raw = await asyncio.wait_for(self._ws.receive_str(), timeout=self._ack_timeout_s)
-                except TimeoutError as exc:
-                    raise VendorDisconnected(f"ack_timeout:{symbol}:{stream}") from exc
-                except TypeError as exc:
-                    raise VendorDisconnected("subscribe_non_text") from exc
-                try:
-                    o = json.loads(raw)
-                except ValueError as exc:
-                    if self.MALFORMED_ACK_FATAL:
-                        raise VendorDisconnected(f"malformed_ack:{stream}") from exc
-                    self._note_unparsable(len(raw))
-                    continue
-                if not isinstance(o, dict):
-                    if self.MALFORMED_ACK_FATAL:
-                        raise VendorDisconnected(f"malformed_ack:{stream}")
-                    self._note_unparsable(len(raw))
-                    continue
-                header = o.get("header", {})
-                if not isinstance(header, dict):
-                    continue
-                if self.ECHO_PINGPONG and header.get("tr_cd") == "PINGPONG":
-                    try:
-                        await self._ws.send_str(raw)
-                    except (aiohttp.ClientError, OSError) as exc:
-                        raise VendorDisconnected(f"pingpong_echo_failed:{type(exc).__name__}") from exc
-                    continue
-                frame = self._data_frame(o, header, raw)
-                if frame is not None:
-                    self._pending.append(frame)
-                    continue
-                if "rsp_cd" in header:
-                    resp = o
+                except (aiohttp.ClientError, OSError) as exc:
+                    # The vendor may have closed over a rejection whose ack is still unread; read it so the pair is held.
+                    send_error = exc
+                    break
+                in_flight.append(next_i)
+                next_i += 1
+            if not in_flight:
+                if send_error is not None:
+                    raise await self._on_subscribe_send_failure(_resolved_prefix(results), send_error) from send_error
+                break
+            try:
+                resp = await self._read_ack(*pairs[in_flight[0]])
+            except VendorDisconnected:
+                if send_error is None:
+                    raise
+                raise await self._on_subscribe_send_failure(_resolved_prefix(results), send_error) from send_error
+            idx = self._matching_in_flight(in_flight, pairs, resp["header"].get("tr_cd"))
+            in_flight.remove(idx)
+            symbol, stream = pairs[idx]
             rsp_cd = str(resp["header"].get("rsp_cd"))
             self._check_ack_code(rsp_cd)
             ack = VendorAck(symbol, stream, rsp_cd == "00000", rsp_cd)
-            acks.append(ack)
+            results[idx] = ack
+            answered = True
+            proven = proven or ack.accepted
             self._track_rejection(ack)
-            self._note_vendor_rejection(ack, session_proven=any(a.accepted for a in acks))
+            self._note_vendor_rejection(ack, session_proven=proven)
+        acks = [ack for ack in results if ack is not None]
         self._subscribed.extend((a.symbol, a.stream) for a in acks if a.accepted)
         suspects = self._auth_suspects(acks)
         if suspects and not any(a.accepted for a in acks) and self._all_rejected_is_auth(suspects):
@@ -361,6 +368,51 @@ class JsonWsOAuthAdapter(ABC):
                 await self._replace_rejected_token(self._token)
             raise VendorAuthRejected(f"auth_rejected:all_acks_rejected:{codes}")
         return acks
+
+    def _matching_in_flight(self, in_flight: deque[int], pairs: list[tuple[str, str]], tr_cd: object) -> int:
+        """Oldest in-flight pair with the ack's TR code (acks carry no symbol); the oldest pair when none matches."""
+        return next((i for i in in_flight if self._subscribe_body(*pairs[i])["tr_cd"] == tr_cd), in_flight[0])
+
+    async def _read_ack(self, symbol: str, stream: str) -> dict[str, Any]:
+        """Return the next ack, stashing data frames; the timeout covers the whole wait, not each message."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._ack_timeout_s
+        resp: dict[str, Any] | None = None
+        while resp is None:
+            try:
+                raw = await asyncio.wait_for(self._ws.receive_str(), timeout=max(0.0, deadline - loop.time()))
+            except TimeoutError as exc:
+                raise VendorDisconnected(f"ack_timeout:{symbol}:{stream}") from exc
+            except TypeError as exc:
+                raise VendorDisconnected("subscribe_non_text") from exc
+            try:
+                o = json.loads(raw)
+            except ValueError as exc:
+                if self.MALFORMED_ACK_FATAL:
+                    raise VendorDisconnected(f"malformed_ack:{stream}") from exc
+                self._note_unparsable(len(raw))
+                continue
+            if not isinstance(o, dict):
+                if self.MALFORMED_ACK_FATAL:
+                    raise VendorDisconnected(f"malformed_ack:{stream}")
+                self._note_unparsable(len(raw))
+                continue
+            header = o.get("header", {})
+            if not isinstance(header, dict):
+                continue
+            if self.ECHO_PINGPONG and header.get("tr_cd") == "PINGPONG":
+                try:
+                    await self._ws.send_str(raw)
+                except (aiohttp.ClientError, OSError) as exc:
+                    raise VendorDisconnected(f"pingpong_echo_failed:{type(exc).__name__}") from exc
+                continue
+            frame = self._data_frame(o, header, raw)
+            if frame is not None:
+                self._pending.append(frame)
+                continue
+            if "rsp_cd" in header:
+                resp = o
+        return resp
 
     def subscribed_pairs(self) -> tuple[tuple[str, str], ...]:
         """Pairs accepted on the current connection (reset on connect)."""

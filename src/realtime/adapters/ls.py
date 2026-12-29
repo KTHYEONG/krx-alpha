@@ -95,6 +95,8 @@ class LsRealtimeAdapter(JsonWsOAuthAdapter):
     UNPARSABLE_LOG = "[DATA] stage=ls_frame status=UNPARSEABLE conn_id=%s frame_len=%d"
     CLOSE_LOG = "[DATA] stage=ls_close status=SUPPRESSED error_type=%s"
     SUBSCRIBE_TR_TYPE = "3"
+    # 150 pairs: 5.6 s serial vs 0.24 s with 32 in flight (probe 2026-12-29)
+    SUBSCRIBE_WINDOW = 32
     MALFORMED_ACK_FATAL = True
     ECHO_PINGPONG = True
     REPLACE_TOKEN_ON_WS_AUTH_REJECT = True
