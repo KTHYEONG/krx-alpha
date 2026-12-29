@@ -212,6 +212,18 @@ for l1dir in sorted(glob.glob("l1/*/*/*/H0*")):
     exp = [d for d in cal if have[0] <= d < cut and d < D and planned(g, d, tr)]
     miss += [f"{l1dir[3:]}@{d}" for d in exp if d not in have and not os.path.isdir(f"{l0dir}/dt={d}")]
 print(f"Q2 {'PASS' if not miss else 'FAIL'} rule=L1_exists_for_every_planned_day_lt_cut missing={miss[:6] or '-'} (held L0 days are exempt until merged)")
+# C16 selection backlog: the newest L1 day normalized before last night's 23:30 KST must have a built selection (rows > 0)
+c16_cut = dt.datetime.combine(Dd - dt.timedelta(days=1), dt.time(23, 30), tzinfo=K).timestamp()
+c16_days = {x[-18:-8]: os.path.getmtime(x) for x in glob.glob("l1/ls/krx/regular/H0STASP0/dt=*.parquet")}
+c16_ready = [d for d, mt in c16_days.items() if mt <= c16_cut]
+if not biz: print("C16 SKIP(holiday)")
+elif not c16_ready: print("C16 SKIP(no_l1)")
+else:
+    c16_day = max(c16_ready)
+    c16_sel = jl(f"manifest/feed_quality/{c16_day}.selection.json")
+    c16_rows = c16_sel.get("rows") if isinstance(c16_sel, dict) else None
+    c16_ok = isinstance(c16_rows, int) and c16_rows > 0
+    print(f"C16 {'PASS' if c16_ok else 'FAIL'} newest_l1_day={c16_day} selection_status={c16_sel.get('status', '-') if isinstance(c16_sel, dict) else 'MISSING'} selection_rows={c16_rows if c16_rows is not None else 'MISSING'}")
 # B4 offload parity of l1/ and manifest/ trees; B5 remote L0 vs local L0/L1
 def stale_before_eod(src, names):
     out = []

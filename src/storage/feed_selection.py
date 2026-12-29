@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import pathlib
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
@@ -25,31 +25,21 @@ from src.core.paths import DataPaths
 from src.core.session_anchors import resolve_session_anchors
 from src.storage.layout import l0_partition_key, l0_partition_relpath, l1_relpath_for_l0_partition
 from src.storage.parquet_options import l1_encoding_metadata, l1_parquet_writer_kwargs
-from src.storage.quality_db import decode_db_quotes, decode_db_ticks
-from src.storage.quality_kis import decode_kis_quotes, decode_kis_ticks
-from src.storage.quality_ls import decode_ls_quotes, decode_ls_ticks
-from src.storage.quality_toss import decode_toss_quotes, decode_toss_ticks
 
 logger = logging.getLogger(__name__)
 
 _KST = ZoneInfo("Asia/Seoul")
 _NS_PER_S: Final[int] = 1_000_000_000
 _MINUTE_NS: Final[int] = 60 * _NS_PER_S
-_CHUNK_ROWS: Final[int] = 20_000
 _MINUTE_FORMAT: Final[str] = "%Y-%m-%dT%H:%M"
 _SESSION: Final[str] = "regular"
 _STATUS_OK: Final[str] = "OK"
 _STATUS_NO_SECONDARY: Final[str] = "NO_SECONDARY"
+_STATUS_PENDING_L1: Final[str] = "PENDING_L1"
 _KIND_TICK: Final[Literal["tick"]] = "tick"
 _KIND_BOOK: Final[Literal["book"]] = "book"
 
-Decoder = Callable[[pl.DataFrame], pl.DataFrame]
-_DECODERS: Final[Mapping[str, tuple[Decoder, Decoder]]] = {
-    "ls": (decode_ls_ticks, decode_ls_quotes),
-    "kis": (decode_kis_ticks, decode_kis_quotes),
-    "db": (decode_db_ticks, decode_db_quotes),
-    "toss": (decode_toss_ticks, decode_toss_quotes),
-}
+_VENDORS: Final[tuple[str, ...]] = ("ls", "kis", "db", "toss")
 _UNIFIED_VENUE: Final[str] = "unified"
 
 
@@ -200,23 +190,21 @@ def _kst_minute(minute_ns: int) -> str:
     return dt.datetime.fromtimestamp(minute_ns / _NS_PER_S, _KST).strftime(_MINUTE_FORMAT)
 
 
-def _count_frames(path: pathlib.Path, decode: Decoder) -> dict[tuple[str, str], int]:
-    """Frames per (symbol, KST minute) of one L1 partition, decoded in bounded chunks."""
-    counts: collections.Counter[tuple[str, int]] = collections.Counter()
-    reader = pq.ParquetFile(path)
-    for batch in reader.iter_batches(batch_size=_CHUNK_ROWS, columns=["raw", "recv_wall_ns"]):
-        frame = pl.DataFrame(pa.Table.from_batches([batch]))
-        decoded = decode(frame)
-        if "recv_wall_ns" not in decoded.columns:
-            # Quote decoders keep one row per frame but drop the receive stamp.
-            decoded = decoded.with_columns(frame["recv_wall_ns"])
-        decoded = decoded.filter(pl.col("shcode").is_not_null())
-        grouped = decoded.with_columns(
-            (pl.col("recv_wall_ns") // _MINUTE_NS).alias("minute")
-        ).group_by(["shcode", "minute"]).len()
-        for symbol, minute, count in grouped.iter_rows():
-            counts[(str(symbol).zfill(6), int(minute))] += int(count)
-    return {(symbol, _kst_minute(minute * _MINUTE_NS)): count for (symbol, minute), count in counts.items()}
+def _count_frames(path: pathlib.Path) -> dict[tuple[str, str], int]:
+    """Frames per (symbol, KST minute) of one L1 partition, grouped from its symbol and receive-time columns only."""
+    grouped = (
+        pl.scan_parquet(path)
+        .select(pl.col("symbol"), (pl.col("recv_wall_ns") // _MINUTE_NS).alias("minute"))
+        .filter(pl.col("symbol").fill_null("") != "")  # normalization stores a missing symbol as ""
+        .with_columns(pl.col("symbol").str.zfill(6))
+        .group_by(["symbol", "minute"])
+        .len()
+        .collect(engine="streaming")
+    )
+    counts: dict[tuple[str, str], int] = collections.Counter()
+    for symbol, minute, count in grouped.iter_rows():
+        counts[(symbol, _kst_minute(minute * _MINUTE_NS))] += int(count)
+    return dict(counts)
 
 
 def _l1_partition(paths: DataPaths, day: dt.date, vendor: str, venue: str, stream: str) -> pathlib.Path | None:
@@ -309,8 +297,47 @@ def selection_summary_path(paths: DataPaths, day: dt.date) -> pathlib.Path:
     return paths.manifest_dir / "feed_quality" / f"{day.isoformat()}.selection.json"
 
 
+def pending_selection_days(
+    paths: DataPaths, *, today: dt.date, lookback_days: int, spec: SelectionSpec
+) -> list[dt.date]:
+    """Ascending days in `[today - lookback_days, today)` with primary L1 and a secondary L1 whose selection or quality report is absent, unreadable or empty."""
+    krx = next(route for route in _ROUTES if route.venue == "krx")
+    primary = spec.primary_for(krx.venue)
+    if primary is None:
+        return []
+    pending: list[dt.date] = []
+    for offset in range(lookback_days, 0, -1):
+        day = today - dt.timedelta(days=offset)
+        if any(_l1_partition(paths, day, primary, krx.venue, stream) is None for stream in (krx.tick_stream, krx.book_stream)):
+            continue
+        secondaries = [
+            (vendor, route.venue, stream)
+            for route in _ROUTES
+            for vendor in _VENDORS
+            if vendor != spec.primary_for(route.venue)
+            for stream in (route.tick_stream, route.book_stream)
+        ] + [(vendor, _UNIFIED_VENUE, krx.tick_stream) for vendor in sorted(spec.mixed_venue_vendors)]
+        if all(_l1_partition(paths, day, vendor, venue, stream) is None for vendor, venue, stream in secondaries):
+            continue
+        summary = _read_json_object(selection_summary_path(paths, day)) or {}
+        # The quality report is written last, so a report without vendors means the day was never finished.
+        report = _read_json_object(paths.manifest_dir / "feed_quality" / f"{day.isoformat()}.json") or {}
+        if summary.get("rows") and report.get("vendors"):
+            continue
+        pending.append(day)
+    return pending
+
+
+def _read_json_object(path: pathlib.Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def build_feed_selection(day: dt.date, *, paths: DataPaths, spec: SelectionSpec) -> SelectionSummary:
-    """Write `l1/derived/feed_selection/dt=<day>.parquet` and its summary; status-only when no secondary exists."""
+    """Write `l1/derived/feed_selection/dt=<day>.parquet` and its summary; status-only when no primary L1 exists."""
     log_path = paths.feed_control_log_path(day)
     log_rows = _read_controller_log(log_path)
     anchors = resolve_session_anchors(paths.session_calendar_dir, day)
@@ -322,13 +349,14 @@ def build_feed_selection(day: dt.date, *, paths: DataPaths, spec: SelectionSpec)
     vendor_stats: dict[str, dict[str, int]] = {}
     vendor_minutes: dict[str, set[str]] = {}
     secondary_present = False
+    primary_built = False
     unified_ticks: dict[str, dict[tuple[str, str], int]] = {}
-    for vendor in sorted(spec.mixed_venue_vendors & _DECODERS.keys()):
+    for vendor in sorted(spec.mixed_venue_vendors & set(_VENDORS)):
         path = _l1_partition(paths, day, vendor, _UNIFIED_VENUE, _ROUTES[0].tick_stream)
         if path is None:
             continue
         secondary_present = True
-        unified_ticks[vendor] = _count_frames(path, _DECODERS[vendor][0])
+        unified_ticks[vendor] = _count_frames(path)
         stats = vendor_stats.setdefault(
             vendor, {"tick_frames": 0, "book_frames": 0, "conflated_selected_minutes": 0, "mixed_selected_minutes": 0}
         )
@@ -345,7 +373,7 @@ def build_feed_selection(day: dt.date, *, paths: DataPaths, spec: SelectionSpec)
             candidates: dict[str, dict[tuple[str, str], int]] = {}
             if kind == _KIND_TICK:
                 candidates.update(unified_ticks)
-            for vendor, (tick_decode, quote_decode) in _DECODERS.items():
+            for vendor in _VENDORS:
                 if vendor in spec.mixed_venue_vendors:
                     continue
                 path = _l1_partition(paths, day, vendor, route.venue, stream)
@@ -353,8 +381,7 @@ def build_feed_selection(day: dt.date, *, paths: DataPaths, spec: SelectionSpec)
                     continue
                 if vendor != primary:
                     secondary_present = True
-                decode = tick_decode if kind == _KIND_TICK else quote_decode
-                counts = _count_frames(path, decode)
+                counts = _count_frames(path)
                 candidates[vendor] = counts
                 stats = vendor_stats.setdefault(
                     vendor, {"tick_frames": 0, "book_frames": 0, "conflated_selected_minutes": 0}
@@ -362,6 +389,7 @@ def build_feed_selection(day: dt.date, *, paths: DataPaths, spec: SelectionSpec)
                 stats[f"{kind}_frames"] += sum(counts.values())
             if primary not in candidates:
                 continue
+            primary_built = True
             rows = select_minutes(
                 venue=route.venue,
                 session=_SESSION,
@@ -383,6 +411,15 @@ def build_feed_selection(day: dt.date, *, paths: DataPaths, spec: SelectionSpec)
                 minutes = vendor_minutes.setdefault(vendor, set())
                 minutes.update(minute for _, minute in counts)
 
+    if not primary_built:
+        status = _STATUS_PENDING_L1 if log_path.exists() or secondary_present else _STATUS_NO_SECONDARY
+        summary = SelectionSummary(status, 0, {}, 0, {})
+        _write_json(
+            selection_summary_path(paths, day),
+            {"date": day.isoformat(), "status": status, "rows": 0, "reasons": {}, "symbols_affected": 0, "vendors": {}},
+        )
+        logger.info("[DATA] stage=feed_selection status=%s date=%s", status, day.isoformat())
+        return summary
     if not log_path.exists() and not secondary_present:
         summary = SelectionSummary(_STATUS_NO_SECONDARY, 0, {}, 0, {})
         _write_json(selection_summary_path(paths, day), {"status": _STATUS_NO_SECONDARY, "date": day.isoformat()})

@@ -166,3 +166,35 @@ def test_quality_floor_without_rolling_file_is_silent(paths, caplog) -> None:
     with caplog.at_level(logging.INFO):
         fq.page_quality_floor(report, paths=paths, settings=FeedControlSettings(watch_groups=("ls:0",)))
     assert not [r for r in caplog.records if getattr(r, PAGE_ATTR, None) or getattr(r, RESOLVE_ATTR, None)]
+
+
+def test_digest_reports_newest_built_day(paths) -> None:
+    built, pending = DAY - dt.timedelta(days=1), DAY
+    _write_summary(paths, built, minutes=390)
+    fq.write_feed_quality(fq.build_feed_quality(built, paths=paths), paths=paths)
+    path = paths.manifest_dir / "feed_quality" / f"{pending.isoformat()}.selection.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"status": "PENDING_L1", "rows": 0, "vendors": {}}), encoding="utf-8")
+    fq.write_feed_quality(fq.build_feed_quality(pending, paths=paths), paths=paths)
+    lines = fq.digest_lines(paths, DAY)
+    assert f"feed_quality_day={built.isoformat()}" in lines
+    assert "feed_quality_status=OK" in lines
+    assert "feed_quality_status=PENDING" not in lines
+
+
+def test_unbuilt_days_do_not_break_the_low_availability_streak(tmp_path) -> None:
+    import json
+
+    from src.core.paths import DataPaths
+    from src.storage import feed_quality as fq
+
+    paths = DataPaths(tmp_path)
+    low = {"kis": {"availability": 0.1}}
+    rows = [
+        {"date": "2026-12-21", "vendors": low},
+        {"date": "2026-12-22", "vendors": low},
+        {"date": "2026-12-23", "vendors": {}},
+    ]
+    fq.rolling_path(paths).parent.mkdir(parents=True, exist_ok=True)
+    fq.rolling_path(paths).write_text(json.dumps(rows), encoding="utf-8")
+    assert fq.consecutive_days_below(paths, floor=0.5, vendor="kis") == 2

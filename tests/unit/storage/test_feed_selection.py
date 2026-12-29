@@ -129,7 +129,7 @@ def _write_l1(paths: DataPaths, vendor: str, venue: str, stream: str, minutes: l
     path.parent.mkdir(parents=True, exist_ok=True)
     walls = [int(dt.datetime.fromisoformat(minute).replace(tzinfo=KST).timestamp() * 1e9) for minute in minutes]
     raw = {"kis": _kis_tick_raw, "db": _db_tick_raw}.get(vendor, _ls_tick_raw)("005930", 70000)
-    table = pa.table({"raw": [raw] * len(minutes), "recv_wall_ns": pa.array(walls, pa.int64())})
+    table = pa.table({"symbol": ["005930"] * len(minutes), "raw": [raw] * len(minutes), "recv_wall_ns": pa.array(walls, pa.int64())})
     pq.write_table(table, path)
     return path
 
@@ -176,7 +176,7 @@ def _write_symbol_rows(paths: DataPaths, vendor: str, venue: str, stream: str, r
     path.parent.mkdir(parents=True, exist_ok=True)
     walls = [int(dt.datetime.fromisoformat(minute).replace(tzinfo=KST).timestamp() * 1e9) for _, minute in rows]
     raws = [_kis_tick_raw(symbol, 70000) if vendor == "kis" else _ls_tick_raw(symbol, 70000) for symbol, _ in rows]
-    pq.write_table(pa.table({"raw": raws, "recv_wall_ns": pa.array(walls, pa.int64())}), path)
+    pq.write_table(pa.table({"symbol": [s for s, _ in rows], "raw": raws, "recv_wall_ns": pa.array(walls, pa.int64())}), path)
 
 
 def test_demotion_expands_via_group_plan(paths) -> None:
@@ -304,7 +304,10 @@ def _write_unified_toss(paths: DataPaths, minutes: list[str]) -> None:
     path = paths.archive_root / "toss" / "unified" / "regular" / "H0STCNT0" / f"dt={DAY.isoformat()}.parquet"
     path.parent.mkdir(parents=True, exist_ok=True)
     walls = [int(dt.datetime.fromisoformat(minute).replace(tzinfo=KST).timestamp() * 1e9) for minute in minutes]
-    pq.write_table(pa.table({"raw": [_toss_tick_raw()] * len(minutes), "recv_wall_ns": pa.array(walls, pa.int64())}), path)
+    pq.write_table(
+        pa.table({"symbol": ["005930"] * len(minutes), "raw": [_toss_tick_raw()] * len(minutes), "recv_wall_ns": pa.array(walls, pa.int64())}),
+        path,
+    )
 
 
 def test_selection_spec_declares_toss_as_mixed_venue_by_default() -> None:
@@ -373,7 +376,9 @@ def test_selection_reads_ls_nxt_candidate(paths) -> None:
         path = paths.archive_root / vendor / "nxt" / "regular" / "H0NXASP0" / f"dt={DAY.isoformat()}.parquet"
         path.parent.mkdir(parents=True, exist_ok=True)
         rows = [w for w in walls for _ in range(3)] if vendor == "ls" else walls[:1]
-        pq.write_table(pa.table({"raw": [raw] * len(rows), "recv_wall_ns": pa.array(rows, pa.int64())}), path)
+        pq.write_table(
+            pa.table({"symbol": ["005930"] * len(rows), "raw": [raw] * len(rows), "recv_wall_ns": pa.array(rows, pa.int64())}), path
+        )
     admit_wall = _minute_wall(minutes[1])
     log_path = paths.feed_control_log_path(DAY)
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -388,3 +393,76 @@ def test_selection_reads_ls_nxt_candidate(paths) -> None:
         assert by_kind[(kind, minutes[0])]["selected_vendor"] == "kis"
         assert by_kind[(kind, minutes[1])]["selected_vendor"] == "ls"
         assert by_kind[(kind, minutes[1])]["primary_vendor"] == "kis"
+
+
+def _write_day_l1(paths: DataPaths, day: dt.date, vendor: str, stream: str, minutes: list[str]) -> None:
+    path = paths.archive_root / vendor / "krx" / "regular" / stream / f"dt={day.isoformat()}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    walls = [int(dt.datetime.fromisoformat(minute).replace(tzinfo=KST).timestamp() * 1e9) for minute in minutes]
+    table = pa.table({"symbol": ["005930"] * len(minutes), "raw": ["unused"] * len(minutes), "recv_wall_ns": pa.array(walls, pa.int64())})
+    pq.write_table(table, path)
+
+
+def _write_ready_day(paths: DataPaths, day: dt.date, *, secondary: bool = True) -> None:
+    for stream in ("H0STCNT0", "H0STASP0"):
+        _write_day_l1(paths, day, "ls", stream, ["2026-11-16T09:10"])
+        if secondary:
+            _write_day_l1(paths, day, "kis", stream, ["2026-11-16T09:10"])
+
+
+def _write_selection_summary(paths: DataPaths, day: dt.date, rows: int) -> None:
+    path = fs.selection_summary_path(paths, day)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"date": day.isoformat(), "status": "OK", "rows": rows}), encoding="utf-8")
+
+
+def test_missing_primary_l1_is_pending_not_ok(paths) -> None:
+    _write_day_l1(paths, DAY, "kis", "H0STCNT0", ["2026-11-16T09:10"])
+    summary = build_feed_selection(DAY, paths=paths, spec=SPEC)
+    assert summary.status == "PENDING_L1"
+    assert summary.rows == 0
+    assert not fs.selection_partition_path(paths, DAY).exists()
+    payload = json.loads(fs.selection_summary_path(paths, DAY).read_text(encoding="utf-8"))
+    assert payload["status"] == "PENDING_L1"
+    assert payload["rows"] == 0
+
+
+def test_pending_days_lists_ready_unbuilt_days_oldest_first(paths) -> None:
+    today = DAY + dt.timedelta(days=20)
+    built, empty, missing = today - dt.timedelta(days=5), today - dt.timedelta(days=4), today - dt.timedelta(days=3)
+    for day in (built, empty, missing):
+        _write_ready_day(paths, day)
+    _write_selection_summary(paths, built, rows=3)
+    fs._write_json(paths.manifest_dir / "feed_quality" / f"{built.isoformat()}.json", {"vendors": {"ls": {}}})
+    unreported = today - dt.timedelta(days=2)
+    _write_ready_day(paths, unreported)
+    _write_selection_summary(paths, unreported, rows=3)
+    _write_selection_summary(paths, empty, rows=0)
+    _write_ready_day(paths, today - dt.timedelta(days=7), secondary=False)
+    _write_ready_day(paths, today - dt.timedelta(days=20))
+    _write_selection_summary(paths, today - dt.timedelta(days=20), rows=0)
+    _write_selection_summary(paths, today - dt.timedelta(days=6), rows=0)
+    pending = fs.pending_selection_days(paths, today=today, lookback_days=14, spec=SPEC)
+    assert pending == [empty, missing, unreported]
+
+
+def test_counts_match_rows_per_symbol_minute_without_reading_raw(paths) -> None:
+    minutes = ["2026-11-16T09:10", "2026-11-16T09:11"]
+    rows = [("", minutes[0]), ("005930", minutes[0]), ("005930", minutes[0]), ("005930", minutes[1]), ("000660", minutes[1])]
+    walls = [int(dt.datetime.fromisoformat(minute).replace(tzinfo=KST).timestamp() * 1e9) for _, minute in rows]
+    path = paths.archive_root / "ls" / "krx" / "regular" / "H0STCNT0" / f"dt={DAY.isoformat()}.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"symbol": [s for s, _ in rows], "raw": ["\x00 not a payload"] * len(rows), "recv_wall_ns": pa.array(walls, pa.int64())}),
+        path,
+    )
+    assert fs._count_frames(path) == {
+        ("005930", minutes[0]): 2,
+        ("005930", minutes[1]): 1,
+        ("000660", minutes[1]): 1,
+    }
+
+
+def test_pending_days_empty_without_krx_primary(paths) -> None:
+    _write_ready_day(paths, DAY)
+    assert fs.pending_selection_days(paths, today=DAY + dt.timedelta(days=1), lookback_days=14, spec=SelectionSpec(primary_by_venue=(("nxt", "kis"),))) == []

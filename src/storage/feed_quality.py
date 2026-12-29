@@ -155,7 +155,7 @@ def write_feed_quality(report: FeedQualityReport, *, paths: DataPaths) -> None:
 def consecutive_days_below(
     paths: DataPaths, *, floor: float, vendor: str, before: dt.date | None = None
 ) -> int:
-    """Count of most recent consecutive rolling days (strictly before `before` when given) where the vendor's availability is below `floor`; a day without it breaks the run."""
+    """Count of most recent consecutive rolling days (strictly before `before` when given) where the vendor's availability is below `floor`; a built day without it breaks the run, a day with no vendor data at all is skipped."""
     existing = _read_json(rolling_path(paths))
     if not isinstance(existing, list):
         return 0
@@ -163,7 +163,10 @@ def consecutive_days_below(
     rows = [r for r in existing if isinstance(r, dict) and (cutoff is None or str(r.get("date")) < cutoff)]
     run = 0
     for row in sorted(rows, key=lambda r: str(r.get("date")), reverse=True):
-        stats = dict(row.get("vendors", {})).get(vendor)
+        built = dict(row.get("vendors", {}))
+        if not built:
+            continue
+        stats = built.get(vendor)
         if not isinstance(stats, dict) or float(stats.get("availability", 0.0)) >= floor:
             break
         run += 1
@@ -203,12 +206,17 @@ def _rolling_vendors(paths: DataPaths) -> set[str]:
 
 
 def digest_lines(paths: DataPaths, day: dt.date) -> Sequence[str]:
-    """key=value EOD digest lines: controller counts from the same-day journal, and quality from the nightly report if present."""
+    """key=value EOD digest lines: same-day controller counts, plus quality of the newest rolling day that has vendor data."""
     lines = [f"feed_control_{key}={value}" for key, value in sorted(_controller_counts(paths, day).items())]
-    report = _read_json(feed_quality_report_path(paths, day))
-    if not isinstance(report, dict):
+    existing = _read_json(rolling_path(paths))
+    rows = [
+        row for row in existing if isinstance(row, dict) and isinstance(row.get("vendors"), dict) and row["vendors"]
+    ] if isinstance(existing, list) else []
+    if not rows:
         return (*lines, "feed_quality_status=PENDING")
-    lines.append(f"feed_quality_status={report.get('selection_status', 'NO_SELECTION')}")
-    for vendor, stats in sorted(dict(report.get("vendors", {})).items()):
+    latest = max(rows, key=lambda row: str(row["date"]))
+    lines.append(f"feed_quality_day={latest['date']}")
+    lines.append(f"feed_quality_status={latest.get('selection_status', 'NO_SELECTION')}")
+    for vendor, stats in sorted(dict(latest["vendors"]).items()):
         lines.append(f"feed_quality_{vendor}_availability={stats.get('availability')}")
     return tuple(lines)
