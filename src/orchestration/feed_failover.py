@@ -407,7 +407,8 @@ class FeedFailoverSupervisor:
         for krx_shard in kis_plan:
             group_id = f"kis-krx:{krx_shard.shard_index}"
             if group_id in watch and krx_shard.symbols:
-                specs.append(self._spec(group_id, group_id, "krx", krx_shard.symbols, krx_shard.streams, locks))
+                # Secondary capacity is counted in logical pairs, so a book-only shard still weighs both streams.
+                specs.append(self._spec(group_id, group_id, "krx", krx_shard.symbols, self._streams, locks))
         for nxt_shard in nxt_plan:
             group_id = f"kis-nxt:{nxt_shard.shard_index}"
             if group_id in watch and nxt_shard.symbols:

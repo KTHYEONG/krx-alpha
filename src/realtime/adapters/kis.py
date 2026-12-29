@@ -79,13 +79,14 @@ class KisRealtimeAdapter:
         app_secret: str,
         http: Any,
         route: StreamRoute,
-        allowed_streams: tuple[str, str],
+        allowed_streams: tuple[str, ...],
         capacity_pairs: int,
         lease: KisWebSocketLease | None = None,
         ack_timeout_s: float = KIS_ACK_TIMEOUT_S,
     ) -> None:
         expected = _expected_streams(route)
-        if tuple(allowed_streams) != expected:
+        # A shard may carry one stream only (book-only), but never a stream of the other venue.
+        if tuple(allowed_streams) not in (expected, *((stream,) for stream in expected)):
             raise VendorDisconnected(f"route_mismatch:{route.venue.value}:{','.join(allowed_streams)}")
         if not app_key or not app_secret: raise VendorAuthRejected("auth_rejected:missing_credentials")  # noqa: E701
         if ack_timeout_s <= 0:

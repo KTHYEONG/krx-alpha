@@ -166,6 +166,21 @@ def test_daemon_assigns_ls_omissions_before_priority_overlap(monkeypatch, tmp_pa
     assert "ls_covered=2 kis_planned=3 kis_exclusive=3 uncovered=0" in caplog.text
 
 
+def test_daemon_plans_book_only_slots_from_settings(monkeypatch, tmp_path) -> None:
+    from src.core.config import CollectorSettings, resolve_collector_runtime
+
+    runner = _runner(monkeypatch, tmp_path, book_only_slots=("2", "3"))
+    collector = CollectorSettings(data_root=tmp_path / "data", ls_max_subscriptions_per_session=20)
+    runner._runtime = resolve_collector_runtime(collector=collector, regular_kis=runner._runtime.regular_kis)
+    _ready_plan(runner, tuple(f"{i:06d}" for i in range(1, 9)))
+    runner._ensure_regular_kis_plan(DAY)
+    assert [(len(shard.symbols), shard.streams) for shard in runner.state.regular_kis_plan] == [
+        (1, ("H0STCNT0", "H0STASP0")),
+        (2, ("H0STASP0",)),
+        (2, ("H0STASP0",)),
+    ]
+
+
 def test_window_start_and_stop(monkeypatch, tmp_path) -> None:
     runner = _runner(monkeypatch, tmp_path)
     _ready_plan(runner)

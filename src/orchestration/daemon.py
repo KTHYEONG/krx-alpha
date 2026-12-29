@@ -4266,6 +4266,7 @@ class DaemonRunner:
                 credential_slots=tuple(cfg.credential_slots),
                 pair_capacity_per_connection=int(cfg.pair_capacity_per_connection or 0),
                 streams=cfg.streams,
+                book_only_slots=tuple(cfg.book_only_slots),
                 ls_covered_symbols=ls_covered,
                 ls_shard_symbols=ls_blocks,
             )
@@ -4373,7 +4374,8 @@ class DaemonRunner:
                 extra=EVENT,
             )
             if count > 0 and len(chunk) < count:
-                logger.warning(
+                # Short means every LS symbol outside the KIS plan already has a DB seat, not that coverage is missing.
+                logger.info(
                     "[DATA] stage=db_hot_plan session=%d status=SHORT configured=%d symbols=%d",
                     index,
                     count,

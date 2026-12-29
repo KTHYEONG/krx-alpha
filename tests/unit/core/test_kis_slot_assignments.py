@@ -199,6 +199,19 @@ def test_compose_regular_kis_slots_match_table(monkeypatch) -> None:
     assert resolved.enabled is True
     assert resolved.credential_slots == ("3", "4", "6")
     assert resolved.nxt_credential_slots == ("1", "2", "5")
+    # One trade+book slot (20 symbols) plus two book-only slots (41 each).
+    assert resolved.book_only_slots == ("4", "6")
+    assert resolved.max_symbols == 102
+
+
+@pytest.mark.parametrize("book_only", [("3", "4", "6"), ("5",), ("4", "4")])
+def test_book_only_slots_must_be_a_proper_subset_of_the_krx_slots(book_only) -> None:
+    from src.core.config import RegularKisSettings
+
+    with pytest.raises(ValueError, match="book_only_slots"):
+        RegularKisSettings(
+            enabled=True, credential_slots=("3", "4", "6"), pair_capacity_per_connection=41, book_only_slots=book_only
+        )
 
 
 def test_aftermarket_derived_slots_match_table(caplog, monkeypatch) -> None:

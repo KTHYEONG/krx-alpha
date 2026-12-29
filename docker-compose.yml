@@ -40,7 +40,10 @@ services:
       # KIS 정규장 코프라이머리 샤드 (정규 확장 Part4; 2026-10-22 G-MEM 통과 후 활성, G-KIS-HEAVY/LOSS/SLOT-COEXIST 관찰 중).
       # 슬롯 1·2·5 NXT 정규장 WS 08:58-15:22 (NXT 상위 60종목, 20종목×3), 슬롯 3·4·6 KRX 정규장 WS 08:28-15:32 (deploy/shared/kis_slot_assignments.toml).
       # 장중 동적 편입(intraday)은 꺼져 있다. 켜려면 슬롯 5가 NXT 정규장에 배정돼 있으므로 슬롯 재배정이 먼저 필요하다.
+      # 슬롯 4·6은 호가만 받는다(각 41종목). 체결 누락은 장후 틱 조회로 복원되지만 호가는 복원할 수 없어 호가 이중 수신을 60→102종목으로 넓힌다.
+      # LS가 못 받는 종목이 슬롯 3의 20종목을 넘는 날은 자동으로 세 슬롯 모두 체결+호가로 돌아간다.
       - KRX_ALPHA_REGULAR_KIS_CREDENTIAL_SLOTS=["3","4","6"]
+      - KRX_ALPHA_REGULAR_KIS_BOOK_ONLY_SLOTS=["4","6"]
       - KRX_ALPHA_REGULAR_KIS_NXT_CREDENTIAL_SLOTS=["1","2","5"]
       - KRX_ALPHA_REGULAR_KIS_PAIR_CAPACITY_PER_CONNECTION=41
       - KRX_ALPHA_REGULAR_KIS_ENABLED=true

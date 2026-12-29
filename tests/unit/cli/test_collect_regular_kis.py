@@ -34,7 +34,7 @@ def _write_candidates(path: pathlib.Path, *, day: dt.date, symbols: tuple[str, .
     )
 
 
-def _runtime(*, enabled=True, slots=("1", "2"), capacity=41, grace=120.0, silence=30.0, nxt_slots=()):
+def _runtime(*, enabled=True, slots=("1", "2"), capacity=41, grace=120.0, silence=30.0, nxt_slots=(), book_only=()):
     collector = SimpleNamespace(
         vendor="kis",
         ntp_host="ntp-host",
@@ -47,6 +47,7 @@ def _runtime(*, enabled=True, slots=("1", "2"), capacity=41, grace=120.0, silenc
     regular_kis = SimpleNamespace(
         enabled=enabled,
         credential_slots=slots,
+        book_only_slots=book_only,
         pair_capacity_per_connection=capacity,
         streams=("H0STCNT0", "H0STASP0"),
         close_grace_s=grace,
@@ -292,7 +293,7 @@ def test_malformed_rev_and_over_capacity_are_rejected(monkeypatch, tmp_path) -> 
         asyncio.run(collect_regular_kis._run_stream(_args(tmp_path, day="2026-09-16", symbols="005930")))
     day = dt.date(2026, 9, 16)
     _write_candidates(tmp_path / "pool.json", day=day, symbols=("005930",))
-    symbols = tuple(f"{i:06d}" for i in range(30))
+    symbols = tuple(f"{i:06d}" for i in range(42))
     with pytest.raises(SlotBudgetExceededError, match="exceed capacity"):
         asyncio.run(
             collect_regular_kis._run_stream(
@@ -436,6 +437,49 @@ def test_child_recomputes_daemon_plan_with_ls_blocks(monkeypatch, tmp_path) -> N
     stale = _args(tmp_path, day="2026-09-16", symbols=",".join(plain_plan[1].symbols), shard=1, slot="2", key_id="fp2")
     with pytest.raises(MissingCredentialsError):
         asyncio.run(collect_regular_kis._run_stream(stale))
+
+
+def test_book_only_child_matches_the_daemon_plan_and_subscribes_books_only(monkeypatch, tmp_path) -> None:
+    from src.orchestration.regular_kis import ls_shard_blocks, regular_kis_ls_plan_inputs
+    from src.realtime.kis_sharding import plan_regular_kis_shards
+
+    day = dt.date(2026, 9, 16)
+    symbols = tuple(f"{i:06d}" for i in range(1, 100))
+    _write_candidates(tmp_path / "pool.json", day=day, symbols=symbols)
+    runtime = _runtime(book_only=("2",))
+    runtime.collector.vendor = "ls"
+    runtime.collector.streams = ("H0STCNT0", "H0STASP0")
+    runtime.collector.ls_active_sessions = 2
+    runtime.collector.ls_max_subscriptions_per_session = 100
+    runtime.collector.ls_dynamic_reserve_symbols = 0
+    runtime.collector.ls_max_sessions = 3
+    monkeypatch.setattr(collect_regular_kis, "resolve_collector_runtime", lambda **kw: runtime)
+    monkeypatch.setattr(collect_regular_kis, "load_kis_data_credentials", lambda: _creds())
+    booted: list = []
+
+    def _boot(cfg):
+        booted.append(cfg)
+        raise AssertionError("stop before socket")
+
+    monkeypatch.setattr(collect_regular_kis, "bootstrap_session", _boot)
+    covered, blocks = regular_kis_ls_plan_inputs(ls_shard_blocks(tmp_path / "pool.json", runtime.collector))
+    plan = plan_regular_kis_shards(
+        symbols=symbols, credentials=_creds(), credential_slots=("1", "2"), book_only_slots=("2",),
+        pair_capacity_per_connection=41, streams=("H0STCNT0", "H0STASP0"),
+        ls_covered_symbols=covered, ls_shard_symbols=blocks,
+    )
+    assert [len(shard.symbols) for shard in plan] == [20, 41]
+    for shard, key_id in zip(plan, ("fp1", "fp2"), strict=True):
+        args = _args(
+            tmp_path, day="2026-09-16", symbols=",".join(shard.symbols), shard=shard.shard_index,
+            slot=shard.credential_slot, key_id=key_id,
+        )
+        with pytest.raises(AssertionError, match="stop before socket"):
+            asyncio.run(collect_regular_kis._run_stream(args))
+    assert [(cfg.desired_streams, cfg.slot_budget, cfg.shard.streams) for cfg in booted] == [
+        (("H0STCNT0", "H0STASP0"), 40, ("H0STCNT0", "H0STASP0")),
+        (("H0STASP0",), 41, ("H0STASP0",)),
+    ]
 
 
 def test_ls_shard_blocks_empty_for_non_ls_vendor_and_unreadable_candidates(tmp_path) -> None:

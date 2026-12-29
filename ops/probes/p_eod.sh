@@ -294,13 +294,13 @@ for p in dq_report or []:
 if eod_day and F and dq_report is None and first_built:
     print(f"Q4 WARN dq_report_missing day={F}")
 print(f"Q4 {'WARN' if rows_mismatch else 'INFO'} first_build_day={(F or '-') if eod_day else '-'} rewritten_older={rewritten_older} rows_mismatch={rows_mismatch} rewritten_non_pass={rewritten_non_pass}")
-def acked_syms(day, g):
+def acked_syms(day, g, stream):
     fs = {"ls/krx/regular": [f"/app/data/manifest/{day}.json", *glob.glob(f"/app/data/manifest/ls/{day}.krx.shard-*.json")], "kis/krx/regular": glob.glob(f"/app/data/manifest/regular_kis/{day}.krx.shard-*.json"),
           "kis/krx/krx_after": glob.glob(f"/app/data/manifest/aftermarket/{day}.krx.shard-*.json"), "kis/nxt/nxt_after": glob.glob(f"/app/data/manifest/aftermarket/{day}.nxt.shard-*.json"),
           "kis/nxt/nxt_pre": [f"/app/data/manifest/premarket/{day}.nxt.shard-00.json"], "kis/nxt/regular": glob.glob(f"/app/data/manifest/regular_kis/{day}.nxt.shard-*.json")}.get(g, [])
     out = set()
     for p in fs:
-        try: out |= {a["symbol"] for a in json.load(open(p))["subscription_acks"] if a.get("accepted")}
+        try: out |= {a["symbol"] for a in json.load(open(p))["subscription_acks"] if a.get("accepted") and a["tr_id"] == stream}  # book-only KIS shards never plan trades
         except (OSError, KeyError, ValueError): pass
     return out
 if os.environ.get("L0C", "1") != "1": print("Q1 SKIP(L0C=0)")
@@ -319,7 +319,7 @@ else:
         n = lc["records"]; bad, dup, reg, hmis, emp, ow, px0, cr, inv = (lc[k] or 0 for k in ("parse_fail", "dup_seq", "seq_regress", "hour_mismatch", "evt_empty", "out_win", "px_le0", "crossed", "invalid_seq_key"))
         v = "FAIL" if dup or reg or inv else ("WARN" if bad or hmis or ow or px0 or cr or (emp and not (vendor == "ls" and stream.endswith("ASP0") and emp <= n * 1e-4)) else "PASS")
         print(f"Q1 {v} stream={label} dt={F} rec={n} B_per_rec={lc['l0_bytes'] // max(n, 1)} parse_fail={bad} dup_seq={dup} seq_regress={reg} invalid_seq_key={inv} hour_mismatch={hmis} evt_empty={emp} blank={lc['blank']} out_win={lc['out_win']} px_le0={px0} crossed={cr}")
-        sym = lc["symbols"]; pln = acked_syms(F, f"{vendor}/{venue}/{session}")
+        sym = lc["symbols"]; pln = acked_syms(F, f"{vendor}/{venue}/{session}", stream)
         print(f"C6 INFO stream={label} dt={F} syms={len(sym)} planned={len(pln)} no_data={len(pln - set(sym))} unplanned={len(set(sym) - pln)} thin_lt100={sum(1 for x in pln if 0 < sym.get(x, 0) < 100)}")
     if not judged: print(f"Q1 UNKNOWN dt={F} reason=no_first_build_partition")
 # C5 snapshot rows vs expectation for D

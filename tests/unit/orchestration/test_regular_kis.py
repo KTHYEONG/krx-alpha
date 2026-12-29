@@ -98,6 +98,15 @@ def test_disjoint_sets_short_when_exhausted() -> None:
     assert result == (("x", "y"), ("z",))
 
 
+def test_disjoint_sets_share_short_supply_evenly_within_each_count() -> None:
+    from src.orchestration.regular_kis import disjoint_hot_symbol_sets
+
+    symbols = tuple(f"{i:06d}" for i in range(47))
+    assert [len(s) for s in disjoint_hot_symbol_sets(symbols, frozenset(), (50, 50))] == [24, 23]
+    assert [len(s) for s in disjoint_hot_symbol_sets(symbols, frozenset(), (5, 50))] == [5, 42]
+    assert sum(disjoint_hot_symbol_sets(symbols, frozenset(), (50, 50)), ()) == symbols
+
+
 def test_disjoint_sets_reject_duplicates_or_negative() -> None:
     from src.core.errors import KrxAlphaError
     from src.orchestration.regular_kis import disjoint_hot_symbol_sets

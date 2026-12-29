@@ -712,3 +712,64 @@ def test_nxt_regular_plan_three_slots_deals_round_robin_one_per_slot() -> None:
     assert [(s.shard_index, s.credential_slot) for s in plan] == [(0, "1"), (1, "2"), (2, "5")]
     assert [s.symbols for s in plan] == [ranked[0::3], ranked[1::3], ranked[2::3]]
     assert [len(s.symbols) for s in plan] == [20, 20, 20]
+
+
+def _book_plan(symbols, *, covered, blocks=None, slots=("3", "4", "6"), book=("4", "6"), venue=None):
+    from src.realtime.contracts import MarketVenue
+    from src.realtime.kis_sharding import KisDataCredential, plan_regular_kis_shards
+
+    keys = tuple(KisDataCredential(slot, f"key{slot}", "s", "h", f"id{slot}") for slot in slots)
+    return plan_regular_kis_shards(
+        symbols=symbols, credentials=keys, credential_slots=slots, pair_capacity_per_connection=41,
+        streams=("H0STCNT0", "H0STASP0"), book_only_slots=book, ls_covered_symbols=covered,
+        ls_shard_symbols=blocks, venue=venue or MarketVenue.KRX,
+    )
+
+
+def test_book_only_slots_double_their_symbols_and_keep_exclusive_symbols_on_trade_slots() -> None:
+    block0, block1 = _two_blocks(97, 97)
+    exclusive = tuple(f"u{i:05d}" for i in range(6))
+    plan = _book_plan(exclusive + block0 + block1, covered=frozenset(block0 + block1), blocks=(block0, block1))
+    assert [(s.shard_index, s.credential_slot, len(s.symbols), s.streams) for s in plan] == [
+        (0, "3", 20, ("H0STCNT0", "H0STASP0")),
+        (1, "4", 41, ("H0STASP0",)),
+        (2, "6", 41, ("H0STASP0",)),
+    ]
+    assert plan[0].symbols == exclusive + block0[:7] + block1[:7]
+    flat = [s for shard in plan for s in shard.symbols]
+    assert len(set(flat)) == 102
+    assert set(flat) == set(exclusive + block0[:48] + block1[:48])
+
+
+def test_trade_slots_are_filled_first_wherever_they_sit_in_the_slot_list() -> None:
+    symbols = tuple(f"{i:06d}" for i in range(50))
+    plan = _book_plan(symbols, covered=frozenset(symbols), book=("3", "4"))
+    assert [(s.shard_index, s.credential_slot, s.symbols) for s in plan] == [
+        (0, "3", symbols[20:]),
+        (2, "6", symbols[:20]),
+    ]
+
+
+def test_book_only_is_suspended_when_exclusive_symbols_overflow_the_trade_slots(caplog) -> None:
+    symbols = tuple(f"{i:06d}" for i in range(80))
+    for covered in (frozenset(symbols[21:]), frozenset(), None):
+        plan = _book_plan(symbols, covered=covered)
+        assert [len(s.symbols) for s in plan] == [20, 20, 20]
+        assert {s.streams for s in plan} == {("H0STCNT0", "H0STASP0")}
+    assert "status=BOOK_ONLY_SUSPENDED kis_exclusive=21 full_capacity=20" in caplog.text
+
+
+def test_book_only_slots_must_leave_a_krx_trade_slot() -> None:
+    import pytest
+
+    from src.core.errors import KrxAlphaError
+    from src.realtime.contracts import MarketVenue
+
+    symbols = ("005930",)
+    for kwargs in (
+        {"book": ("3", "4", "6"), "covered": frozenset(symbols)},
+        {"book": ("5",), "covered": frozenset(symbols)},
+        {"covered": None, "venue": MarketVenue.NXT},
+    ):
+        with pytest.raises(KrxAlphaError, match="book_only_slots"):
+            _book_plan(symbols, **kwargs)

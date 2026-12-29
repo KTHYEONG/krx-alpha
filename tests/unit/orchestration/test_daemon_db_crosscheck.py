@@ -390,8 +390,9 @@ def test_db_hot_lists_disjoint_and_exclude_kis_plan(tmp_path, monkeypatch) -> No
     db0 = runner.children.db_crosscheck.cmd
     db1 = runner.children.db_crosscheck_b.cmd
     list0, list1 = _hot_list(db0), _hot_list(db1)
-    assert list0 == tuple(f"{i:06d}" for i in range(20, 45))
-    assert list1 == tuple(f"{i:06d}" for i in range(45, 60))
+    # 40 symbols for 50 seats: both sessions share the shortage.
+    assert list0 == tuple(f"{i:06d}" for i in range(20, 40))
+    assert list1 == tuple(f"{i:06d}" for i in range(40, 60))
     assert not set(list0) & set(list1)
     assert db0[db0.index("--hot-symbols") + 1] == str(len(list0))
     assert db1[db1.index("--hot-symbols") + 1] == str(len(list1))

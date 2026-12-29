@@ -1246,3 +1246,22 @@ def test_kis_connect_ws_hang_times_out_as_disconnect(monkeypatch) -> None:
 
     with pytest.raises(VendorDisconnected, match="connect_failed:TimeoutError:ws"):
         asyncio.run(asyncio.wait_for(_kis_connect_adapter(Http()).connect(), 5.0))
+
+
+def test_kis_adapter_accepts_a_single_stream_of_its_own_venue_only():
+    import pytest
+
+    from src.realtime.adapters.kis import KisRealtimeAdapter
+    from src.realtime.contracts import MarketSession, MarketVenue, VendorDisconnected
+    from src.realtime.session import StreamRoute
+
+    def build(streams):
+        return KisRealtimeAdapter(
+            app_key="k", app_secret="s", http=object(), route=StreamRoute(MarketVenue.KRX, MarketSession.REGULAR),
+            allowed_streams=streams, capacity_pairs=41,
+        )
+
+    assert build(("H0STASP0",)).capacity_pairs == 41
+    for streams in ((), ("H0NXASP0",), ("H0STASP0", "H0STCNT0"), ("H0STCNT0", "H0NXASP0")):
+        with pytest.raises(VendorDisconnected, match="route_mismatch"):
+            build(streams)

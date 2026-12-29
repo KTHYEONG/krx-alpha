@@ -364,6 +364,8 @@ class RegularKisSettings(BaseSettings):
     credential_slots: tuple[str, ...] = ()
     pair_capacity_per_connection: int | None = None
     streams: tuple[str, str] = ("H0STCNT0", "H0STASP0")
+    # Slots that carry only the order book, doubling their symbols: lost trades are rebuilt from REST tapes, lost books are not.
+    book_only_slots: tuple[str, ...] = ()
     start_lead_s: float = Field(default=1920.0, gt=0)
     close_grace_s: float = Field(default=120.0, ge=0)
     silence_limit_s: float = Field(default=30.0, gt=0)
@@ -383,6 +385,12 @@ class RegularKisSettings(BaseSettings):
             raise ValueError("pair_capacity_per_connection must be a positive verified value when enabled")
         if self.pair_capacity_per_connection // len(self.streams) < 1:
             raise ValueError("pair_capacity_per_connection must hold at least one symbol across streams")
+        if len(set(self.book_only_slots)) != len(self.book_only_slots) or not (
+            set(self.book_only_slots) < set(self.credential_slots)
+        ):
+            raise ValueError(
+                f"book_only_slots must be a duplicate-free proper subset of credential_slots: {self.book_only_slots}"
+            )
         return self
 
     @model_validator(mode="after")
@@ -405,7 +413,11 @@ class RegularKisSettings(BaseSettings):
             return 0
         if self.pair_capacity_per_connection is None:
             return 0
-        return len(self.credential_slots) * (self.pair_capacity_per_connection // len(self.streams))
+        full_slots = len(self.credential_slots) - len(self.book_only_slots)
+        return (
+            full_slots * (self.pair_capacity_per_connection // len(self.streams))
+            + len(self.book_only_slots) * self.pair_capacity_per_connection
+        )
 
     @property
     def nxt_max_symbols(self) -> int:

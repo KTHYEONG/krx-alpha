@@ -34,7 +34,7 @@ class AftermarketShard:
     venue: MarketVenue
     shard_index: int
     symbols: tuple[str, ...]
-    streams: tuple[str, str]
+    streams: tuple[str, ...]
     credential_slot: str
     credential_key_id: str
 
@@ -189,6 +189,21 @@ def _order_by_ls_shard_quota(
     return uncovered + tuple(picked) + rest
 
 
+def _order_full_then_book(
+    symbols: tuple[str, ...],
+    ls_covered_symbols: frozenset[str],
+    blocks: tuple[tuple[str, ...], ...],
+    full_capacity: int,
+    book_capacity: int,
+) -> tuple[str, ...]:
+    """Quota order applied to the trade+book slots first and again to the book-only slots, so both see every LS block."""
+    head = _order_by_ls_shard_quota(symbols, ls_covered_symbols, blocks, full_capacity)[:full_capacity]
+    taken = set(head)
+    rest_blocks = tuple(tuple(s for s in block if s not in taken) for block in blocks)
+    rest = tuple(s for s in symbols if s not in taken)
+    return head + _order_by_ls_shard_quota(rest, ls_covered_symbols, rest_blocks, book_capacity)
+
+
 def plan_regular_kis_shards(
     *,
     symbols: tuple[str, ...],
@@ -196,12 +211,18 @@ def plan_regular_kis_shards(
     credential_slots: tuple[str, ...],
     pair_capacity_per_connection: int,
     streams: tuple[str, str],
+    book_only_slots: tuple[str, ...] = (),
     ls_covered_symbols: frozenset[str] | None = None,
     ls_shard_symbols: tuple[tuple[str, ...], ...] | None = None,
     log_coverage: bool = True,
     venue: MarketVenue = MarketVenue.KRX,
 ) -> tuple[AftermarketShard, ...]:
-    """Assign LS-uncovered symbols first, then fill the KIS slots; with ``ls_shard_symbols`` the rest is quota-split per LS shard."""
+    """Assign LS-uncovered symbols first, then fill the KIS slots; with ``ls_shard_symbols`` the rest is quota-split per LS shard.
+
+    ``book_only_slots`` carry only the order book (the second of ``streams``) for twice the symbols and are filled last.
+    They fall back to both streams for the day when the trade+book slots cannot hold every LS-uncovered symbol,
+    because such a symbol has no other trade source.
+    """
     ordered = tuple(symbols)
     if not ordered:
         raise KrxAlphaError("empty regular_kis symbols")
@@ -227,9 +248,30 @@ def plan_regular_kis_shards(
         if cred is None:
             raise MissingCredentialsError(f"no data credential for slot {slot}")
         ordered_creds.append(cred)
-    capacity = len(credential_slots) * per_shard
+    book_only = frozenset(book_only_slots)
+    if book_only and (venue is not MarketVenue.KRX or not book_only < set(credential_slots)):
+        raise KrxAlphaError(f"book_only_slots must be a KRX proper subset of credential_slots: {book_only_slots}")
+    full_capacity = (len(credential_slots) - len(book_only)) * per_shard
+    exclusive = sum(1 for s in symbols if ls_covered_symbols is None or s not in ls_covered_symbols)
+    if book_only and exclusive > full_capacity:
+        if log_coverage:
+            logger.warning(
+                "[DATA] stage=regular_kis_plan status=BOOK_ONLY_SUSPENDED kis_exclusive=%d full_capacity=%d",
+                exclusive,
+                full_capacity,
+                extra=EVENT,
+            )
+        book_only = frozenset()
+        full_capacity = len(credential_slots) * per_shard
+    book_streams = streams[1:]
+    book_capacity = len(book_only) * (pair_capacity_per_connection // len(book_streams))
+    capacity = full_capacity + book_capacity
     if ls_shard_symbols is not None and ls_covered_symbols is not None:
-        ordered = _order_by_ls_shard_quota(symbols, ls_covered_symbols, ls_shard_symbols, capacity)
+        ordered = (
+            _order_full_then_book(symbols, ls_covered_symbols, ls_shard_symbols, full_capacity, book_capacity)
+            if book_only
+            else _order_by_ls_shard_quota(symbols, ls_covered_symbols, ls_shard_symbols, capacity)
+        )
     if ls_covered_symbols is not None and log_coverage:
         selected = set(ordered[:capacity])
         dup_by_ls_shard = (
@@ -263,11 +305,16 @@ def plan_regular_kis_shards(
     # KIS closed mid-session (11-17 once, 11-23 four times, 2.7x shard 1's frames), so ranks are dealt round-robin.
     used = -(-len(ordered) // per_shard)
     plan: list[AftermarketShard] = []
-    for index, cred in enumerate(ordered_creds):
+    start = 0
+    # Trade+book slots take the head of the order; the shard index stays the slot's configured position.
+    for index, cred in sorted(enumerate(ordered_creds), key=lambda item: item[1].slot in book_only):
+        shard_streams: tuple[str, ...] = book_streams if cred.slot in book_only else streams
         if venue is MarketVenue.NXT:
             chunk = ordered[index::used] if index < used else ()
         else:
-            chunk = ordered[index * per_shard : (index + 1) * per_shard]
+            size = pair_capacity_per_connection // len(shard_streams)
+            chunk = ordered[start : start + size]
+            start += size
         if not chunk:
             continue
         plan.append(
@@ -275,12 +322,12 @@ def plan_regular_kis_shards(
                 venue,
                 index,
                 chunk,
-                streams,
+                shard_streams,
                 cred.slot,
                 cred.key_id,
             )
         )
-    return tuple(plan)
+    return tuple(sorted(plan, key=lambda shard: shard.shard_index))
 
 
 def plan_premarket_shard(

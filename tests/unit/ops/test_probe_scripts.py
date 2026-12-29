@@ -908,8 +908,11 @@ def test_q1_reads_secondary_local_l1_and_reports_c6_against_that_days_plan(tmp_p
     )
     manifests = data / "manifest" / "regular_kis"
     manifests.mkdir(parents=True)
-    acks = [{"symbol": s, "accepted": True} for s in ("005930", "000660")]
+    acks = [{"symbol": s, "tr_id": "H0STCNT0", "accepted": True} for s in ("005930", "000660")]
     (manifests / "2026-12-07.krx.shard-00.json").write_text(json.dumps({"subscription_acks": acks}), encoding="utf-8")
+    # A book-only shard plans no trades, so its symbols never count as missing trade data.
+    book = [{"symbol": "035720", "tr_id": "H0STASP0", "accepted": True}]
+    (manifests / "2026-12-07.krx.shard-01.json").write_text(json.dumps({"subscription_acks": book}), encoding="utf-8")
     out = _run_q4_c5(tmp_path, "2026-12-11")
     assert _q1_rows(out)[0].startswith("Q1 PASS stream=kis/krx/regular/H0STCNT0 dt=2026-12-07 ")
     assert _q1_rows(out, "C6 ") == [

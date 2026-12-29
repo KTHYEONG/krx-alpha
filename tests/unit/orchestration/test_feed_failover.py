@@ -761,3 +761,13 @@ def test_db_route_capacity_is_symbol_based() -> None:
     assert default["db:0"].pair_capacity == 50 * 2  # 50 book-only symbols, counted at the primary's 2 streams each
     hot = FeedControlSettings(watch_groups=("ls:0",), secondary_feeds=("db:0",), hot_symbols=(("db:0", 10),))
     assert ff._secondary_routes(RegularKisSettings(), CollectorSettings(), hot)["db:0"].pair_capacity == 40 * 2
+
+
+def test_book_only_kis_shard_weighs_both_logical_streams_for_secondary_capacity(tmp_path) -> None:
+    from src.realtime.contracts import MarketVenue
+    from src.realtime.kis_sharding import AftermarketShard
+
+    sup = _supervisor(DataPaths(tmp_path / "data"), _settings(watch_groups=("kis-krx:1",)), _Clock(0.0), _Stops())
+    shard = AftermarketShard(MarketVenue.KRX, 1, ("005930", "000660"), ("H0STASP0",), "4", "id4")
+    (spec,) = sup._group_specs((), (shard,), (), DAY, {})
+    assert (spec.symbols, spec.streams) == (("005930", "000660"), ("H0STCNT0", "H0STASP0"))

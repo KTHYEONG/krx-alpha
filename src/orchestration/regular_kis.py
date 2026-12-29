@@ -51,18 +51,24 @@ def candidate_symbols_and_tiers(path: pathlib.Path) -> tuple[tuple[str, ...], di
 def disjoint_hot_symbol_sets(
     priority_symbols: tuple[str, ...], excluded: frozenset[str], counts: tuple[int, ...]
 ) -> tuple[tuple[str, ...], ...]:
-    """Split priority order minus `excluded` into consecutive non-overlapping slices sized by `counts`; short when exhausted."""
+    """Split priority order minus `excluded` into consecutive non-overlapping slices sized by `counts`.
+
+    When symbols run out the sessions share them evenly, so losing one session never uncovers most of them.
+    """
     if len(set(priority_symbols)) != len(priority_symbols):
         raise KrxAlphaError("priority_symbols must be unique")
     if any(count < 0 for count in counts):
         raise KrxAlphaError(f"hot symbol counts must be non-negative: {counts}")
     remaining = tuple(symbol for symbol in priority_symbols if symbol not in excluded)
+    sizes = [0] * len(counts)
+    for _ in range(min(len(remaining), sum(counts))):
+        open_sessions = [index for index, count in enumerate(counts) if sizes[index] < count]
+        sizes[min(open_sessions, key=lambda index: sizes[index])] += 1
     sets: list[tuple[str, ...]] = []
     start = 0
-    for count in counts:
-        chunk = remaining[start : start + count]
-        sets.append(chunk)
-        start += len(chunk)
+    for size in sizes:
+        sets.append(remaining[start : start + size])
+        start += size
     return tuple(sets)
 
 

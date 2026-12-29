@@ -141,7 +141,7 @@ async def _run_stream(args: argparse.Namespace) -> int:
         raise KrxAlphaError("regular_kis collection is disabled")
     venue = MarketVenue(str(getattr(args, "venue", "krx")))
     route = StreamRoute(venue, MarketSession.REGULAR)
-    streams: tuple[str, str] = tuple(regular_kis.nxt_streams if venue is MarketVenue.NXT else regular_kis.streams)  # type: ignore[assignment]
+    plan_streams = regular_kis.nxt_streams if venue is MarketVenue.NXT else regular_kis.streams
     credentials = load_kis_data_credentials()
     slot = str(args.credential_slot)
     key_id = str(args.credential_key_id)
@@ -167,9 +167,8 @@ async def _run_stream(args: argparse.Namespace) -> int:
     else:
         candidates_order = _candidate_symbols(pathlib.Path(str(args.candidates_path)), session_date, paths)
         plan_slots = tuple(regular_kis.credential_slots)
-    slot_budget = len(symbols) * len(streams)
-    if slot_budget > capacity:
-        raise SlotBudgetExceededError(f"planned pairs {slot_budget} exceed capacity {capacity}")
+    if len(symbols) > capacity:
+        raise SlotBudgetExceededError(f"planned symbols {len(symbols)} exceed capacity {capacity}")
     ls_covered: frozenset[str] | None = None
     ls_blocks: tuple[tuple[str, ...], ...] | None = None
     if venue is MarketVenue.KRX:
@@ -184,7 +183,8 @@ async def _run_stream(args: argparse.Namespace) -> int:
         credentials=credentials,
         credential_slots=plan_slots,
         pair_capacity_per_connection=capacity,
-        streams=streams,
+        streams=plan_streams,
+        book_only_slots=tuple(regular_kis.book_only_slots) if venue is MarketVenue.KRX else (),
         ls_covered_symbols=ls_covered,
         ls_shard_symbols=ls_blocks,
         log_coverage=False,
@@ -196,6 +196,8 @@ async def _run_stream(args: argparse.Namespace) -> int:
         raise MissingCredentialsError(f"shard symbols do not match the regular_kis plan for shard {shard_index}")
     if slot != expected.credential_slot or key_id != expected.credential_key_id:
         raise MissingCredentialsError(f"credential fingerprint mismatch for slot {slot}")
+    streams = expected.streams
+    slot_budget = len(symbols) * len(streams)
     overrides = resolve_clock_overrides(getattr(args, "ntp_host", None), getattr(args, "max_clock_offset_ns", None), settings)
     if not 0 < overrides.max_clock_offset_ns <= 2_000_000_000:
         raise ValueError("max_clock_offset_ns must be positive and at most 2 seconds")
