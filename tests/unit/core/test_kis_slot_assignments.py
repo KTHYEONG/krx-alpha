@@ -271,4 +271,4 @@ def test_regular_slots_disjoint() -> None:
 def test_canonical_table_hash_pinned() -> None:
     raw = TABLE_PATH.read_bytes()
     assert raw.splitlines()[0] == b"# canonical: krx-alpha/deploy/shared/kis_slot_assignments.toml schema=1"
-    assert hashlib.sha256(raw).hexdigest() == "b18d4ee4099005bdf47d3f7a7669a59094a859c65f934606eb96ccaebe824b0a"
+    assert hashlib.sha256(raw).hexdigest() == "3dc66ae25a18b5651a4bab0e888c1a5706339ddfe2ef965bfe70acea296bed4c"
