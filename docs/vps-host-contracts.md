@@ -31,6 +31,7 @@ names and paths byte for byte.
 - Each repo publishes `~/.config/vps-windows/<project>.json` at deploy time:
   `{"project": "<name>", "windows": [{"name": "...", "tz": "UTC" | "Asia/Seoul", "days": "daily" | "weekdays", "start": "HH:MM", "end": "HH:MM"}]}`.
   Wall clock in `tz`, half-open `[start, end)`; `end < start` wraps midnight and belongs to the day it starts.
+- Optional top-level `"closed_dates": ["YYYY-MM-DD", ...]` lists KRX full-day closures (KST). It applies only to that file's `weekdays` windows, which are inactive on those dates; `daily` windows ignore it. Absent key or an unlisted date = blocked as before. Dates are never shared across files, so each publisher owns its own list.
 - Reader: `deploy/host/vps_window_gate.py`, installed by the krx deploy to `~/.local/lib/vps-host/vps_window_gate.py` (stdlib only).
   `vps_window_gate.py --exclude-project <self> [--wait --max-wait-s N]`: 0 clear, 3 inside another project's window, 75 `--wait` timed out or deferred, 2 malformed file (named on stderr; never waits).
   With `--wait` it prints `status=waiting` at most every 5 min; exit 75 also covers "deferred": the blocking windows end after the remaining budget, so it returns at once with `status=deferred until=`. The `status=inside` line ends with `until=` (projected clear time, `na` if unbounded).

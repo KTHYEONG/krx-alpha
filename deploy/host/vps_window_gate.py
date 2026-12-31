@@ -45,6 +45,7 @@ class Window:
     weekdays_only: bool
     start: dt.time
     end: dt.time
+    closed_dates: frozenset[dt.date] = frozenset()
 
     def contains(self, now: dt.datetime) -> bool:
         """Half-open [start, end); a wrapping window belongs to the day it starts."""
@@ -67,7 +68,9 @@ class Window:
         return dt.datetime.combine(day, self.end, tzinfo=self.tz)
 
     def _day_ok(self, day: dt.date) -> bool:
-        return not self.weekdays_only or day.weekday() < _SATURDAY
+        if not self.weekdays_only:
+            return True
+        return day.weekday() < _SATURDAY and day not in self.closed_dates
 
 
 class MalformedWindowsError(Exception):
@@ -91,7 +94,24 @@ def _parse_hhmm(value: object) -> dt.time | None:
     return dt.time(hour, minute)
 
 
-def _parse_window(path: Path, project: str, raw: object) -> Window:
+def _parse_closed_dates(path: Path, raw: dict[str, object]) -> frozenset[dt.date]:
+    if "closed_dates" not in raw:
+        return frozenset()
+    items = raw["closed_dates"]
+    if not isinstance(items, list):
+        raise MalformedWindowsError(path, "closed_dates is not a list")
+    dates: set[dt.date] = set()
+    for item in items:
+        if not isinstance(item, str) or len(item) != 10 or item[4] != "-" or item[7] != "-":
+            raise MalformedWindowsError(path, f"closed_dates item {item!r} is not YYYY-MM-DD")
+        try:
+            dates.add(dt.date.fromisoformat(item))
+        except ValueError as exc:
+            raise MalformedWindowsError(path, f"closed_dates item {item!r} is not YYYY-MM-DD") from exc
+    return frozenset(dates)
+
+
+def _parse_window(path: Path, project: str, raw: object, closed_dates: frozenset[dt.date]) -> Window:
     if not isinstance(raw, dict):
         raise MalformedWindowsError(path, "window is not an object")
     name, tz, days = raw.get("name"), raw.get("tz"), raw.get("days")
@@ -113,6 +133,7 @@ def _parse_window(path: Path, project: str, raw: object) -> Window:
         weekdays_only=days == "weekdays",
         start=start,
         end=end,
+        closed_dates=closed_dates,
     )
 
 
@@ -129,7 +150,8 @@ def load_windows(path: Path) -> list[Window]:
         raise MalformedWindowsError(path, "project missing")
     if not isinstance(windows, list):
         raise MalformedWindowsError(path, "windows is not a list")
-    return [_parse_window(path, project, item) for item in windows]
+    closed_dates = _parse_closed_dates(path, raw)
+    return [_parse_window(path, project, item, closed_dates) for item in windows]
 
 
 def load_all(directory: Path) -> list[Window]:

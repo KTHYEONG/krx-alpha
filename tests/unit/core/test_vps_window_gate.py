@@ -106,6 +106,83 @@ def test_weekdays_wrap_belongs_to_start_day(tmp_path: Path) -> None:
     assert _run(gate, tmp_path, sunday_2300) == 0
 
 
+def _write_closed(directory: Path, project: str, windows: list[dict[str, str]], closed: list[str]) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{project}.json"
+    path.write_text(json.dumps({"project": project, "closed_dates": closed, "windows": windows}), encoding="utf-8")
+    return path
+
+
+def test_closed_date_opens_weekdays_window(tmp_path: Path) -> None:
+    gate = _load_gate()
+    _write_closed(tmp_path, "krx-alpha", [_window("08:10", "09:40", tz="Asia/Seoul", days="weekdays")], ["2026-12-31"])
+
+    closed_thursday_0830 = dt.datetime(2026, 12, 31, 8, 30, tzinfo=_KST)
+    open_wednesday_0830 = dt.datetime(2026, 12, 30, 8, 30, tzinfo=_KST)
+    assert _run(gate, tmp_path, closed_thursday_0830.astimezone(dt.UTC), exclude="crypto-pilot") == 0
+    assert _run(gate, tmp_path, open_wednesday_0830.astimezone(dt.UTC), exclude="crypto-pilot") == 3
+
+
+def test_closed_date_does_not_affect_daily_window(tmp_path: Path) -> None:
+    gate = _load_gate()
+    _write_closed(tmp_path, "krx-alpha", [_window("08:10", "09:40", tz="Asia/Seoul", days="daily")], ["2026-12-31"])
+
+    closed_thursday_0830 = dt.datetime(2026, 12, 31, 8, 30, tzinfo=_KST)
+    assert _run(gate, tmp_path, closed_thursday_0830.astimezone(dt.UTC), exclude="crypto-pilot") == 3
+
+
+def test_closed_dates_are_per_file(tmp_path: Path) -> None:
+    gate = _load_gate()
+    weekdays_seoul = [_window("08:10", "09:40", tz="Asia/Seoul", days="weekdays")]
+    _write_closed(tmp_path, "krx-alpha", weekdays_seoul, ["2026-12-31"])
+    _write(tmp_path, "other", weekdays_seoul)
+
+    closed_thursday_0830 = dt.datetime(2026, 12, 31, 8, 30, tzinfo=_KST)
+    assert _run(gate, tmp_path, closed_thursday_0830.astimezone(dt.UTC), exclude="gamma") == 3
+
+
+def test_wrapping_window_uses_start_day_for_closed_dates(tmp_path: Path) -> None:
+    gate = _load_gate()
+    _write_closed(tmp_path, "other", [_window("22:00", "02:00", days="weekdays")], ["2026-12-31"])
+
+    closed_start_late = dt.datetime(2026, 12, 31, 23, 30, tzinfo=dt.UTC)
+    closed_start_after_midnight = dt.datetime(2027, 1, 1, 1, 0, tzinfo=dt.UTC)
+    open_start_after_midnight = dt.datetime(2026, 12, 31, 1, 0, tzinfo=dt.UTC)
+    assert _run(gate, tmp_path, closed_start_late) == 0
+    assert _run(gate, tmp_path, closed_start_after_midnight) == 0
+    assert _run(gate, tmp_path, open_start_after_midnight) == 3
+
+
+def test_projected_clear_skips_closed_day(tmp_path: Path) -> None:
+    gate = _load_gate()
+    windows = [_window("08:00", "12:00", tz="Asia/Seoul", days="daily", name="am"),
+               _window("11:00", "13:00", tz="Asia/Seoul", days="weekdays", name="pm")]
+    _write_closed(tmp_path, "other", windows, ["2026-12-31"])
+    loaded = gate.load_all(tmp_path)
+
+    closed_0900 = dt.datetime(2026, 12, 31, 9, 0, tzinfo=_KST)
+    open_0900 = dt.datetime(2026, 12, 30, 9, 0, tzinfo=_KST)
+    assert gate.projected_clear(loaded, closed_0900, exclude_project="gamma") == dt.datetime(
+        2026, 12, 31, 12, 0, tzinfo=_KST
+    )
+    assert gate.projected_clear(loaded, open_0900, exclude_project="gamma") == dt.datetime(
+        2026, 12, 30, 13, 0, tzinfo=_KST
+    )
+
+
+@pytest.mark.parametrize("closed", ["2026-12-31", [20261231], ["2026-1-1"], ["2026-02-30"], ["2026-W53-4"]])
+def test_malformed_closed_dates_rejected(tmp_path: Path, closed: object, capsys: pytest.CaptureFixture[str]) -> None:
+    gate = _load_gate()
+    bad = tmp_path / "bad.json"
+    bad.write_text(
+        json.dumps({"project": "x", "closed_dates": closed, "windows": [_window("08:10", "09:40")]}),
+        encoding="utf-8",
+    )
+
+    assert _run(gate, tmp_path, dt.datetime(2026, 12, 14, 12, 0, tzinfo=dt.UTC)) == 2
+    assert str(bad) in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "content",
     [
@@ -303,6 +380,10 @@ def test_repo_krx_windows_file_is_valid() -> None:
         ("market_close", "15:10", "15:45"),
     }
     assert all(w.project == "krx-alpha" and w.weekdays_only for w in windows)
+    for window in windows:
+        assert dt.date(2026, 12, 31) in window.closed_dates
+        assert dt.date(2027, 1, 1) in window.closed_dates
+        assert all(day.weekday() < 5 for day in window.closed_dates)
 
 
 def test_gate_script_is_stdlib_only() -> None:
