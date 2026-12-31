@@ -29,6 +29,7 @@ _DIR_ENV: Final = "VPS_WINDOWS_DIR"
 _POLL_S: Final[float] = 30.0
 _WAITING_LOG_EVERY_S: Final[float] = 300.0
 _CLEAR_SEARCH_MAX_STEPS: Final[int] = 64
+_MAX_LATE_MINUTES = 240
 _REPORT_TZ: Final = ZoneInfo("Asia/Seoul")
 _ALLOWED_TZ: Final[frozenset[str]] = frozenset({"UTC", "Asia/Seoul"})
 _ALLOWED_DAYS: Final[frozenset[str]] = frozenset({"daily", "weekdays"})
@@ -46,13 +47,19 @@ class Window:
     start: dt.time
     end: dt.time
     closed_dates: frozenset[dt.date] = frozenset()
+    late_dates: tuple[tuple[dt.date, int], ...] = ()
+
+    def _end_on(self, day: dt.date) -> dt.datetime:
+        """Aware end of the occurrence ending on ``day``; a late-open day pushes a same-day weekdays window later."""
+        delay = dict(self.late_dates).get(day, 0) if self.weekdays_only and self.start < self.end else 0
+        return dt.datetime.combine(day, self.end, tzinfo=self.tz) + dt.timedelta(minutes=delay)
 
     def contains(self, now: dt.datetime) -> bool:
         """Half-open [start, end); a wrapping window belongs to the day it starts."""
         local = now.astimezone(self.tz)
         clock = local.time().replace(tzinfo=None)
         if self.start < self.end:
-            return self.start <= clock < self.end and self._day_ok(local.date())
+            return self.start <= clock and local < self._end_on(local.date()) and self._day_ok(local.date())
         if clock >= self.start:
             return self._day_ok(local.date())
         if clock < self.end:
@@ -65,7 +72,7 @@ class Window:
         day = local.date()
         if self.start >= self.end and local.time().replace(tzinfo=None) >= self.start:
             day += dt.timedelta(days=1)
-        return dt.datetime.combine(day, self.end, tzinfo=self.tz)
+        return self._end_on(day)
 
     def _day_ok(self, day: dt.date) -> bool:
         if not self.weekdays_only:
@@ -111,7 +118,33 @@ def _parse_closed_dates(path: Path, raw: dict[str, object]) -> frozenset[dt.date
     return frozenset(dates)
 
 
-def _parse_window(path: Path, project: str, raw: object, closed_dates: frozenset[dt.date]) -> Window:
+def _parse_late_dates(path: Path, raw: dict[str, object]) -> tuple[tuple[dt.date, int], ...]:
+    if "late_dates" not in raw:
+        return ()
+    items = raw["late_dates"]
+    if not isinstance(items, dict):
+        raise MalformedWindowsError(path, "late_dates is not an object")
+    delays: list[tuple[dt.date, int]] = []
+    for key, value in items.items():
+        if len(key) != 10 or key[4] != "-" or key[7] != "-":
+            raise MalformedWindowsError(path, f"late_dates key {key!r} is not YYYY-MM-DD")
+        try:
+            day = dt.date.fromisoformat(key)
+        except ValueError as exc:
+            raise MalformedWindowsError(path, f"late_dates key {key!r} is not YYYY-MM-DD") from exc
+        if type(value) is not int or not 0 < value <= _MAX_LATE_MINUTES:
+            raise MalformedWindowsError(path, f"late_dates {key}: delay must be 1..{_MAX_LATE_MINUTES} minutes")
+        delays.append((day, value))
+    return tuple(sorted(delays))
+
+
+def _parse_window(
+    path: Path,
+    project: str,
+    raw: object,
+    closed_dates: frozenset[dt.date],
+    late_dates: tuple[tuple[dt.date, int], ...],
+) -> Window:
     if not isinstance(raw, dict):
         raise MalformedWindowsError(path, "window is not an object")
     name, tz, days = raw.get("name"), raw.get("tz"), raw.get("days")
@@ -134,6 +167,7 @@ def _parse_window(path: Path, project: str, raw: object, closed_dates: frozenset
         start=start,
         end=end,
         closed_dates=closed_dates,
+        late_dates=late_dates,
     )
 
 
@@ -151,7 +185,8 @@ def load_windows(path: Path) -> list[Window]:
     if not isinstance(windows, list):
         raise MalformedWindowsError(path, "windows is not a list")
     closed_dates = _parse_closed_dates(path, raw)
-    return [_parse_window(path, project, item, closed_dates) for item in windows]
+    late_dates = _parse_late_dates(path, raw)
+    return [_parse_window(path, project, item, closed_dates, late_dates) for item in windows]
 
 
 def load_all(directory: Path) -> list[Window]:

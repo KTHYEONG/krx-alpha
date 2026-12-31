@@ -392,3 +392,42 @@ def test_gate_script_is_stdlib_only() -> None:
     imported = {line.split()[1].split(".")[0] for line in source.splitlines() if line.startswith(("import ", "from "))}
 
     assert imported <= stdlib
+
+
+def _write_late(directory: Path, late: object) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    windows = [_window("08:10", "09:40", tz="Asia/Seoul", days="weekdays", name="market_open")]
+    payload = {"project": "krx-alpha", "late_dates": late, "windows": windows}
+    (directory / "krx-alpha.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_late_open_day_extends_window_end_only_on_that_date(tmp_path: Path) -> None:
+    gate = _load_gate()
+    _write_late(tmp_path, {"2027-01-04": 60})
+
+    def rc(day: int, hour: int, minute: int) -> int:
+        return _run(gate, tmp_path, dt.datetime(2027, 1, day, hour, minute, tzinfo=_KST), exclude="quant-ops")
+
+    assert rc(4, 8, 9) == 0
+    assert rc(4, 10, 39) == 3
+    assert rc(4, 10, 40) == 0
+    assert rc(5, 9, 40) == 0
+    window = gate.load_windows(tmp_path / "krx-alpha.json")[0]
+    end = window.occurrence_end(dt.datetime(2027, 1, 4, 10, 0, tzinfo=_KST))
+    assert end == dt.datetime(2027, 1, 4, 10, 40, tzinfo=_KST)
+
+
+@pytest.mark.parametrize("late", [["2027-01-04"], {"20270104": 60}, {"2027-13-01": 60}, {"2027-01-04": 0}, {"2027-01-04": True}, {"2027-01-04": 241}])
+def test_malformed_late_dates_rejected(tmp_path: Path, late: object) -> None:
+    gate = _load_gate()
+    _write_late(tmp_path, late)
+
+    assert _run(gate, tmp_path, dt.datetime(2027, 1, 4, 9, 0, tzinfo=_KST), exclude="quant-ops") == 2
+
+
+def test_published_krx_windows_cover_the_first_session_of_2027() -> None:
+    gate = _load_gate()
+
+    windows = gate.load_windows(Path("deploy/host/vps-windows/krx-alpha.json"))
+
+    assert all(dict(window.late_dates)[dt.date(2027, 1, 4)] == 60 for window in windows)
