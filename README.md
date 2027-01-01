@@ -120,7 +120,10 @@ src/
 tests/              # 단위 테스트와 계층 검사(tests/architecture)
 deploy/host/        # 호스트 백업, 이미지 정리 등 systemd 유닛
 docs/               # 브로커 API 명세
+sealed/             # 비공개 전략 연구(암호화된 묶음)
 ```
+
+전략 코드는 공개 코드와 분리합니다. 공개 코드는 [`strategy.py`](./src/research/strategy.py)의 인터페이스만 알고, 실제 전략은 암호화된 묶음으로만 저장소에 올립니다([`sealed.py`](./tools/sealed.py)).
 
 ## 🚀 시작하기
 

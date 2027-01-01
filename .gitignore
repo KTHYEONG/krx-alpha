@@ -231,3 +231,6 @@ tmp/
 docs/vps-checklist.md
 docs/vps-agent.md
 
+
+# Private strategy research: plaintext never enters git; tools/sealed.py commits the encrypted bundle.
+/private/

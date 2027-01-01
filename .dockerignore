@@ -30,3 +30,7 @@ results/
 tests/
 docs/
 deploy/shared/kis_slot_assignments.toml
+
+# The image is public: neither strategy plaintext nor its encrypted bundle belongs in it.
+private/
+sealed/
