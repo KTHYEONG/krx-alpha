@@ -40,8 +40,8 @@ def test_build_session_jobs_expands_counts_per_kind() -> None:
     assert counts[SnapshotJobKind.RANKING] == 390
     assert counts[SnapshotJobKind.INDEX_SNAPSHOT] == 78
     assert counts[SnapshotJobKind.INDEX_MINUTE_BAR] == 14
-    assert counts[SnapshotJobKind.AUCTION_OPEN] == 5
-    assert counts[SnapshotJobKind.AUCTION_CLOSE] == 4
+    assert counts[SnapshotJobKind.AUCTION_OPEN] == 2
+    assert counts[SnapshotJobKind.AUCTION_CLOSE] == 1
     assert counts[SnapshotJobKind.INVESTOR_ESTIMATE] == 6
     assert counts[SnapshotJobKind.PROGRAM_TRADE] == 14
     assert counts[SnapshotJobKind.NEWS_TITLE] == 918

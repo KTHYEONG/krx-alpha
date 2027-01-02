@@ -1672,3 +1672,15 @@ def test_market_state_symbols_cost_one_symbol_and_reject_empty_streams() -> None
     assert ls_market_state_symbols(1) == 2
     with pytest.raises(ValueError, match="stream_count"):
         ls_market_state_symbols(0)
+
+
+def test_snapshot_auction_passes_are_only_those_finer_than_the_market_sweep() -> None:
+    import datetime as dt
+
+    from src.core.config import MarketSweepSettings, SnapshotSettings
+
+    snapshot, sweep = SnapshotSettings(), MarketSweepSettings()
+    assert snapshot.auction_open_times == (dt.time(8, 58), dt.time(8, 59, 30))
+    assert snapshot.auction_close_times == (dt.time(15, 29, 30),)
+    assert max(sweep.auction_open_times) < min(snapshot.auction_open_times)
+    assert max(sweep.auction_close_times) < min(snapshot.auction_close_times)

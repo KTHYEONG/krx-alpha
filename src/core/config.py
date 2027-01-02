@@ -714,20 +714,10 @@ class SnapshotSettings(BaseSettings):
     rest_rate_per_s: float = 18.0
     request_timeout_s: float = 5.0
     transport_retry_backoff_s: float = Field(default=0.5, ge=0, allow_inf_nan=False)
-    auction_open_times: tuple[dt.time, ...] = (
-        dt.time(8, 40),
-        dt.time(8, 50),
-        dt.time(8, 55),
-        dt.time(8, 58),
-        dt.time(8, 59, 30),
-    )
+    # The market sweep books every listed symbol about every 3 minutes; only the passes just before each match stay here.
+    auction_open_times: tuple[dt.time, ...] = (dt.time(8, 58), dt.time(8, 59, 30))
     auction_open_deadline: dt.time = dt.time(9, 0)
-    auction_close_times: tuple[dt.time, ...] = (
-        dt.time(15, 21),
-        dt.time(15, 25),
-        dt.time(15, 28),
-        dt.time(15, 29, 30),
-    )
+    auction_close_times: tuple[dt.time, ...] = (dt.time(15, 29, 30),)
     auction_close_deadline: dt.time = dt.time(15, 30)
     intraday_start: dt.time = dt.time(9, 0)
     intraday_end: dt.time = dt.time(15, 30)

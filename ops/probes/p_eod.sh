@@ -342,7 +342,9 @@ else:
         print(f"C6 INFO stream={label} dt={F} syms={len(sym)} planned={len(pln)} no_data={len(pln - set(sym))} unplanned={len(set(sym) - pln)} thin_lt100={sum(1 for x in pln if 0 < sym.get(x, 0) < 100)}")
     if not judged: print(f"Q1 UNKNOWN dt={F} reason=no_first_build_partition")
 # C5 snapshot rows vs expectation for D
-PER = {"security_status": (1, 1.0), "auction_book": (9, 1.0), "program_trade": (14, 0.99), "investor_estimate": (20, 0.95)}
+from src.core.config import SnapshotSettings
+_snap = SnapshotSettings()  # the image's own pass count, so a schedule change cannot desync the probe
+PER = {"security_status": (1, 1.0), "auction_book": (len(_snap.auction_open_times) + len(_snap.auction_close_times), 1.0), "program_trade": (14, 0.99), "investor_estimate": (20, 0.95)}
 FIX = {"index_minute_bar": (1173, 1.0), "index_snapshot": (234, 0.99), "ranking": (23400, 0.96)}
 plan = set()
 for mf in [f"/app/data/manifest/{D}.json", *sorted(glob.glob(f"/app/data/manifest/ls/{D}.krx.shard-*.json"))]:

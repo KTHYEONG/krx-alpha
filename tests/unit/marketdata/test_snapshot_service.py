@@ -734,7 +734,7 @@ def test_session_counts_all_failing_jobs_with_warning(tmp_path, caplog) -> None:
     with caplog.at_level(logging.WARNING, logger="src.marketdata.snapshot_service"):
         result = run_snapshot_session(
             settings=SnapshotSettings(), session_date=SESSION_DATE, source=source, store=store,
-            symbols=("005930",), now_fn=lambda: _t(8, 40, 5), sleep_fn=lambda s: None,
+            symbols=("005930",), now_fn=lambda: _t(8, 58, 5), sleep_fn=lambda s: None,
             wall_ns=_counter(), max_iterations=1,
         )
 
