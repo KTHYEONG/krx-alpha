@@ -146,6 +146,12 @@ VERIFIED_SHIFTED_SESSIONS: Mapping[dt.date, VerifiedShift] = MappingProxyType(
             regular_close=dt.time(16, 30),
             provenance="KRX 2026 CSAT-day session notice",
         ),
+        dt.date(2027, 1, 4): VerifiedShift(
+            regular_open=dt.time(10, 0),
+            closing_auction_start=dt.time(15, 20),
+            regular_close=dt.time(15, 30),
+            provenance="KRX 2026-12-17 notice: 2027 first trading day opens late",
+        ),
     }
 )
 

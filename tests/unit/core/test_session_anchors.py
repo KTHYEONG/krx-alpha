@@ -288,6 +288,23 @@ def test_verified_shift_keeps_agreeing_vendor_and_unlisted_days() -> None:
     assert reconcile_verified_shift(dt.date(2026, 11, 18), None) is None
 
 
+def test_first_trading_day_2027_opens_late_and_closes_on_time(tmp_path) -> None:
+    day = dt.date(2027, 1, 4)
+    save_session_anchors(tmp_path, standard_session_anchors(day))
+
+    out = resolve_session_anchors(tmp_path, day)
+
+    assert (out.regular_open, out.closing_auction_start, out.regular_close) == (
+        dt.time(10, 0),
+        dt.time(15, 20),
+        dt.time(15, 30),
+    )
+    assert out.source is AnchorSource.VERIFIED
+    assert out.open_shift == dt.timedelta(hours=1)
+    assert out.close_shift == dt.timedelta(0)
+    assert out.nxt_premarket_window() is None
+
+
 def test_resolve_applies_verified_shift_and_round_trips_source(tmp_path) -> None:
     missing = resolve_session_anchors(tmp_path, _CSAT_2026)
     assert (missing.regular_open, missing.regular_close, missing.source) == (dt.time(10, 0), dt.time(16, 30), AnchorSource.VERIFIED)
